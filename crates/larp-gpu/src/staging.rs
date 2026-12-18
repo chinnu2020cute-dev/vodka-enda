@@ -44,6 +44,43 @@ fn parse_idle_ms(raw: Option<&str>) -> u64 {
         .unwrap_or(IDLE_MS)
 }
 
+/// How long the peak of busy arenas is remembered with
+/// `LARP_STAGING_KEEP_PEAK=1` (5 min).
+const PEAK_WINDOW_MS: u64 = 300_000;
+
+/// `LARP_STAGING_KEEP_PEAK=1`: keep as many arenas as the most that were
+/// busy at once over the last [`PEAK_WINDOW_MS`] (never fewer spares than
+/// [`MAX_IDLE_ARENAS`]), instead of releasing spares past four and those
+/// idle for [`IDLE_MS`]. Stops the release-and-make-again churn of upload
+/// arenas when uploads come in bursts.
+fn keep_peak() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_STAGING_KEEP_PEAK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The most arenas busy at once in this window and in the one before it.
+#[derive(Default)]
+struct Peak {
+    this: usize,
+    before: usize,
+    since: Option<u64>,
+}
+
+impl Peak {
+    /// Notes `busy` arenas at `now` (ms) and gives the peak over the last
+    /// one to two windows.
+    fn note(&mut self, busy: usize, now: u64) -> usize {
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_sub(since) >= PEAK_WINDOW_MS {
+            self.before = self.this;
+            self.this = 0;
+            self.since = Some(now);
+        }
+        self.this = self.this.max(busy);
+        self.this.max(self.before)
+    }
+}
+
 fn idle_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| parse_idle_ms(std::env::var("LARP_STAGING_IDLE_MS").ok().as_deref()))
@@ -100,6 +137,8 @@ pub(crate) struct Staging<B = ID3D12Resource> {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    /// Most arenas busy at once lately (`LARP_STAGING_KEEP_PEAK`).
+    peak: Peak,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -112,6 +151,18 @@ impl<B> Staging<B> {
     /// Keeps the current arena ready for the next cut. The caller drops the
     /// returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        self.trim_with(finished, now, keep_peak())
+    }
+
+    fn trim_with(&mut self, finished: u64, now: u64, keep_peak: bool) -> Vec<B> {
+        let busy = self
+            .arenas
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| a.as_ref().is_some_and(|a| Some(*i) == self.current || !a.usage.reusable(finished)))
+            .count();
+        let peak = self.peak.note(busy, now);
+        let most_idle = if keep_peak { MAX_IDLE_ARENAS.max(peak.saturating_sub(busy)) } else { MAX_IDLE_ARENAS };
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
@@ -122,7 +173,8 @@ impl<B> Staging<B> {
                 continue;
             };
             if arena.usage.reusable(finished) {
-                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                let expired = !keep_peak && arena.usage.expired(finished, now);
+                if expired || idle >= most_idle {
                     released.push(slot.take().unwrap().buffer);
                 } else {
                     idle += 1;
@@ -132,7 +184,7 @@ impl<B> Staging<B> {
         while self.arenas.last().is_some_and(Option::is_none) {
             self.arenas.pop();
         }
-        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+        if self.arenas.is_empty() && self.arenas.capacity() > most_idle {
             self.arenas.shrink_to_fit();
         }
         released
@@ -143,7 +195,7 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, name, made, peak: Peak { this: 0, before: 0, since: None } }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -336,11 +388,46 @@ mod tests {
             current: Some(3),
             name: "test upload",
             made: |_, _| {},
+            peak: Peak::default(),
         };
-        let released = staging.trim(10, IDLE_MS + 1);
+        let released = staging.trim_with(10, IDLE_MS + 1, false);
         assert_eq!(released, vec![4, 9, 10]);
         assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());
         assert!(staging.arenas[4].is_none());
+    }
+
+    fn spares(n: usize, current: Option<usize>) -> Staging<usize> {
+        let arenas = (0..n)
+            .map(|id| Some(Arena { buffer: id, data: std::ptr::null_mut(), used: 0, usage: Usage::default() }))
+            .collect();
+        Staging { arenas, current, name: "test upload", made: |_, _| {}, peak: Peak::default() }
+    }
+
+    #[test]
+    fn keep_peak_holds_the_burst_and_ignores_the_idle_timer() {
+        let mut staging = spares(12, Some(0));
+        for a in staging.arenas.iter_mut().flatten() {
+            a.usage.waiting = 1;
+        }
+        // A burst: all 12 busy.
+        assert!(staging.trim_with(0, 0, true).is_empty());
+        for a in staging.arenas.iter_mut().flatten() {
+            a.usage.waiting = 0;
+        }
+        // The burst is over and the spares are long idle: all are kept.
+        assert!(staging.trim_with(0, 1, true).is_empty());
+        assert!(staging.trim_with(0, IDLE_MS * 2, true).is_empty());
+        assert_eq!(staging.arenas.iter().flatten().count(), 12);
+        // Two windows later the peak is the current arena alone: down to it and four spares.
+        staging.trim_with(0, PEAK_WINDOW_MS * 2 + 1, true);
+        staging.trim_with(0, PEAK_WINDOW_MS * 3 + 2, true);
+        assert_eq!(staging.arenas.iter().flatten().count(), 1 + MAX_IDLE_ARENAS);
+    }
+
+    #[test]
+    fn without_keep_peak_spares_past_four_go() {
+        let mut staging = spares(12, Some(0));
+        assert_eq!(staging.trim_with(0, 0, false).len(), 12 - 1 - MAX_IDLE_ARENAS);
     }
 }
