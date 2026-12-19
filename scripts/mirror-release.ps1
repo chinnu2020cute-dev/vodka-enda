@@ -135,12 +135,28 @@ function Send-Asset {
     if ($LASTEXITCODE -ne 0) { throw "Uploading $name failed: $out" }
 }
 
-# Whether GitHub's time stamp `$GitHub` is later than the mirror's `$Mirror` (ISO 8601);
-# a time stamp missing on either side counts as later, so the file is uploaded again.
+# A time stamp as JSON gave it: a string under Windows PowerShell 5.1, a [datetime] (with
+# its Kind) under PowerShell 7, whose ConvertFrom-Json and Invoke-RestMethod convert ISO 8601
+# strings. Never through [string], which drops the zone. $null when it is not one.
+function ConvertTo-Stamp {
+    param($Value)
+    if ($Value -is [datetimeoffset]) { return $Value }
+    if ($Value -is [datetime]) { return [datetimeoffset]$Value }
+    $parsed = [datetimeoffset]::MinValue
+    $styles = [Globalization.DateTimeStyles]::AssumeUniversal
+    if ($Value -is [string] -and [datetimeoffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) {
+        return $parsed
+    }
+    return $null
+}
+
+# Whether GitHub's time stamp is later than the mirror's; one missing on either side counts
+# as later, so the file is uploaded again.
 function Test-Newer {
-    param([string]$GitHub, [string]$Mirror)
-    $g = [datetimeoffset]::MinValue; $m = [datetimeoffset]::MinValue
-    if (-not [datetimeoffset]::TryParse($GitHub, [ref]$g) -or -not [datetimeoffset]::TryParse($Mirror, [ref]$m)) { return $true }
+    param($GitHub, $Mirror)
+    $g = ConvertTo-Stamp $GitHub
+    $m = ConvertTo-Stamp $Mirror
+    if ($null -eq $g -or $null -eq $m) { return $true }
     return $g -gt $m
 }
 
