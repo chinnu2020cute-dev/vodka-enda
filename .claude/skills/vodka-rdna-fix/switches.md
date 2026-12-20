@@ -221,7 +221,7 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_OPT_FEED_UNLOCKED` |  | crates/larp-gpu/src/heapfeed.rs:1690 | Whether announcements use the 8-shard unlocked-copy path: `LARP_OPT_FEED_UNLOCKED`, on by default; set `=0` to fall back to the single-lock feed coalescer. |
 | `LARP_OPT_FENCE_WAIT` |  | apps/larp/src/hooks.rs:18 | unless disabled via `LARP_OPT_FENCE_WAIT=0` (`larpcity/larp#4477`). |
 | `LARP_OPT_RELEASE_HELD` |  | crates/larp-gpu/src/renderopt.rs:16 | Opt-in (=1/on): A/B benchmark on Ryzen 5 7600 + RTX 3070 measured +4.1 FPS median (+6.5 FPS on 500-2000 draws) with renderopt off alongside VODKA's #1712 lock-free sampler fast path and pre-decoded descriptor records. |
-| `LARP_OPT_VIEW_MIRROR` |  | crates/larp-gpu/src/renderopt.rs:125 | State shared by the slot locks. A buffer word can contain bits from several stripes, so membership changes are atomic. |
+| `LARP_OPT_VIEW_MIRROR` |  | crates/larp-gpu/src/renderopt.rs:132 | Whether the atomic view-slot mirror is enabled (default on; `0`/`off`/`false`/`no` disables). |
 | `LARP_OPUS` |  | crates/larp-hle/src/modules/apu.rs:148 | Whether `libopus 1.5.2` is used for Opus decoding (default ON; set `LARP_OPUS=pure` to fall back to `opus-pure`). |
 | `LARP_OPUS_SRC` |  | crates/larp-opus/build.rs:47 | folder `LARP_OPUS_SRC` names, by default `third-party/opus-1.5.2` of this workspace (the sources this build |
 | `LARP_OVERLAY_LANG` | launcher setting | crates/larp-hle/src/settings/zh.rs:21 | Returns `true` when the F10 menu should be displayed in Chinese. |
@@ -330,6 +330,7 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_TEST_NO_SITES` |  | crates/larp-shader/src/lib.rs:118 |  |
 | `LARP_TEX_BLOCK_MB` |  | crates/larp-gpu/src/texheap.rs:145 | Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy through `cardmem::look() -> texheap::bytes()`. |
 | `LARP_TEXEVENT_THREADS` |  | crates/larp-gpu/src/texevents.rs:1314 | Hands `late` to a small sharded pool of texture worker threads (started on first use) so distinct streamed textures detile across cores ahead of submissions while all updates for the same texture stay strictly in-order. Ported from MrEikka/jaxe & VictoryX-dev/Revive#107 (GPL-3.0-or-later). |
+| `LARP_TEXHEAP_FAST_PLACE` |  | crates/larp-gpu/src/texheap.rs:190 | Whether `texheap::texture` tries placing inside existing D3D12MA blocks (`grow = 2`) before calling `cardmem::may_grow` (default on; `0`/`off`/`false`/`no` calls `may_grow` first). |
 | `LARP_TEXHEAP_FAST_SEARCH` |  | crates/larp-gpu/src/texheap.rs:89 | Whether the allocator's search of a heap looks only where a texture could fit. |
 | `LARP_TEXTURE_ALLOC_INFO_CACHE` |  | crates/larp-gpu/src/texheap.rs:83 | Whether the device's answers for a description are kept, and a texture's bytes taken from its placing. |
 | `LARP_TEXTURE_DETAIL` |  | crates/larp-game/src/settings.rs:602 |  |
