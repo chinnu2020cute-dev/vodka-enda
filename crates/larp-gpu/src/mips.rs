@@ -656,23 +656,64 @@ pub(crate) enum Op {
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
-    Shows { handle: u64, hosted: Arc<Hosted> },
+    /// `deferrable` is `true` when the handle already showed a ready texture
+    /// and `hosted` waits behind it in the registry.
+    Shows { handle: u64, hosted: Arc<Hosted>, deferrable: bool },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
+const MIPS_FRAME_MAX_DEFAULT: usize = 48;
+
+fn parse_mips_frame_max(raw: Option<&str>) -> usize {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(n) => n.clamp(1, 2048),
+        None => MIPS_FRAME_MAX_DEFAULT,
+    }
+}
+
+fn mips_frame_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| parse_mips_frame_max(std::env::var("LARP_MIPS_FRAME_MAX").ok().as_deref()))
+}
+
 use crate::host::mip_early::{Batch as UploadBatch, Ticket as UploadTicket};
-static OPS: Mutex<UploadBatch> = Mutex::new(UploadBatch::new());
+
+struct OpsQueue {
+    batch: UploadBatch,
+    frame: u64,
+    shows_taken: usize,
+}
+
+static OPS: Mutex<OpsQueue> = Mutex::new(OpsQueue {
+    batch: UploadBatch::new(),
+    frame: u64::MAX,
+    shows_taken: 0,
+});
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).batch.extend(ops);
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> (Vec<Op>, UploadTicket) {
-    let batch = OPS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let budget = mips_frame_max();
+    let frame = crate::frame::current();
+    let unlimited = budget == usize::MAX || crate::pipeline::startup_active();
+    let (ops, ticket) = {
+        let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.frame != frame {
+            q.frame = frame;
+            q.shows_taken = 0;
+        }
+        let max_shows = if unlimited { usize::MAX } else { budget.saturating_sub(q.shows_taken) };
+        let (taken, count, ticket) = q.batch.take_budgeted(max_shows);
+        q.shows_taken = q.shows_taken.saturating_add(count);
+        (taken, ticket)
+    };
     crate::host::mip_early::prepare();
-    batch
+    (ops, ticket)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1878,11 +1919,11 @@ fn complete(
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    let deferrable = crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone());
+    ops.push(Op::Shows { handle, hosted, deferrable });
+    queued.batch.extend(ops);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2836,7 +2877,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 // The entry and the inline detile's ops publish together.
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
+                queued.batch.extend(upload.into_iter().chain([Op::Shows { handle, hosted, deferrable: false }]));
             }
         }
         handle
@@ -2953,7 +2994,7 @@ fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, 
             loading.sent = upload.is_none();
             loading.unsent = unsent;
             loading.landing = None;
-            queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
+            queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone(), deferrable: false }]));
         }
     });
 }
@@ -3787,6 +3828,20 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod mips_frame_max_tests {
+    use super::{MIPS_FRAME_MAX_DEFAULT, parse_mips_frame_max};
+
+    #[test]
+    fn parse_mips_frame_max_clamps_and_defaults() {
+        assert_eq!(parse_mips_frame_max(None), MIPS_FRAME_MAX_DEFAULT);
+        assert_eq!(parse_mips_frame_max(Some("bad")), MIPS_FRAME_MAX_DEFAULT);
+        assert_eq!(parse_mips_frame_max(Some("0")), usize::MAX);
+        assert_eq!(parse_mips_frame_max(Some("99999")), 2048);
+        assert_eq!(parse_mips_frame_max(Some("64")), 64);
     }
 }
 
