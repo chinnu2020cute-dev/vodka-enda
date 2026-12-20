@@ -40,8 +40,10 @@
 //! ([`without_translation`]).
 //!
 //! The program can bring some replacements itself ([`built_in`]): on a Radeon
-//! they are used in place of the folder's of the same name, unless
-//! `LARP_GUARDED_SHADERS=0`.
+//! they are used in place of the folder's of the same name.
+//! `LARP_GUARDED_SHADERS=0` disables the 13 guarded replacements,
+//! `LARP_RDNA_OPT=0` disables the 11 RDNA-optimized replacements, and
+//! `LARP_SMH_OPT=0` disables the 4 strand-simulation replacements.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

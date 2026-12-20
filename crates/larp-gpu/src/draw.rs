@@ -7917,17 +7917,36 @@ impl State {
                         (Some(b), o, kind, stride)
                     })
             } else if kind == DISPATCH && max != 0 && p.dispatch_x_divisor > 1 {
+                // Scale `ThreadGroupCountX` on GPU for repacked built-in compute
+                // replacements. If the scale pass cannot run (no clamp pipeline, no
+                // budget, or rejected layout), warn once and run unscaled rather than
+                // dropping the indirect dispatch; the repacked shaders guard every
+                // lane against the work-item count.
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 ran_compute = true;
-                crate::indirect::scale_dispatch_x(
+                match crate::indirect::scale_dispatch_x(
                     list,
                     (&args.buffer, offset),
                     count_arg,
                     stride,
                     max,
                     p.dispatch_x_divisor,
-                )
-                .map(|(b, o)| (Some(b), o, kind, stride))
+                ) {
+                    Some((b, o)) => Some((Some(b), o, kind, stride)),
+                    None => {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::warn!(
+                                pipeline = %p.name,
+                                divisor = p.dispatch_x_divisor,
+                                stride,
+                                max,
+                                "indirect dispatch X scaling: a record set could not be scaled; it runs unscaled (said once)"
+                            );
+                        });
+                        Some((None, offset, kind, stride))
+                    }
+                }
             } else if kind == MESH && max != 0 && crate::indirect::mesh_guard_enabled() {
                 // `LARP_GUARD_MESH_INDIRECT=1`: the mesh records clamped first
                 // (`crate::indirect::bound_mesh`). Where the clamp cannot run

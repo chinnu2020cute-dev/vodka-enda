@@ -146,6 +146,7 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_GUARD_HOT` |  | crates/larp-gpu/src/watch.rs:1353 | its guarding makes it rest that long unguarded. Meanwhile every guarding of a range holding it reports it written (it is not clean), so its copy takes it at every refresh: no write is missed, with no fault and no change of protection. Under Wine both cost far more than on Windows (a fault is a signal, and each protection change waits for Wine's one lock over the address space); the prologue's s... |
 | `LARP_GUARD_MESH_INDIRECT` |  | crates/larp-gpu/src/indirect.rs:723 | `LARP_GUARD_MESH_INDIRECT=1`: indirect mesh dispatches go through the clamp ([`bound_mesh`]) instead of running the title's records as they are. Off by default. RX 7900 XT hangs (device removed, no page fault) stop inside indirect mesh draws; a record the title has not filled (all ones) asks for four billion groups. |
 | `LARP_GUARD_RT_DISPATCH` |  | crates/larp-gpu/src/indirect.rs:707 |  |
+| `LARP_GUARDED_SHADERS` |  | crates/larp-gpu/src/shader_replace.rs:256 | Whether the 13 built-in RDNA 4-guarded replacement shaders are used on AMD cards in place of the folder's (default on; `LARP_GUARDED_SHADERS=0` disables them). Does not disable the `LARP_RDNA_OPT` or `LARP_SMH_OPT` built-in replacements. |
 | `LARP_HAPTICS_GAIN_DB` |  | crates/larp-hle/src/modules/gameinput/haptics.rs:221 | The start gain from `LARP_HAPTICS_GAIN_DB`'s text: [`DEFAULT_GAIN_DB`] when it is unset or not a number, and clamped like the F10 row, so a value such as `40` cannot turn every effect into a clipped full-strength buzz. |
 | `LARP_HAPTICS_LOG` |  | crates/larp-hle/src/modules/gameinput/haptics.rs:478 |  |
 | `LARP_HDR` |  | crates/larp-game/src/settings.rs:427 | HDR10 presentation (`LARP_HDR=1` or `hdr = on` in `settings.ini`): queries |
@@ -259,6 +260,7 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_QUAD_PREWARM` |  | crates/larp-gpu/src/pipeline/manifest.rs:80 |  |
 | `LARP_QUAD_VARIANT_WAIT` |  | crates/larp-gpu/src/pipeline/make.rs:820 | `LARP_QUAD_VARIANT_WAIT=1` restores synchronous waiting on non-lasting quad mask PSO variants (#1640). Off by default so draws fall back to the base PSO while background workers compile unseen variants. |
 | `LARP_RAYREGEN` |  | crates/larp-gpu/src/rayregen.rs:97 | Whether Ray Regeneration is asked for (`LARP_RAYREGEN=1`). |
+| `LARP_RDNA_OPT` |  | crates/larp-gpu/src/shader_replace.rs:265 | Whether the 11 built-in RDNA-optimized replacement shaders are used on AMD cards (default on; `0`/`off`/`false`/`no` disables them). |
 | `LARP_RECORD` |  | crates/larp-gpu/src/passrec.rs:109 | programs (`LARP_RECORD`), everything an execution reads and writes, on |
 | `LARP_RECORD_BACKLOG_MB` |  | crates/larp-gpu/src/passrec.rs:150 |  |
 | `LARP_RECORD_CHUNK_MB` |  | crates/larp-gpu/src/passrec.rs:149 |  |
@@ -313,6 +315,7 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_SKIP_PIPELINES` |  | crates/larp-gpu/src/pipeline.rs:884 | `crate::pipeline::make`), and `LARP_SKIP_PIPELINES` does not skip it. |
 | `LARP_SL_BUFFERS` |  | crates/larp-gpu/src/streamline.rs:345 | Swap-chain buffer count when Streamline owns the swap chain. Defaults to 2 (proven to engage RTX 50 flip metering); `LARP_SL_BUFFERS` overrides within `2..=8` for diagnostics. |
 | `LARP_SMART_TRIM` |  | crates/larp-gpu/src/mips.rs:2136 | `LARP_SMART_TRIM=1`: under card-memory pressure [`Store::trim`] frees at most `max(heaps / 4, 256 MiB)` at a look (never more than asked), so one spike does not drop every kept texture, and textures of 256 KiB or less are dropped last. Off by default. (From the jaxe fork, GPL-3.0-or-later.) |
+| `LARP_SMH_OPT` |  | crates/larp-gpu/src/shader_replace.rs:286 | Whether the 4 built-in strand-simulation replacement shaders are used on AMD cards (default on; `0`/`off`/`false`/`no` disables them). |
 | `LARP_SPARSE_CHECK` |  | crates/larp-gpu/src/sparse.rs:616 | `LARP_SPARSE_CHECK=1` (or `on`, `true`; off by default): before a submission's lists go to the card, [`check`] looks at every chunk of a reserved buffer they hold a span of. It only logs. Off by default: it walks every chunk under the registry's lock on each submission, which costs frame time (#237). |
 | `LARP_STACKS` |  | crates/larp-loader/src/stacks.rs:27 | Reads `LARP_STACKS` and, if set, starts a thread that prints every thread's stack at each listed time (seconds from now). |
 | `LARP_STACKS_AT_KILL` |  | crates/larp-gpu/src/pipeline/manifest.rs:99 |  |
