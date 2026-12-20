@@ -1658,14 +1658,61 @@ pub(crate) const HITCH_PSO_WAIT: usize = 9;
 pub(crate) const HITCH_TEX_MAKE: usize = 10;
 /// Host textures placed in heaps this frame (a count, not microseconds).
 pub(crate) const HITCH_TEX_COUNT: usize = 11;
-static HITCH_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub(crate) const HITCH_STEPS: usize = 12;
+pub(crate) const HITCH_MIPS_SEND: usize = 13;
+pub(crate) const HITCH_TEX_TAKE: usize = 14;
+pub(crate) const HITCH_TEX_DRAIN: usize = 15;
+pub(crate) const HITCH_PIECES: usize = 16;
+pub(crate) const HITCH_SPARSE: usize = 17;
+pub(crate) const HITCH_EXEC: usize = 18;
+pub(crate) const HITCH_TILE_OPS: usize = 19;
+pub(crate) const HITCH_MIPS_OPS: usize = 20;
+pub(crate) const HITCH_STEPS_ASK: usize = 21;
+pub(crate) const HITCH_STEPS_RUN: usize = 22;
+pub(crate) const HITCH_STEPS_FLUSH: usize = 23;
+pub(crate) const HITCH_POOL_TILES: usize = 24;
+pub(crate) const HITCH_RUN_COPY: usize = 25;
+pub(crate) const HITCH_RUN_FILL: usize = 26;
+pub(crate) const HITCH_RUN_WORK: usize = 27;
+pub(crate) const HITCH_RUN_CLOSE: usize = 28;
+pub(crate) const HITCH_RUN_PRELUDE: usize = 29;
+pub(crate) const HITCH_COPYBACK: usize = 30;
+pub(crate) const HITCH_LIST_CREATE: usize = 31;
+pub(crate) const HITCH_SUBMIT_LOCK: usize = 32;
+pub(crate) const HITCH_SEND_COPY: usize = 33;
+pub(crate) const HITCH_CARD_BEFORE: usize = 34;
+pub(crate) const HITCH_POST_PREP: usize = 35;
+pub(crate) const HITCH_FENCE_WAIT: usize = 36;
+pub(crate) const HITCH_MIPS_TAKE: usize = 37;
+pub(crate) const HITCH_MIPS_ADOPT: usize = 38;
+pub(crate) const HITCH_MIPS_RECORD: usize = 39;
+pub(crate) const HITCH_MIPS_REMAKE: usize = 40;
+pub(crate) const HITCH_SEND_OBJ: usize = 41;
+pub(crate) const HITCH_SEND_HEAP: usize = 42;
+pub(crate) const HITCH_SEND_SMALL: usize = 43;
+static HITCH_US: [std::sync::atomic::AtomicU64; 44] = [const { std::sync::atomic::AtomicU64::new(0) }; 44];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn hitch_trace_on() -> bool {
+    hitch_threshold_us() != 0
+}
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
     if us > 0 && hitch_threshold_us() != 0 {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
+}
+
+/// Whether `LARP_HITCH_MS` hitch tracing is enabled (for external callers).
+pub fn hitch_trace_enabled() -> bool {
+    hitch_trace_on()
+}
+
+/// Records title-side blocking fence wait duration into `HITCH_FENCE_WAIT`.
+pub fn note_title_fence_wait_us(us: u64) {
+    note_hitch_us(HITCH_FENCE_WAIT, us);
 }
 
 fn hitch_threshold_us() -> u64 {
@@ -7384,7 +7431,12 @@ impl Host {
     #[track_caller]
     fn closed_list(&self, kind: usize) -> Option<ID3D12GraphicsCommandList> {
         crate::made::at(if kind == crate::allocators::COPY { "copy list" } else { "list" }, 0);
-        match crate::allocators::closed_list(kind, &self.device) {
+        let t0 = hitch_trace_on().then(std::time::Instant::now);
+        let made = crate::allocators::closed_list(kind, &self.device);
+        if let Some(t0) = t0 {
+            note_hitch_us(HITCH_LIST_CREATE, t0.elapsed().as_micros() as u64);
+        }
+        match made {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "host lists: no list of our own");
@@ -7673,9 +7725,13 @@ impl Host {
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
     fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
+        let small_t0 = hitch_trace_on().then(std::time::Instant::now);
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
+            if let Some(t0) = small_t0 {
+                note_hitch_us(HITCH_SEND_SMALL, t0.elapsed().as_micros() as u64);
+            }
             return;
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
@@ -7710,6 +7766,9 @@ impl Host {
             }
         }
         self.readback_up_send(number, owned, coalesce);
+        if let Some(t0) = small_t0 {
+            note_hitch_us(HITCH_SEND_SMALL, t0.elapsed().as_micros() as u64);
+        }
     }
 
     fn readback_up_send(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>, coalesce: Option<&mut PreludeSends>) {
@@ -7792,6 +7851,7 @@ impl Host {
     /// queue dependencies. Keep the ordering of the two drains even when one
     /// scatters on graphics and the other uploads on the copy queue.
     fn heap_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>) {
+        let heap_t0 = hitch_trace_on().then(std::time::Instant::now);
         crate::heapfeed::send(number, |copies| {
             if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
                 return;
@@ -7806,6 +7866,9 @@ impl Host {
             }
             self.copy_send(number, copies);
         });
+        if let Some(t0) = heap_t0 {
+            note_hitch_us(HITCH_SEND_HEAP, t0.elapsed().as_micros() as u64);
+        }
     }
 
     /// Keeps the surviving, disjoint bytes from the normal copy plan and
@@ -8087,6 +8150,7 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        let pieces_t0 = hitch_trace_on().then(std::time::Instant::now);
         crate::sparse::send(self);
         self.copies_behind_tiles();
         self.copy_send(number, &copies);
@@ -8098,6 +8162,9 @@ impl Host {
         for c in copies {
             retire(c.from);
             retire(c.to);
+        }
+        if let Some(t0) = pieces_t0 {
+            note_hitch_us(HITCH_PIECES, t0.elapsed().as_micros() as u64);
         }
     }
 
@@ -8114,10 +8181,21 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("texture_send");
+        let trace = hitch_trace_on();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
+        let mips_t0 = trace.then(std::time::Instant::now);
         self.mips_send(number, coalesce.as_deref_mut());
-        if let Some(drained) = crate::texevents::take() {
+        if let Some(t0) = mips_t0 {
+            note_hitch_us(HITCH_MIPS_SEND, t0.elapsed().as_micros() as u64);
+        }
+        let take_t0 = trace.then(std::time::Instant::now);
+        let taken = crate::texevents::take();
+        if let Some(t0) = take_t0 {
+            note_hitch_us(HITCH_TEX_TAKE, t0.elapsed().as_micros() as u64);
+        }
+        let drain_t0 = trace.then(std::time::Instant::now);
+        if let Some(drained) = taken {
             self.texture_drain(number, drained, coalesce);
         }
         let due = crate::texevents::due();
@@ -8144,6 +8222,9 @@ impl Host {
                 );
                 crate::texevents::nulled();
             }
+        }
+        if let Some(t0) = drain_t0 {
+            note_hitch_us(HITCH_TEX_DRAIN, t0.elapsed().as_micros() as u64);
         }
     }
 
@@ -8264,12 +8345,18 @@ impl Host {
     fn mips_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
+        let trace = hitch_trace_on();
         // The kept textures' look at the card's memory, once a submission.
+        let mp_tk_t0 = trace.then(std::time::Instant::now);
         crate::mips::submission();
         let (mut ops, ticket) = crate::mips::take();
+        if let Some(t0) = mp_tk_t0 {
+            note_hitch_us(HITCH_MIPS_TAKE, t0.elapsed().as_micros() as u64);
+        }
         if ops.is_empty() {
             return;
         }
+        note_hitch_us(HITCH_MIPS_OPS, ops.len() as u64);
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -8345,6 +8432,7 @@ impl Host {
         }
         // Consume a complete, closed list only if all of its uploads remain
         // independent after resolution. The normal list still owns transitions.
+        let mp_ad_t0 = trace.then(std::time::Instant::now);
         let prefix = ticket.adopt(
             &mut ops,
             &resolved,
@@ -8352,6 +8440,10 @@ impl Host {
             |i| seen[i].state == D3D12_RESOURCE_STATE_COPY_DEST && !seen[i].hosted.ready(),
             |i, texture| &seen[i].texture == texture,
         );
+        if let Some(t0) = mp_ad_t0 {
+            note_hitch_us(HITCH_MIPS_ADOPT, t0.elapsed().as_micros() as u64);
+        }
+        let mp_rc_t0 = trace.then(std::time::Instant::now);
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -8505,6 +8597,10 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
+        if let Some(t0) = mp_rc_t0 {
+            note_hitch_us(HITCH_MIPS_RECORD, t0.elapsed().as_micros() as u64);
+        }
+        let mp_rm_t0 = trace.then(std::time::Instant::now);
         for s in &seen {
             s.hosted.drained();
         }
@@ -8556,6 +8652,9 @@ impl Host {
         crate::mips::remade(slots.len() as u64);
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
+        if let Some(t0) = mp_rm_t0 {
+            note_hitch_us(HITCH_MIPS_REMAKE, t0.elapsed().as_micros() as u64);
         }
     }
 
@@ -10650,8 +10749,12 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        let lock_t0 = hitch_trace_on().then(std::time::Instant::now);
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let locked = std::time::Instant::now();
+        if let Some(t0) = lock_t0 {
+            note_hitch_us(HITCH_SUBMIT_LOCK, (locked - t0).as_micros() as u64);
+        }
         crate::cardmem::placeline::mover();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
@@ -10789,6 +10892,7 @@ impl Host {
         // Drain the heap while the CPU is still preparing. The late drain
         // covers writes announced during preparation. It can share the copy
         // fence with this drain if neither needs an early graphics wait.
+        let send_copy_early_t0 = hitch_trace_on().then(std::time::Instant::now);
         if crate::heapfeed::queued() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             self.heap_send(this_submission, prelude_sends.as_mut());
@@ -10803,6 +10907,13 @@ impl Host {
             }
             self.signal_copies();
         }
+        if let Some(t0) = send_copy_early_t0 {
+            note_hitch_us(HITCH_SEND_COPY, t0.elapsed().as_micros() as u64);
+        }
+        let steps_t0 = hitch_trace_on().then(std::time::Instant::now);
+        let steps_settled0 = settled;
+        let ask_t0 = steps_t0;
+        let ask_settled0 = settled;
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -10882,6 +10993,10 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
+        if let Some(t0) = ask_t0 {
+            let ask_us = t0.elapsed().saturating_sub(settled - ask_settled0).as_micros() as u64;
+            note_hitch_us(HITCH_STEPS_ASK, ask_us);
+        }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
@@ -10900,6 +11015,11 @@ impl Host {
             }
             Some(waits)
         });
+        let trace_hitch = steps_t0.is_some();
+        let run_t0 = trace_hitch.then(std::time::Instant::now);
+        let run_settled0 = settled;
+        let mut close_us = 0u64;
+        let mut prelude_us = 0u64;
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -10923,7 +11043,7 @@ impl Host {
                     settled += waited;
                 }
             }
-            list.run_deferred(&mut batch);
+            list.run_deferred(&mut batch, trace_hitch);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -10947,9 +11067,17 @@ impl Host {
             let separate = false;
             let standalone = if send_title_list || write_mark || separate {
                 let tail = title_tail.take();
+                let prelude_t0 = trace_hitch.then(std::time::Instant::now);
                 let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
+                if let Some(t0) = prelude_t0 {
+                    prelude_us += t0.elapsed().as_micros() as u64;
+                }
                 if let Some(title) = tail {
+                    let close_t0 = trace_hitch.then(std::time::Instant::now);
                     title.finish_pending_close();
+                    if let Some(t0) = close_t0 {
+                        close_us += t0.elapsed().as_micros() as u64;
+                    }
                 }
                 standalone
             } else {
@@ -10978,7 +11106,11 @@ impl Host {
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
             } else {
+                let close_t0 = trace_hitch.then(std::time::Instant::now);
                 list.finish_pending_close();
+                if let Some(t0) = close_t0 {
+                    close_us += t0.elapsed().as_micros() as u64;
+                }
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -10987,6 +11119,12 @@ impl Host {
                 ends.push(lists.len());
             }
         }
+        if let Some(t0) = run_t0 {
+            let run_us = t0.elapsed().saturating_sub(settled - run_settled0).as_micros() as u64;
+            note_hitch_us(HITCH_STEPS_RUN, run_us);
+            note_hitch_us(HITCH_RUN_CLOSE, close_us);
+        }
+        let prelude_t0 = trace_hitch.then(std::time::Instant::now);
         let mut tail = if share_trailing_prelude(title_tail.is_some(), !prelude.is_empty(), late && fold_barriers) {
             // This maintenance follows the last fence mark. Copy-backs and
             // compares can use its open recording in the same fence group.
@@ -10995,15 +11133,31 @@ impl Host {
             self.flush_prelude(queue, this_submission, &mut prelude, title_tail, &mut lists);
             title_tail.map(SubmissionTail::Title)
         };
+        if let Some(t0) = prelude_t0 {
+            prelude_us += t0.elapsed().as_micros() as u64;
+            note_hitch_us(HITCH_RUN_PRELUDE, prelude_us);
+        }
         crate::cardzones::layers_before(runs.len(), queue);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
+            let cb_t0 = trace_hitch.then(std::time::Instant::now);
             crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
+            if let Some(t0) = cb_t0 {
+                note_hitch_us(HITCH_COPYBACK, t0.elapsed().as_micros() as u64);
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        let flush_t0 = trace_hitch.then(std::time::Instant::now);
         batch.flush();
+        if let Some(t0) = flush_t0 {
+            note_hitch_us(HITCH_STEPS_FLUSH, t0.elapsed().as_micros() as u64);
+        }
+        if let Some(t0) = steps_t0 {
+            let steps_us = t0.elapsed().saturating_sub(settled - steps_settled0).as_micros() as u64;
+            note_hitch_us(HITCH_STEPS, steps_us);
+        }
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -11013,7 +11167,11 @@ impl Host {
         {
             #[cfg(feature = "diagnostics")]
             let snapshots = std::time::Instant::now();
+            let card_bef_snap_t0 = hitch_trace_on().then(std::time::Instant::now);
             crate::shadow::take_snapshots();
+            if let Some(t0) = card_bef_snap_t0 {
+                note_hitch_us(HITCH_CARD_BEFORE, t0.elapsed().as_micros() as u64);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
@@ -11056,9 +11214,11 @@ impl Host {
             static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
                 std::cell::RefCell::new(FastSet::default());
         }
+        let send_copy_late_t0 = hitch_trace_on().then(std::time::Instant::now);
         SENT_OBJECTS.with(|cell| {
             let mut sent_objects = cell.borrow_mut();
             sent_objects.reuse();
+            let obj_t0 = hitch_trace_on().then(std::time::Instant::now);
             for l in runs.iter() {
                 // Diagnostics: the list's uses of textures against the title's
                 // barriers, in the order of submission.
@@ -11078,6 +11238,9 @@ impl Host {
                 if !used.is_empty() {
                     crate::bufobj::submitting(used);
                 }
+            }
+            if let Some(t0) = obj_t0 {
+                note_hitch_us(HITCH_SEND_OBJ, t0.elapsed().as_micros() as u64);
             }
         });
         #[cfg(feature = "diagnostics")]
@@ -11099,6 +11262,9 @@ impl Host {
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
         crate::heapfeed::cut(this_submission);
+        if let Some(t0) = send_copy_late_t0 {
+            note_hitch_us(HITCH_SEND_COPY, t0.elapsed().as_micros() as u64);
+        }
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
         let mut cut_executed = CutExecuted::executed(this_submission);
@@ -11119,6 +11285,7 @@ impl Host {
             crate::sparse::check(this_submission, &held);
         }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        let card_bef_t0 = hitch_trace_on().then(std::time::Instant::now);
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
         if let Some(tail) = tail {
@@ -11126,6 +11293,9 @@ impl Host {
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+        }
+        if let Some(t0) = card_bef_t0 {
+            note_hitch_us(HITCH_CARD_BEFORE, t0.elapsed().as_micros() as u64);
         }
         // The first graphics group signals after the prepended helper lists.
         let defer_sends_signal = if prelude_sends.as_ref().is_some_and(|prelude| !prelude.is_empty()) {
@@ -11177,6 +11347,7 @@ impl Host {
             None
         };
         if late {
+            let mut exec_us = 0u64;
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -11202,8 +11373,14 @@ impl Host {
                 // staging arenas to `this_submission`'s completion on `queue`.
                 // Skipping this wait on `own` lets a 0.05 ms Present finish and
                 // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
+                let exec_t0 = hitch_trace_on().then(std::time::Instant::now);
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends, display)
+                let res = self.send_groups(&mut submitted, queue, &lists, &ends, display);
+                if let Some(t0) = exec_t0 {
+                    exec_us = t0.elapsed().as_micros() as u64;
+                    note_hitch_us(HITCH_EXEC, exec_us);
+                }
+                res
             });
             cut_executed.fire();
             self.card_sent(queue);
@@ -11262,6 +11439,9 @@ impl Host {
             let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
             SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
             note_hitch_us(HITCH_PREP, prep_us);
+            if hitch_trace_on() {
+                note_hitch_us(HITCH_POST_PREP, (prepared.elapsed().as_micros() as u64).saturating_sub(exec_us));
+            }
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -13546,7 +13726,7 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch) {
+    fn run_deferred(&self, batch: &mut Batch, trace_hitch: bool) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         let _zone = larp_tracy::zone!("steps of a list");
@@ -13556,7 +13736,11 @@ impl HostList {
             let mut deferred = self.deferred();
             // Fills held for a close that did not come; with the check,
             // those done at the close against their sources now.
+            let fill_t0 = trace_hitch.then(std::time::Instant::now);
             deferred.at_close.run(false);
+            if let Some(t0) = fill_t0 {
+                note_hitch_us(HITCH_RUN_FILL, t0.elapsed().as_micros() as u64);
+            }
             #[cfg(feature = "diagnostics")]
             deferred.at_close.check();
             // Diagnostics: the constants read in the heap view, as a fill
@@ -13638,6 +13822,9 @@ impl HostList {
                     drop(read);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
+                    if trace_hitch {
+                        note_hitch_us(HITCH_RUN_COPY, since());
+                    }
                     len
                 }
                 &Step::Fill(dst, src, len, made) => {
@@ -13673,6 +13860,9 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     crate::safecopy::count_step(made, read.how(), len);
                     drop(read);
+                    if trace_hitch {
+                        note_hitch_us(HITCH_RUN_FILL, since());
+                    }
                     len
                 }
                 Step::Refresh(shadow, address, len, ask) => {
@@ -13742,6 +13932,9 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                    }
+                    if trace_hitch {
+                        note_hitch_us(HITCH_RUN_WORK, since());
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -14955,6 +15148,38 @@ impl Meter {
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
+                    steps_ms = format_args!("{:.1}", h_us[HITCH_STEPS] as f64 / 1e3),
+                    ask_ms = format_args!("{:.1}", h_us[HITCH_STEPS_ASK] as f64 / 1e3),
+                    run_ms = format_args!("{:.1}", h_us[HITCH_STEPS_RUN] as f64 / 1e3),
+                    copy_ms = format_args!("{:.1}", h_us[HITCH_RUN_COPY] as f64 / 1e3),
+                    fill_ms = format_args!("{:.1}", h_us[HITCH_RUN_FILL] as f64 / 1e3),
+                    work_ms = format_args!("{:.1}", h_us[HITCH_RUN_WORK] as f64 / 1e3),
+                    close_ms = format_args!("{:.1}", h_us[HITCH_RUN_CLOSE] as f64 / 1e3),
+                    prelude_ms = format_args!("{:.1}", h_us[HITCH_RUN_PRELUDE] as f64 / 1e3),
+                    cb_ms = format_args!("{:.1}", h_us[HITCH_COPYBACK] as f64 / 1e3),
+                    lc_ms = format_args!("{:.1}", h_us[HITCH_LIST_CREATE] as f64 / 1e3),
+                    flush_ms = format_args!("{:.1}", h_us[HITCH_STEPS_FLUSH] as f64 / 1e3),
+                    mips_ms = format_args!("{:.1}", h_us[HITCH_MIPS_SEND] as f64 / 1e3),
+                    tex_take_ms = format_args!("{:.1}", h_us[HITCH_TEX_TAKE] as f64 / 1e3),
+                    tex_drain_ms = format_args!("{:.1}", h_us[HITCH_TEX_DRAIN] as f64 / 1e3),
+                    pieces_ms = format_args!("{:.1}", h_us[HITCH_PIECES] as f64 / 1e3),
+                    sparse_ms = format_args!("{:.1}", h_us[HITCH_SPARSE] as f64 / 1e3),
+                    exec_ms = format_args!("{:.1}", h_us[HITCH_EXEC] as f64 / 1e3),
+                    tile_ops = h_us[HITCH_TILE_OPS],
+                    pool_t = h_us[HITCH_POOL_TILES],
+                    mips_ops = h_us[HITCH_MIPS_OPS],
+                    mp_tk_ms = format_args!("{:.1}", h_us[HITCH_MIPS_TAKE] as f64 / 1e3),
+                    mp_ad_ms = format_args!("{:.1}", h_us[HITCH_MIPS_ADOPT] as f64 / 1e3),
+                    mp_rc_ms = format_args!("{:.1}", h_us[HITCH_MIPS_RECORD] as f64 / 1e3),
+                    mp_rm_ms = format_args!("{:.1}", h_us[HITCH_MIPS_REMAKE] as f64 / 1e3),
+                    sc_obj_ms = format_args!("{:.1}", h_us[HITCH_SEND_OBJ] as f64 / 1e3),
+                    sc_hp_ms = format_args!("{:.1}", h_us[HITCH_SEND_HEAP] as f64 / 1e3),
+                    sc_sm_ms = format_args!("{:.1}", h_us[HITCH_SEND_SMALL] as f64 / 1e3),
+                    sub_lk_ms = format_args!("{:.1}", h_us[HITCH_SUBMIT_LOCK] as f64 / 1e3),
+                    send_cp_ms = format_args!("{:.1}", h_us[HITCH_SEND_COPY] as f64 / 1e3),
+                    card_bef_ms = format_args!("{:.1}", h_us[HITCH_CARD_BEFORE] as f64 / 1e3),
+                    post_prep_ms = format_args!("{:.1}", h_us[HITCH_POST_PREP] as f64 / 1e3),
+                    fence_ms = format_args!("{:.1}", h_us[HITCH_FENCE_WAIT] as f64 / 1e3),
                     tex_make_ms = format_args!("{:.1}", h_us[HITCH_TEX_MAKE] as f64 / 1e3),
                     tex_made = h_us[HITCH_TEX_COUNT],
                     draws = frame_draws,

@@ -158,9 +158,9 @@ mod writers;
 
 pub use draw::world_drawn_for;
 pub use host::{
-    alt_enter, ask_display_mode, display_mode_status, on_background_thread, on_every_report,
-    on_failure, on_frame_thread, set_frame_threads,
-    on_report, on_window_input, window_input,
+    alt_enter, ask_display_mode, display_mode_status, hitch_trace_enabled,
+    note_title_fence_wait_us, on_background_thread, on_every_report, on_failure, on_frame_thread,
+    on_report, on_window_input, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

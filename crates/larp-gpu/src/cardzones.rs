@@ -681,12 +681,16 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(t[m.closed].saturating_sub(end));
             end = end.max(t[m.closed]);
         }
+        let last_name = m.marks[m.marks.len() - 1].name.clone();
         SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(Span {
             start: t[0],
             end,
             sent,
-            last: m.marks[m.marks.len() - 1].name.clone(),
+            last: last_name.clone(),
         });
+        if queue == crate::queues::GRAPHICS {
+            record_slow_frame(&m.marks, t, end, last_name.as_ref());
+        }
     }
     if !larp_tracy::ON || !larp_tracy::connected() {
         return;
@@ -720,6 +724,114 @@ struct Sum {
     stretches: u64,
     ticks: u64,
     longest: u64,
+}
+
+type FinishedSlowFrame = (u64, u64, u64, u64, String, u32, Vec<(String, u64)>);
+
+#[derive(Default)]
+struct SlowFrame {
+    frame_start: u64,
+    prev_end: u64,
+    busy_ticks: u64,
+    gap_ticks: u64,
+    max_gap_ticks: u64,
+    max_gap_after: String,
+    last_name: String,
+    lists: u32,
+    by_mark: std::collections::HashMap<String, u64>,
+}
+
+impl SlowFrame {
+    fn push(&mut self, marks: &[(&str, u64)], start: u64, end: u64, last_name: &str, emit: bool) -> Option<FinishedSlowFrame> {
+        if self.prev_end != 0 && start > self.prev_end {
+            let g = start - self.prev_end;
+            self.gap_ticks += g;
+            if g > self.max_gap_ticks {
+                self.max_gap_ticks = g;
+                self.max_gap_after = self.last_name.clone();
+            }
+        }
+        for &(name, dt) in marks {
+            self.busy_ticks += dt;
+            if let Some(entry) = self.by_mark.get_mut(name) {
+                *entry += dt;
+            } else {
+                self.by_mark.insert(name.to_owned(), dt);
+            }
+        }
+        self.lists += 1;
+        self.prev_end = self.prev_end.max(end);
+        self.last_name.clear();
+        self.last_name.push_str(last_name);
+        if last_name == "layer: the present's copy" {
+            let out = if emit && self.frame_start != 0 && end > self.frame_start {
+                let mut top: Vec<(String, u64)> = self.by_mark.drain().collect();
+                top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                top.truncate(5);
+                Some((
+                    end - self.frame_start,
+                    self.busy_ticks,
+                    self.gap_ticks,
+                    self.max_gap_ticks,
+                    std::mem::take(&mut self.max_gap_after),
+                    self.lists,
+                    top,
+                ))
+            } else {
+                self.by_mark.clear();
+                self.max_gap_after.clear();
+                None
+            };
+            self.frame_start = end;
+            self.busy_ticks = 0;
+            self.gap_ticks = 0;
+            self.max_gap_ticks = 0;
+            self.lists = 0;
+            out
+        } else {
+            None
+        }
+    }
+}
+
+static SLOW_FRAME: Mutex<Option<SlowFrame>> = Mutex::new(None);
+
+fn record_slow_frame(marks: &[Mark], t: &[u64], end: u64, last_name: &str) {
+    if marks.is_empty() || t.len() < marks.len() + 1 {
+        return;
+    }
+    let finished = {
+        let mut guard = SLOW_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+        let sf = guard.get_or_insert_with(SlowFrame::default);
+        let pairs: Vec<(&str, u64)> = marks
+            .iter()
+            .enumerate()
+            .map(|(k, mark)| (mark.name.as_ref(), t[k + 1].saturating_sub(t[k])))
+            .collect();
+        sf.push(&pairs, t[0], end, last_name, !crate::pipeline::startup_active())
+    };
+    let Some((total_t, busy_t, gap_t, max_gap_t, max_gap_after, lists, top)) = finished else {
+        return;
+    };
+    let Some(hz) = crate::host::host()
+        .and_then(|h| h.queue_clock(crate::queues::GRAPHICS))
+        .map(|(_, hz)| hz)
+        .filter(|&hz| hz != 0)
+    else {
+        return;
+    };
+    let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+    let total_ms = ms(total_t);
+    if total_ms >= 28.0 {
+        let top_fmt: Vec<String> = top.into_iter().map(|(k, v)| format!("{k}={:.1}ms", ms(v))).collect();
+        tracing::info!(
+            "cardzones: slow gpu frame total_ms={total_ms:.1} busy_ms={:.1} gap_ms={:.1} max_gap_ms={:.1} max_gap_after={max_gap_after:?} lists={lists} top=[{}]",
+            ms(busy_t),
+            ms(gap_t),
+            ms(max_gap_t),
+            top_fmt.join(", "),
+        );
+    }
 }
 
 /// [`Sum`]s by mark name, per host queue.
@@ -1016,5 +1128,33 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod slow_frame_tests {
+    use super::SlowFrame;
+
+    #[test]
+    fn slow_frame_tracks_gaps_busy_and_top_five_marks() {
+        let mut sf = SlowFrame::default();
+        assert!(sf.push(&[("init", 10)], 0, 10, "layer: the present's copy", true).is_none());
+        assert!(sf.push(&[("a", 5), ("b", 30)], 15, 50, "b", true).is_none());
+        assert!(sf.push(&[("c", 20), ("d", 15), ("e", 10), ("f", 2)], 60, 107, "f", true).is_none());
+        let (total, busy, gap, max_gap, max_gap_after, lists, top) = sf
+            .push(&[("a", 25), ("layer: the present's copy", 3)], 109, 137, "layer: the present's copy", true)
+            .expect("frame closes on present copy");
+        assert_eq!(total, 127);
+        assert_eq!(busy, 5 + 30 + 20 + 15 + 10 + 2 + 25 + 3);
+        assert_eq!(gap, 5 + 10 + 2);
+        assert_eq!(max_gap, 10);
+        assert_eq!(max_gap_after, "b");
+        assert_eq!(lists, 3);
+        assert_eq!(top.len(), 5);
+        assert_eq!(top[0], ("a".to_owned(), 30));
+        assert_eq!(top[1], ("b".to_owned(), 30));
+        assert_eq!(top[2], ("c".to_owned(), 20));
+        assert_eq!(top[3], ("d".to_owned(), 15));
+        assert_eq!(top[4], ("e".to_owned(), 10));
     }
 }
