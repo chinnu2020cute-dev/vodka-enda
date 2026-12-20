@@ -35,7 +35,8 @@ macro_rules! percentages {
 
 /// The overlays' own looks the layer keeps in the same settings.ini
 /// (`crates/larp-hle/src/settings/panels.rs`, its `EXTRA`): the F9 panel's
-/// corner, the F10 menu's size and the overlays' opacity. Keep in step.
+/// corner, the F10 menu's size, the overlays' opacity and the View+Menu
+/// shortcut. Keep in step.
 pub(crate) const OVERLAY_SETTINGS: &[title::Setting] = &[
     title::Setting {
         key: "panel_position",
@@ -84,6 +85,25 @@ pub(crate) const OVERLAY_SETTINGS: &[title::Setting] = &[
         when: title::When::Now,
         env: Some("LARP_OVERLAY_OPACITY"),
     },
+    title::Setting {
+        key: "menu_chord",
+        page: Page::Picture,
+        label: "Open the VODKA menu with View+Menu",
+        about: "Holding View and Menu (Back and Start; Create and Options on PlayStation) together on one controller opens and closes the F10 menu, like F10. Turn it off if the game should get that combination.",
+        target: title::Target::PanelScale,
+        choices: &[
+            title::Choice {
+                text: "off",
+                value: 0.0,
+            },
+            title::Choice {
+                text: "on",
+                value: 1.0,
+            },
+        ],
+        when: title::When::Now,
+        env: Some("LARP_MENU_CHORD"),
+    },
 ];
 
 fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
@@ -99,6 +119,7 @@ fn default_detail(def: &title::Setting) -> Option<&'static str> {
         "panel_position" => Some("top-left"),
         "overlay_opacity" => Some("80%"),
         "menu_scale" => Some("100%"),
+        "menu_chord" => Some("on"),
         _ => def.target.layer_default(),
     }
 }

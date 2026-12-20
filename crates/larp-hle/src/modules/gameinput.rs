@@ -543,7 +543,31 @@ fn menu_bits(pad: PadState, keys: &[KeyState], chord: bool) -> u32 {
 // must be on one pad; the chord is reported held like F10, so the menu owns
 // the rising edge and the hold after closing.
 fn menu_chord(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> bool {
-    pads.iter().chain([&hid]).flatten().any(|pad| pad.buttons & (VIEW | MENU) == (VIEW | MENU))
+    menu_chord_on() && pads.iter().chain([&hid]).flatten().any(|pad| pad.buttons & (VIEW | MENU) == (VIEW | MENU))
+}
+
+/// View+Menu opens the menu (`menu_chord`, `LARP_MENU_CHORD`).
+#[cfg(not(test))]
+static MENU_CHORD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+// Per test thread, so a test that turns it off leaves the others alone.
+#[cfg(test)]
+thread_local! {
+    static MENU_CHORD: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+pub(crate) fn set_menu_chord(on: bool) {
+    #[cfg(not(test))]
+    MENU_CHORD.store(on, Ordering::Relaxed);
+    #[cfg(test)]
+    MENU_CHORD.with(|c| c.set(on));
+}
+
+fn menu_chord_on() -> bool {
+    #[cfg(not(test))]
+    let on = MENU_CHORD.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let on = MENU_CHORD.with(std::cell::Cell::get);
+    on
 }
 
 #[cfg(test)]
@@ -569,6 +593,12 @@ fn view_and_menu_have_the_same_toggle_edges_as_f10() {
         pressed
     });
     assert_eq!(edges, [0, 0, TOGGLE, 0, 0, 0, TOGGLE, 0, TOGGLE]);
+
+    // Turned off, the chord is two buttons for the game.
+    set_menu_chord(false);
+    assert!(!menu_chord(&pads, pad(VIEW | MENU)));
+    assert_eq!(menu_bits(pads[0].unwrap(), &[], menu_chord(&pads, None)) & TOGGLE, 0);
+    set_menu_chord(true);
 }
 
 /// While the layer makes the title's pipelines the title gets a pad at

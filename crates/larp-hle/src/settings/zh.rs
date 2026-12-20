@@ -219,6 +219,10 @@ pub(super) fn setting(key: &str) -> Option<(&'static str, &'static str)> {
             "F9 性能浮层及其文字的大小。过大时会自动缩小以适应屏幕。",
         ),
         "panel_position" => ("性能浮层位置", "F9 性能浮层显示在屏幕的哪个角落。"),
+        "menu_chord" => (
+            "用 View+Menu 打开 VODKA 菜单",
+            "在同一个手柄上同时按住 View 和 Menu（Back 和 Start；PlayStation 上为 Create 和 Options），即可像 F10 一样打开或关闭 F10 菜单。若游戏需要这个组合键，请关闭此项。",
+        ),
         "menu_scale" => ("设置菜单大小", "调整 F10 菜单及其文字的大小，菜单始终居中。"),
         "overlay_opacity" => (
             "浮层不透明度",

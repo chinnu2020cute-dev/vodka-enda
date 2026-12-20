@@ -244,6 +244,7 @@ export const settingCopy: Record<string, SettingCopy> = {
     description:
       'How the Sprint key is sent to the game. Match your in-game controller layout.',
   },
+  menu_chord: { label: 'Open the VODKA menu with View+Menu', description: 'Holding View and Menu (Back and Start; Create and Options on PlayStation) together on one controller opens and closes the F10 menu, like F10. Turn it off if the game should get that combination.' },
   swap_face_buttons: {
     label: 'Swap A/B and X/Y',
     description: 'Match Nintendo controller labels in the game and the F10 menu. Keyboard bindings stay unchanged.',

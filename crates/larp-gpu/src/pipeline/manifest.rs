@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 80] = [
+const RUNTIME_ONLY: [&str; 81] = [
     // The wait after ray-tracing structure builds (`crate::rt`): recording only.
     "LARP_RT_SCOPED_BARRIERS",
     // Structure copy waits (`crate::barriers::rtas_copy_barrier`): recording only.
@@ -105,6 +105,7 @@ const RUNTIME_ONLY: [&str; 80] = [
     "LARP_SUBMIT_AHEAD",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_MENU_INPUT_HOLD",
+    "LARP_MENU_CHORD",
     "LARP_GAME_LANGUAGE",
     "LARP_SETTINGS_FILE",
     "LARP_WEATHER_FIX",

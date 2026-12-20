@@ -2054,6 +2054,8 @@ export default {
   "Performance overlay position": "Performance overlay position",
   "Which corner of the screen shows F9.": "Which corner of the screen shows F9.",
   "Settings menu size": "Settings menu size",
+  "Open the VODKA menu with View+Menu": "Open the VODKA menu with View+Menu",
+  "Holding View and Menu (Back and Start; Create and Options on PlayStation) together on one controller opens and closes the F10 menu, like F10. Turn it off if the game should get that combination.": "Holding View and Menu (Back and Start; Create and Options on PlayStation) together on one controller opens and closes the F10 menu, like F10. Turn it off if the game should get that combination.",
   "Resizes the F10 menu and its text. The menu stays centered.": "Resizes the F10 menu and its text. The menu stays centered.",
   "Overlay opacity": "Overlay opacity",
   "Lower values show more of the game behind F9, F10 and notices. Text stays solid.": "Lower values show more of the game behind F9, F10 and notices. Text stays solid.",

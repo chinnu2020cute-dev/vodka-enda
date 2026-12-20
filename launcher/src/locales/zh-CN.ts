@@ -2186,6 +2186,8 @@ export default {
   "Performance overlay position": "性能浮层位置",
   "Which corner of the screen shows F9.": "F9 性能浮层显示在屏幕的哪个角落。",
   "Settings menu size": "设置菜单大小",
+  "Open the VODKA menu with View+Menu": "用 View+Menu 打开 VODKA 菜单",
+  "Holding View and Menu (Back and Start; Create and Options on PlayStation) together on one controller opens and closes the F10 menu, like F10. Turn it off if the game should get that combination.": "在同一个手柄上同时按住 View 和 Menu（Back 和 Start；PlayStation 上为 Create 和 Options），即可像 F10 一样打开或关闭 F10 菜单。若游戏需要这个组合键，请关闭此项。",
   "Resizes the F10 menu and its text. The menu stays centered.": "调整 F10 菜单及其文字的大小，菜单始终居中。",
   "Overlay opacity": "浮层不透明度",
   "Lower values show more of the game behind F9, F10 and notices. Text stays solid.": "数值越低，F9、F10 和提示后面的游戏画面越清楚。文字保持不透明。",

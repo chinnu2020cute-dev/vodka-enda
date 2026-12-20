@@ -1,6 +1,6 @@
 //! The overlays' own looks, set from F10 and the file but held by the layer
-//! alone (`larp_gpu::overlay`): the F9 panel's corner, the F10 menu's size
-//! and the overlays' opacity. They share `panel_scale`'s target, live and
+//! alone (`larp_gpu::overlay`): the F9 panel's corner, the F10 menu's size,
+//! the overlays' opacity and the View+Menu shortcut. They share `panel_scale`'s target, live and
 //! outside the title's block, and the key tells which one is meant.
 
 use super::{Setting, Target, When, layer_default};
@@ -49,6 +49,16 @@ pub(super) const EXTRA: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_OVERLAY_OPACITY"),
     },
+    Setting {
+        key: "menu_chord",
+        page: Page::Picture,
+        label: "Open the VODKA menu with View+Menu",
+        about: "Holding View and Menu (Back and Start; Create and Options on PlayStation) together on one controller opens and closes the F10 menu, like F10. Turn it off if the game should get that combination.",
+        target: Target::PanelScale,
+        choices: &[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }],
+        when: When::Now,
+        env: Some("LARP_MENU_CHORD"),
+    },
 ];
 
 /// A percentage from `min` to `max` in a variable: `85`, `85%` or `0.85`.
@@ -75,6 +85,7 @@ pub(super) fn apply(def: &Setting, value: Option<f64>) {
         "panel_position" => overlay::ask_panel_position(PanelPosition::from_index(value as u32)),
         "overlay_opacity" => overlay::ask_overlay_opacity(percent),
         "menu_scale" => overlay::ask_menu_scale(percent),
+        "menu_chord" => crate::modules::gameinput::set_menu_chord(value != 0.0),
         "panel_scale" => overlay::ask_panel_scale(percent),
         _ => tracing::warn!(key = def.key, "settings: not one of the overlays' looks"),
     }
@@ -96,6 +107,10 @@ mod tests {
             }
             if def.key == "panel_position" {
                 assert_eq!(parse(def, "middle"), None);
+                continue;
+            }
+            if def.key == "menu_chord" {
+                assert_eq!(parse(def, "maybe"), None);
                 continue;
             }
             let (lo, hi) = if def.key == "menu_scale" { (75, 115) } else { (40, 100) };

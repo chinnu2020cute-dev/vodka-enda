@@ -90,7 +90,8 @@ const DISPLAY: &[Keys] = &[
 ];
 
 const CONTROLLER: Keys = keys("Controller", &[
-    "swap_face_buttons", "left_stick_sensitivity", "left_stick_curve", "right_stick_sensitivity", "right_stick_curve",
+    "swap_face_buttons", "menu_chord", "left_stick_sensitivity", "left_stick_curve", "right_stick_sensitivity",
+    "right_stick_curve",
 ]);
 
 const ADVANCED: &[Keys] = &[
@@ -569,7 +570,7 @@ mod tests {
             }
         }
         for key in ["left_stick_sensitivity", "left_stick_curve", "right_stick_sensitivity", "right_stick_curve",
-                    "swap_face_buttons"] {
+                    "swap_face_buttons", "menu_chord"] {
             if defined(key) {
                 assert_eq!(tab_of(key), Some(Tab::Controls), "{key}");
             }
