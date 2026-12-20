@@ -1,16 +1,28 @@
-//! Opt-in early recording for CPU texture uploads. The original queue stays authoritative.
-//! One bounded offer per drain. Only the submitting thread executes command lists.
-use super::{FastMap, HOST, Small};
+//! Early recording for CPU texture uploads (on by default; `LARP_MIP_EARLY=0` disables).
+//! The original queue stays authoritative. Multiple bounded offers run in flight
+//! across a small worker pool, preserving and remapping tickets across budgeted splits.
+//! Only the submitting thread executes command lists.
+use super::{FastMap, FastSet, HOST, Small};
 use crate::mips::Op;
 use crate::texevents::Hosted;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use windows::Win32::Graphics::Direct3D12::*;
 
-const MIN_OPS: usize = 256;
-const MIN_UPLOADS: usize = 32;
-const MAX_UPLOADS: usize = 256;
-const MAX_REGIONS: usize = 4096;
+const MIN_OPS: usize = 16;
+const MIN_UPLOADS: usize = 8;
+const MAX_UPLOADS: usize = 64;
+const MAX_REGIONS: usize = 1024;
+const MAX_OFFER_OPS: usize = 256;
+const MAX_OFFERS: usize = 48;
+const WORKERS: usize = 4;
+const MAX_QUEUED_JOBS: usize = 64;
+const ADOPT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_micros(500);
+
+const STATE_QUEUED: u8 = 0;
+const STATE_RUNNING: u8 = 1;
+const STATE_CANCELLED: u8 = 2;
 
 static CHECKED: AtomicU64 = AtomicU64::new(0);
 static OFFERED: AtomicU64 = AtomicU64::new(0);
@@ -38,45 +50,98 @@ pub(super) fn line() {
     );
 }
 
+fn parse_mip_early(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 fn enabled() -> bool {
     static ENABLE: OnceLock<bool> = OnceLock::new();
-    *ENABLE.get_or_init(|| std::env::var("LARP_MIP_EARLY").as_deref() == Ok("1"))
+    *ENABLE.get_or_init(|| parse_mip_early(std::env::var("LARP_MIP_EARLY").ok().as_deref()))
 }
 
 pub(super) enum ResolvedOp {
     Upload {
         op_idx: usize,
         into: usize,
+        mask: Option<u64>,
     },
     GpuUpload {
         op_idx: usize,
         into: usize,
+        subresource: u32,
     },
     Copy {
         op_idx: usize,
         from: usize,
         into: usize,
+        dst_mask: Option<u64>,
     },
 }
 
-// A candidate must be a fresh COPY_DEST used exactly once, by a CPU
-// upload. No source of a copy, shared target, GPU detile, or previously
-// readable texture can move ahead of its original position.
+pub(super) fn subresource_mask(subresources: impl Iterator<Item = u32>) -> Option<u64> {
+    let mut mask = 0u64;
+    for s in subresources {
+        if s >= 64 {
+            return None;
+        }
+        mask |= 1u64 << s;
+    }
+    Some(mask)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TargetUse {
+    uploads: u8,
+    blocked: bool,
+    other_dst_mask: u64,
+}
+
+impl TargetUse {
+    fn allows_upload(self, mask: Option<u64>) -> bool {
+        if self.uploads != 1 || self.blocked {
+            return false;
+        }
+        match mask {
+            Some(m) => (m & self.other_dst_mask) == 0,
+            None => self.other_dst_mask == 0,
+        }
+    }
+}
+
+// A candidate must be a fresh COPY_DEST touched by exactly one CPU upload
+// whose subresources are disjoint from any GpuUpload or Copy destination on
+// the same texture, and never read as a Copy source.
 fn candidates(ops: &[ResolvedOp], n: usize, fresh: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
-    let mut uses = vec![0u8; n];
+    let mut uses = vec![TargetUse::default(); n];
     for op in ops {
         match *op {
-            ResolvedOp::Upload { into, .. } => uses[into] = uses[into].saturating_add(1),
-            ResolvedOp::GpuUpload { into, .. } => uses[into] = 2,
-            ResolvedOp::Copy { from, into, .. } => {
-                uses[from] = 2;
-                uses[into] = 2;
+            ResolvedOp::Upload { into, .. } => {
+                uses[into].uploads = uses[into].uploads.saturating_add(1);
+            }
+            ResolvedOp::GpuUpload { into, subresource, .. } => {
+                if subresource < 64 {
+                    uses[into].other_dst_mask |= 1u64 << subresource;
+                } else {
+                    uses[into].blocked = true;
+                }
+            }
+            ResolvedOp::Copy { from, into, dst_mask, .. } => {
+                uses[from].blocked = true;
+                match dst_mask {
+                    Some(m) => uses[into].other_dst_mask |= m,
+                    None => uses[into].blocked = true,
+                }
             }
         }
     }
     ops.iter()
         .filter_map(|op| match *op {
-            ResolvedOp::Upload { op_idx, into } if uses[into] == 1 && fresh(into) => {
+            ResolvedOp::Upload { op_idx, into, mask }
+                if uses[into].allows_upload(mask) && fresh(into) =>
+            {
                 Some((op_idx, into))
             }
             _ => None,
@@ -116,42 +181,108 @@ pub(super) unsafe fn record(
 struct Item {
     index: usize,
     target: Arc<Hosted>,
-    texture: ID3D12Resource,
     buffer: ID3D12Resource,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+}
+
+struct RecordedItem {
+    index: usize,
+    target: Arc<Hosted>,
+    texture: ID3D12Resource,
+    buffer: ID3D12Resource,
+    copies_len: usize,
 }
 
 // Drop a discarded closed list before its allocator and resource references.
 struct Ready {
     list: ID3D12GraphicsCommandList,
     lease: crate::allocators::Lease,
-    items: Vec<Item>,
+    items: Vec<RecordedItem>,
 }
 
 struct Job {
     items: Vec<Item>,
     done: mpsc::SyncSender<Ready>,
+    state: Arc<AtomicU8>,
 }
 
 fn record_batch(items: Vec<Item>) -> Option<Ready> {
+    // Resolve textures before opening a BULK_DIRECT list so allocators are
+    // never held open across resource creation and empty batches never touch the pool.
+    let mut resolved = Vec::with_capacity(items.len());
+    for item in items {
+        let texture = item.target.made().cloned().or_else(|| {
+            let _ = item.target.make_early();
+            item.target.made().cloned()
+        });
+        if let Some(texture) = texture {
+            resolved.push((item, texture));
+        }
+    }
+    if resolved.is_empty() {
+        return None;
+    }
     // Never initiate device creation from the helper.
     let host = HOST.get()?.as_ref()?;
     let (lease, list) = host.small_list()?;
-    for item in &items {
+    let mut recorded = Vec::with_capacity(resolved.len());
+    for (item, texture) in resolved {
         // SAFETY: this worker alone records the dedicated list. Each item pins
         // both resources and owns the exact footprints from the queued op.
         // On adoption the ordinary drain holds them to the submission fence.
-        unsafe { record(&list, &item.texture, &item.buffer, &item.copies) };
+        unsafe { record(&list, &texture, &item.buffer, &item.copies) };
+        recorded.push(RecordedItem {
+            index: item.index,
+            target: item.target,
+            texture,
+            buffer: item.buffer,
+            copies_len: item.copies.len(),
+        });
     }
     // SAFETY: no concurrent user of this open list. Only publish after Close.
     if unsafe { list.Close() }.is_err() {
         drop(list);
         return None;
     }
-    Some(Ready { list, lease, items })
+    Some(Ready { list, lease, items: recorded })
 }
 
-static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+struct WorkerPool {
+    queue: Mutex<VecDeque<Job>>,
+    work: Condvar,
+}
+
+impl WorkerPool {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::with_capacity(MAX_QUEUED_JOBS)),
+            work: Condvar::new(),
+        }
+    }
+
+    fn try_send(&self, job: Job) -> bool {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= MAX_QUEUED_JOBS {
+            return false;
+        }
+        queue.push_back(job);
+        drop(queue);
+        self.work.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Job {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = queue.pop_front() {
+                return job;
+            }
+            queue = self.work.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+static WORKER: OnceLock<Option<Arc<WorkerPool>>> = OnceLock::new();
 
 // Called outside OPS, including on an empty drain. Producers never create
 // a thread under the queue lock or wait for its initialization.
@@ -160,31 +291,59 @@ pub(crate) fn prepare() {
         return;
     }
     WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Job>(1);
-        std::thread::Builder::new()
-            .name("larp-mip-early".into())
-            .spawn(move || {
-                larp_tracy::thread_name("larp-mip-early");
-                for job in rx {
-                    if let Some(ready) = record_batch(job.items) {
-                        // A late list is simply destroyed, never submitted.
-                        let _ = job.done.try_send(ready);
+        let pool = Arc::new(WorkerPool::new());
+        let mut started = 0usize;
+        for i in 0..WORKERS {
+            let p = pool.clone();
+            let thread_name = format!("larp-mip-early-{i}");
+            let spawn_name = thread_name.clone();
+            if std::thread::Builder::new()
+                .name(spawn_name)
+                .spawn(move || {
+                    larp_tracy::thread_name(&thread_name);
+                    loop {
+                        let job = p.pop();
+                        if job
+                            .state
+                            .compare_exchange(STATE_QUEUED, STATE_RUNNING, AcqRel, Acquire)
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        if let Some(ready) = record_batch(job.items) {
+                            // A late list is simply destroyed, never submitted.
+                            let _ = job.done.try_send(ready);
+                        }
                     }
-                }
-            })
-            .ok()?;
-        Some(tx)
+                })
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
+        (started > 0).then_some(pool)
     });
 }
 
-// A queue and its one-shot completion travel together through take(). No
+struct PendingOffer {
+    rx: mpsc::Receiver<Ready>,
+    offered: Vec<usize>,
+    target_ptrs: Vec<usize>,
+    remap: Option<FastMap<usize, usize>>,
+    state: Arc<AtomicU8>,
+}
+
+// A queue and its one-shot completions travel together through take(). No
 // global ready slot or recycled generation can leak a result into a later drain.
 pub(crate) struct Batch {
     ops: Vec<Op>,
-    ticket: Ticket,
+    op_uses: Option<FastMap<usize, TargetUse>>,
+    offers: Vec<PendingOffer>,
+    offered_targets: Option<FastSet<usize>>,
+    offered_end: usize,
 }
 
-pub(crate) struct Ticket(Option<mpsc::Receiver<Ready>>);
+pub(crate) struct Ticket(Vec<PendingOffer>);
 
 impl Default for Batch {
     fn default() -> Self {
@@ -192,98 +351,484 @@ impl Default for Batch {
     }
 }
 
+fn build_old_to_new(take: &[bool], want: bool) -> Vec<Option<usize>> {
+    let mut old_to_new = Vec::with_capacity(take.len());
+    let mut next_new = 0usize;
+    for &keep in take {
+        if keep == want {
+            old_to_new.push(Some(next_new));
+            next_new += 1;
+        } else {
+            old_to_new.push(None);
+        }
+    }
+    old_to_new
+}
+
+fn remap_subset(
+    take: &[bool],
+    want: bool,
+    old_to_new: &[Option<usize>],
+    cur_offered: &[usize],
+    prev_remap: Option<&FastMap<usize, usize>>,
+) -> Option<(Vec<usize>, FastMap<usize, usize>)> {
+    if !cur_offered.iter().all(|&cur| take.get(cur).copied() == Some(want)) {
+        return None;
+    }
+    let mut new_offered = Vec::with_capacity(cur_offered.len());
+    for &cur in cur_offered {
+        new_offered.push(old_to_new.get(cur).copied().flatten()?);
+    }
+    let mut new_remap = FastMap::with_capacity_and_hasher(cur_offered.len(), Default::default());
+    if let Some(prev) = prev_remap {
+        for (&orig, &cur) in prev {
+            let new_idx = old_to_new.get(cur).copied().flatten()?;
+            new_remap.insert(orig, new_idx);
+        }
+    } else {
+        for (&cur, &new_idx) in cur_offered.iter().zip(&new_offered) {
+            new_remap.insert(cur, new_idx);
+        }
+    }
+    Some((new_offered, new_remap))
+}
+
+fn advance_on_too_few(window_len: usize) -> bool {
+    window_len >= MAX_OFFER_OPS
+}
+
 impl Batch {
     pub(crate) const fn new() -> Self {
         Self {
             ops: Vec::new(),
-            ticket: Ticket(None),
+            op_uses: None,
+            offers: Vec::new(),
+            offered_targets: None,
+            offered_end: 0,
+        }
+    }
+
+    fn maybe_offer(&mut self) {
+        if !enabled() || WORKER.get().and_then(Option::as_ref).is_none() {
+            return;
+        }
+        let targets = self.offered_targets.get_or_insert_with(FastSet::default);
+        let ops = &self.ops;
+        let all_counts = self.op_uses.get_or_insert_with(|| uses(ops));
+        while self.offers.len() < MAX_OFFERS
+            && self.ops.len().saturating_sub(self.offered_end) >= MIN_OPS
+        {
+            CHECKED.fetch_add(1, Relaxed);
+            let slice_end = (self.offered_end + MAX_OFFER_OPS).min(self.ops.len());
+            match offer(
+                &self.ops[self.offered_end..slice_end],
+                self.offered_end,
+                all_counts,
+                targets,
+            ) {
+                OfferOutcome::Sent { pending, consumed } => {
+                    self.offers.push(pending);
+                    self.offered_end += consumed.max(1);
+                }
+                OfferOutcome::Busy => break,
+                OfferOutcome::TooFew => {
+                    if advance_on_too_few(slice_end - self.offered_end) {
+                        self.offered_end = slice_end;
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
     }
 
     pub(crate) fn extend(&mut self, ops: impl IntoIterator<Item = Op>) {
-        let before = self.ops.len();
-        self.ops.extend(ops);
-        if before < MIN_OPS && self.ops.len() >= MIN_OPS && enabled() {
-            CHECKED.fetch_add(1, Relaxed);
-            self.ticket.0 = offer(&self.ops[..MIN_OPS]);
+        let counts = self.op_uses.get_or_insert_with(FastMap::default);
+        for op in ops {
+            track_op_uses(counts, &op);
+            self.ops.push(op);
+        }
+        if self.offers.len() < MAX_OFFERS
+            && self.ops.len().saturating_sub(self.offered_end) >= MIN_OPS
+        {
+            self.maybe_offer();
         }
     }
 
     pub(crate) fn take(&mut self) -> (Vec<Op>, Ticket) {
-        (std::mem::take(&mut self.ops), Ticket(self.ticket.0.take()))
+        self.offered_end = 0;
+        if let Some(counts) = self.op_uses.as_mut() {
+            counts.clear();
+        }
+        if let Some(targets) = self.offered_targets.as_mut() {
+            targets.clear();
+        }
+        (std::mem::take(&mut self.ops), Ticket(std::mem::take(&mut self.offers)))
+    }
+
+    pub(crate) fn take_budgeted(&mut self, max_shows: usize) -> (Vec<Op>, usize, Ticket) {
+        let meta: Vec<OpMeta> = self.ops.iter().map(op_meta).collect();
+        let (take, shows) = partition_budgeted_plan(&meta, max_shows);
+        if take.iter().all(|&t| t) {
+            let (ops, ticket) = self.take();
+            (ops, shows, ticket)
+        } else {
+            let old_to_taken = build_old_to_new(&take, true);
+            let old_to_rem = build_old_to_new(&take, false);
+            let mut taken_offers = Vec::new();
+            let mut kept_offers = Vec::new();
+            for mut p in std::mem::take(&mut self.offers) {
+                if let Some((_, map)) = remap_subset(&take, true, &old_to_taken, &p.offered, p.remap.as_ref()) {
+                    p.remap = Some(map);
+                    taken_offers.push(p);
+                } else if let Some((new_offered, map)) =
+                    remap_subset(&take, false, &old_to_rem, &p.offered, p.remap.as_ref())
+                {
+                    p.offered = new_offered;
+                    p.remap = Some(map);
+                    kept_offers.push(p);
+                } else {
+                    let _ = p.state.compare_exchange(STATE_QUEUED, STATE_CANCELLED, AcqRel, Acquire);
+                }
+            }
+            let all = std::mem::take(&mut self.ops);
+            let mut taken = Vec::with_capacity(all.len());
+            let mut remaining = Vec::new();
+            for (op, keep) in all.into_iter().zip(take) {
+                if keep {
+                    taken.push(op);
+                } else {
+                    remaining.push(op);
+                }
+            }
+            self.ops = remaining;
+            self.op_uses = Some(uses(&self.ops));
+            self.offers = kept_offers;
+            self.offered_end = 0;
+            let targets = self.offered_targets.get_or_insert_with(FastSet::default);
+            targets.clear();
+            for p in &self.offers {
+                targets.extend(p.target_ptrs.iter().copied());
+            }
+            self.maybe_offer();
+            (taken, shows, Ticket(taken_offers))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpMeta {
+    is_shows: bool,
+    deferrable: bool,
+    handle: u64,
+    tex_a: usize,
+    tex_b: usize,
+}
+
+fn op_meta(op: &Op) -> OpMeta {
+    match op {
+        Op::Upload { into, .. } | Op::GpuUpload { into, .. } => OpMeta {
+            is_shows: false,
+            deferrable: true,
+            handle: 0,
+            tex_a: Arc::as_ptr(into) as usize,
+            tex_b: 0,
+        },
+        Op::Copy { from, into, .. } => OpMeta {
+            is_shows: false,
+            deferrable: true,
+            handle: 0,
+            tex_a: Arc::as_ptr(from) as usize,
+            tex_b: Arc::as_ptr(into) as usize,
+        },
+        Op::Shows {
+            handle,
+            hosted,
+            deferrable,
+        } => OpMeta {
+            is_shows: true,
+            deferrable: *deferrable,
+            handle: *handle,
+            tex_a: Arc::as_ptr(hosted) as usize,
+            tex_b: 0,
+        },
+    }
+}
+
+/// O(N) backward-dependency-preserving partition for bounded per-frame mip draining.
+/// Always takes every non-deferrable `Op::Shows` plus its transitive dependencies
+/// (by `handle` and `Arc<Hosted>` pointer), then fills the remaining deferrable
+/// show and op budgets left-to-right without reordering dependent ops.
+fn partition_budgeted_plan(meta: &[OpMeta], max_shows: usize) -> (Vec<bool>, usize) {
+    let total_ops = meta.len();
+    let total_shows = meta.iter().filter(|m| m.is_shows).count();
+    if total_ops == 0 || max_shows == usize::MAX {
+        return (vec![true; total_ops], total_shows);
+    }
+    let effective_shows = if max_shows > 0 && total_shows > 512 {
+        max_shows.max((total_shows / 6).min(128))
+    } else {
+        max_shows
+    };
+    let effective_ops = if effective_shows == 0 {
+        0
+    } else if total_ops > 1024 {
+        effective_shows.saturating_mul(2).max((total_ops / 8).min(256))
+    } else {
+        effective_shows.saturating_mul(2).max(1)
+    };
+
+    let mut must_take = vec![false; total_ops];
+    let mut need_handles = FastSet::default();
+    let mut need_tex = FastSet::default();
+    for (i, m) in meta.iter().enumerate().rev() {
+        let required = (m.is_shows && !m.deferrable)
+            || (m.handle != 0 && need_handles.contains(&m.handle))
+            || (m.tex_a != 0 && need_tex.contains(&m.tex_a))
+            || (m.tex_b != 0 && need_tex.contains(&m.tex_b));
+        if required {
+            must_take[i] = true;
+            if m.handle != 0 {
+                need_handles.insert(m.handle);
+            }
+            if m.tex_a != 0 {
+                need_tex.insert(m.tex_a);
+            }
+            if m.tex_b != 0 {
+                need_tex.insert(m.tex_b);
+            }
+        }
+    }
+
+    let mut take = vec![false; total_ops];
+    let mut deferred_handles = FastSet::default();
+    let mut deferred_tex = FastSet::default();
+    let mut taken_def_shows = 0usize;
+    let mut taken_def_ops = 0usize;
+    let mut taken_shows = 0usize;
+    for (i, m) in meta.iter().enumerate() {
+        if must_take[i] {
+            take[i] = true;
+            if m.is_shows {
+                taken_shows += 1;
+            }
+            continue;
+        }
+        let blocked = (m.handle != 0 && deferred_handles.contains(&m.handle))
+            || (m.tex_a != 0 && deferred_tex.contains(&m.tex_a))
+            || (m.tex_b != 0 && deferred_tex.contains(&m.tex_b));
+        let fits = !blocked
+            && taken_def_ops < effective_ops
+            && (!m.is_shows || taken_def_shows < effective_shows);
+        if fits {
+            take[i] = true;
+            taken_def_ops += 1;
+            if m.is_shows {
+                taken_def_shows += 1;
+                taken_shows += 1;
+            }
+        } else {
+            if m.handle != 0 {
+                deferred_handles.insert(m.handle);
+            }
+            if m.tex_a != 0 {
+                deferred_tex.insert(m.tex_a);
+            }
+            if m.tex_b != 0 {
+                deferred_tex.insert(m.tex_b);
+            }
+        }
+    }
+    (take, taken_shows)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TargetUseKind {
+    Upload,
+    GpuUpload(u32),
+    CopyFrom,
+    CopyInto(Option<u64>),
+}
+
+fn apply_target_use(counts: &mut FastMap<usize, TargetUse>, ptr: usize, kind: TargetUseKind) {
+    match kind {
+        TargetUseKind::Upload => {
+            let entry = counts.entry(ptr).or_default();
+            entry.uploads = entry.uploads.saturating_add(1);
+        }
+        TargetUseKind::GpuUpload(subresource) => {
+            let entry = counts.entry(ptr).or_default();
+            if subresource < 64 {
+                entry.other_dst_mask |= 1u64 << subresource;
+            } else {
+                entry.blocked = true;
+            }
+        }
+        TargetUseKind::CopyFrom => {
+            counts.entry(ptr).or_default().blocked = true;
+        }
+        TargetUseKind::CopyInto(mask) => {
+            let dst = counts.entry(ptr).or_default();
+            match mask {
+                Some(m) => dst.other_dst_mask |= m,
+                None => dst.blocked = true,
+            }
+        }
     }
 }
 
 // Mark every occurrence, even a Copy which fails to resolve in the drain.
 // Shows is a publication after the copy phase, not another GPU access.
-fn uses(ops: &[Op]) -> FastMap<usize, u8> {
-    let mut uses = FastMap::default();
-    let mut mark = |t: &Arc<Hosted>, count: u8| {
-        let entry = uses.entry(Arc::as_ptr(t) as usize).or_insert(0u8);
-        *entry = entry.saturating_add(count);
-    };
+fn track_op_uses(counts: &mut FastMap<usize, TargetUse>, op: &Op) {
+    match op {
+        Op::Upload { into, .. } => {
+            apply_target_use(counts, Arc::as_ptr(into) as usize, TargetUseKind::Upload);
+        }
+        Op::GpuUpload { into, subresource, .. } => {
+            apply_target_use(
+                counts,
+                Arc::as_ptr(into) as usize,
+                TargetUseKind::GpuUpload(*subresource),
+            );
+        }
+        Op::Copy { from, into, subresources, .. } => {
+            apply_target_use(counts, Arc::as_ptr(from) as usize, TargetUseKind::CopyFrom);
+            apply_target_use(
+                counts,
+                Arc::as_ptr(into) as usize,
+                TargetUseKind::CopyInto(subresource_mask(subresources.iter().map(|&(_, d)| d))),
+            );
+        }
+        Op::Shows { .. } => {}
+    }
+}
+
+fn uses(ops: &[Op]) -> FastMap<usize, TargetUse> {
+    let mut counts = FastMap::with_capacity_and_hasher(ops.len(), Default::default());
     for op in ops {
-        match op {
-            Op::Upload { into, .. } => mark(into, 1),
-            Op::GpuUpload { into, .. } => mark(into, 2),
-            Op::Copy { from, into, .. } => {
-                mark(from, 2);
-                mark(into, 2);
+        track_op_uses(&mut counts, op);
+    }
+    counts
+}
+
+fn eligible_upload(
+    counts: &FastMap<usize, TargetUse>,
+    target: &Arc<Hosted>,
+    copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+) -> bool {
+    let Some(u) = counts.get(&(Arc::as_ptr(target) as usize)) else {
+        return false;
+    };
+    u.allows_upload(subresource_mask(copies.iter().map(|&(s, _)| s)))
+}
+
+enum OfferOutcome {
+    Sent { pending: PendingOffer, consumed: usize },
+    Busy,
+    TooFew,
+}
+
+fn scan_offer_slice(
+    entries: &[(bool, usize)],
+    max_uploads: usize,
+    max_regions: usize,
+) -> (Vec<usize>, usize) {
+    let mut selected = Vec::new();
+    let mut regions = 0usize;
+    let mut consumed = entries.len();
+    for (local_idx, &(eligible, copies_len)) in entries.iter().enumerate() {
+        if !eligible {
+            continue;
+        }
+        if copies_len > max_regions.saturating_sub(regions) {
+            if selected.is_empty() {
+                continue;
             }
-            Op::Shows { .. } => {}
+            consumed = local_idx;
+            break;
+        }
+        regions += copies_len;
+        selected.push(local_idx);
+        if selected.len() == max_uploads {
+            consumed = local_idx + 1;
+            break;
         }
     }
-    uses
+    (selected, consumed)
 }
 
-fn unique(counts: &FastMap<usize, u8>, target: &Arc<Hosted>) -> bool {
-    counts.get(&(Arc::as_ptr(target) as usize)) == Some(&1)
-}
-
-fn offer(ops: &[Op]) -> Option<mpsc::Receiver<Ready>> {
-    let tx = WORKER.get()?.as_ref()?;
-    let counts = uses(ops);
-    let mut items = Vec::new();
-    let mut regions = 0;
-    for (index, op) in ops.iter().enumerate() {
+fn offer(
+    ops: &[Op],
+    base_offset: usize,
+    all_counts: &FastMap<usize, TargetUse>,
+    already_offered: &mut FastSet<usize>,
+) -> OfferOutcome {
+    let Some(pool) = WORKER.get().and_then(Option::as_ref) else {
+        return OfferOutcome::Busy;
+    };
+    let entries: Vec<(bool, usize)> = ops
+        .iter()
+        .map(|op| match op {
+            Op::Upload {
+                into, copies, ..
+            } => {
+                let ptr = Arc::as_ptr(into) as usize;
+                let eligible = eligible_upload(all_counts, into, copies)
+                    && !into.ready()
+                    && !copies.is_empty()
+                    && !already_offered.contains(&ptr);
+                (eligible, copies.len())
+            }
+            _ => (false, 0),
+        })
+        .collect();
+    let (selected, consumed) = scan_offer_slice(&entries, MAX_UPLOADS, MAX_REGIONS);
+    if selected.len() < MIN_UPLOADS {
+        return OfferOutcome::TooFew;
+    }
+    let mut items = Vec::with_capacity(selected.len());
+    let mut offered = Vec::with_capacity(selected.len());
+    let mut target_ptrs = Vec::with_capacity(selected.len());
+    for local_idx in selected {
         let Op::Upload {
             into,
             buffer,
             copies,
             ..
-        } = op
+        } = &ops[local_idx]
         else {
             continue;
         };
-        if !unique(&counts, into) || into.ready() || copies.is_empty() {
-            continue;
-        }
-        let Some(texture) = into.made() else { continue };
-        if copies.len() > MAX_REGIONS - regions {
-            break;
-        }
-        regions += copies.len();
+        let index = base_offset + local_idx;
+        offered.push(index);
+        target_ptrs.push(Arc::as_ptr(into) as usize);
         items.push(Item {
             index,
             target: into.clone(),
-            texture: texture.clone(),
             buffer: buffer.clone(),
             copies: copies.clone(),
         });
-        if items.len() == MAX_UPLOADS {
-            break;
-        }
-    }
-    if items.len() < MIN_UPLOADS {
-        return None;
     }
     let (done, rx) = mpsc::sync_channel(1);
+    let state = Arc::new(AtomicU8::new(STATE_QUEUED));
     OFFERED.fetch_add(1, Relaxed);
-    if tx.try_send(Job { items, done }).is_err() {
+    if !pool.try_send(Job { items, done, state: state.clone() }) {
         BUSY.fetch_add(1, Relaxed);
-        return None;
+        return OfferOutcome::Busy;
     }
-    Some(rx)
+    for &ptr in &target_ptrs {
+        already_offered.insert(ptr);
+    }
+    OfferOutcome::Sent {
+        pending: PendingOffer {
+            rx,
+            offered,
+            target_ptrs,
+            remap: None,
+            state,
+        },
+        consumed,
+    }
 }
 
 // Both sets are in original op order. Reject the entire list before mutating
@@ -308,6 +853,56 @@ fn all_match(
     true
 }
 
+fn collect_offers<T>(
+    offers: Vec<(mpsc::Receiver<T>, Option<FastMap<usize, usize>>, Arc<AtomicU8>)>,
+    wait_budget: std::time::Duration,
+) -> (Vec<(usize, T, Option<FastMap<usize, usize>>)>, u64, u64) {
+    let mut ready_list = Vec::with_capacity(offers.len());
+    let mut running = Vec::new();
+    let mut late = 0u64;
+    let mut failed = 0u64;
+    for (offer_idx, (rx, remap, state)) in offers.into_iter().enumerate() {
+        match rx.try_recv() {
+            Ok(ready) => ready_list.push((offer_idx, ready, remap)),
+            Err(mpsc::TryRecvError::Disconnected) => failed += 1,
+            Err(mpsc::TryRecvError::Empty) => {
+                if state
+                    .compare_exchange(STATE_QUEUED, STATE_CANCELLED, AcqRel, Acquire)
+                    .is_ok()
+                {
+                    late += 1;
+                } else {
+                    running.push((offer_idx, rx, remap));
+                }
+            }
+        }
+    }
+    if !running.is_empty() {
+        let deadline = std::time::Instant::now() + wait_budget;
+        for (offer_idx, rx, remap) in running {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            let received = if rem.is_zero() {
+                match rx.try_recv() {
+                    Ok(ready) => Ok(ready),
+                    Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Err(mpsc::RecvTimeoutError::Disconnected)
+                    }
+                }
+            } else {
+                rx.recv_timeout(rem)
+            };
+            match received {
+                Ok(ready) => ready_list.push((offer_idx, ready, remap)),
+                Err(mpsc::RecvTimeoutError::Timeout) => late += 1,
+                Err(mpsc::RecvTimeoutError::Disconnected) => failed += 1,
+            }
+        }
+    }
+    ready_list.sort_unstable_by_key(|(idx, _, _)| *idx);
+    (ready_list, late, failed)
+}
+
 impl Ticket {
     pub(super) fn adopt(
         self,
@@ -316,59 +911,87 @@ impl Ticket {
         n: usize,
         fresh: impl Fn(usize) -> bool,
         texture_matches: impl Fn(usize, &ID3D12Resource) -> bool,
-    ) -> Option<Small> {
-        let ready = match self.0?.try_recv() {
-            Ok(ready) => ready,
-            Err(mpsc::TryRecvError::Empty) => {
-                LATE.fetch_add(1, Relaxed);
-                return None;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                FAILED.fetch_add(1, Relaxed);
-                return None;
-            }
-        };
+    ) -> Vec<Small> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
         let allowed = candidates(resolved, n, fresh);
         let counts = uses(ops);
-        let mut items = ready.items.iter();
-        let valid = all_match(
-            ready.items.iter().map(|i| i.index),
-            &allowed,
-            |index, slot| {
-                let Some(i) = items.next() else { return false };
-                let Some(Op::Upload {
-                    into,
-                    buffer,
-                    copies,
-                    ..
-                }) = ops.get(index)
-                else {
-                    return false;
-                };
-                // The Batch is append-only before take. No footprints have been
-                // moved or modified yet. The same indices still own the originals.
-                Arc::ptr_eq(&i.target, into)
-                    && unique(&counts, into)
-                    && !into.ready()
-                    && *buffer == i.buffer
-                    && texture_matches(slot, &i.texture)
-                    && copies.len() == i.copies.len()
-            },
-        );
-        if !valid {
-            CONFLICT.fetch_add(1, Relaxed);
-            return None;
+        let mut claimed_ops = FastSet::default();
+        let mut adopted = Vec::new();
+        let pending = self
+            .0
+            .into_iter()
+            .map(|p| (p.rx, p.remap, p.state))
+            .collect();
+        let (ready_list, late, failed) = collect_offers(pending, ADOPT_WAIT_BUDGET);
+        if late != 0 {
+            LATE.fetch_add(late, Relaxed);
         }
-        let mut regions = 0;
-        for item in &ready.items {
-            if let Op::Upload { copies, .. } = &mut ops[item.index] {
-                regions += copies.len() as u64;
-                copies.clear();
+        if failed != 0 {
+            FAILED.fetch_add(failed, Relaxed);
+        }
+        for (_, mut ready, remap) in ready_list {
+            if let Some(map) = remap {
+                let mut ok = true;
+                for item in &mut ready.items {
+                    if let Some(&new_idx) = map.get(&item.index) {
+                        item.index = new_idx;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    CONFLICT.fetch_add(1, Relaxed);
+                    continue;
+                }
             }
+            let mut items = ready.items.iter();
+            let valid = all_match(
+                ready.items.iter().map(|i| i.index),
+                &allowed,
+                |index, slot| {
+                    let Some(i) = items.next() else { return false };
+                    if claimed_ops.contains(&index) {
+                        return false;
+                    }
+                    let Some(Op::Upload {
+                        into,
+                        buffer,
+                        copies,
+                        ..
+                    }) = ops.get(index)
+                    else {
+                        return false;
+                    };
+                    // The Batch is append-only before take. No footprints have been
+                    // moved or modified yet. The same indices still own the originals.
+                    Arc::ptr_eq(&i.target, into)
+                        && eligible_upload(&counts, into, copies)
+                        && !into.ready()
+                        && *buffer == i.buffer
+                        && texture_matches(slot, &i.texture)
+                        && copies.len() == i.copies_len
+                },
+            );
+            if !valid {
+                CONFLICT.fetch_add(1, Relaxed);
+                continue;
+            }
+            let mut regions = 0;
+            for item in &ready.items {
+                claimed_ops.insert(item.index);
+                if let Op::Upload { copies, .. } = &mut ops[item.index] {
+                    regions += copies.len() as u64;
+                    copies.clear();
+                }
+            }
+            USED.fetch_add(1, Relaxed);
+            REGIONS.fetch_add(regions, Relaxed);
+            adopted.push((ready.lease, ready.list));
         }
-        USED.fetch_add(1, Relaxed);
-        REGIONS.fetch_add(regions, Relaxed);
-        Some((ready.lease, ready.list))
+        adopted
     }
 }
 
@@ -379,25 +1002,52 @@ mod tests {
     #[test]
     fn only_isolated_new_cpu_targets_can_move() {
         let ops = [
-            Upload { op_idx: 0, into: 0 },
-            Upload { op_idx: 2, into: 1 },
-            Upload { op_idx: 3, into: 2 },
+            Upload { op_idx: 0, into: 0, mask: Some(1) },
+            Upload { op_idx: 2, into: 1, mask: Some(1) },
+            Upload { op_idx: 3, into: 2, mask: Some(1) },
             Copy {
                 op_idx: 4,
                 from: 1,
                 into: 2,
+                dst_mask: Some(1),
             },
-            GpuUpload { op_idx: 5, into: 3 },
-            Upload { op_idx: 6, into: 3 },
-            Upload { op_idx: 7, into: 4 },
-            Upload { op_idx: 8, into: 4 },
-            Upload { op_idx: 9, into: 5 },
+            GpuUpload { op_idx: 5, into: 3, subresource: 0 },
+            Upload { op_idx: 6, into: 3, mask: Some(1) },
+            Upload { op_idx: 7, into: 4, mask: Some(1) },
+            Upload { op_idx: 8, into: 4, mask: Some(2) },
+            Upload { op_idx: 9, into: 5, mask: Some(1) },
             Upload {
                 op_idx: 12,
                 into: 6,
+                mask: Some(1),
             },
         ];
         assert_eq!(candidates(&ops, 7, |i| i != 5), [(0, 0), (12, 6)]);
+    }
+
+    #[test]
+    fn disjoint_subresources_allow_early_cpu_upload_alongside_gpu_and_copy() {
+        let ops = [
+            // Texture 0: Upload mips 4,5 + GpuUpload mip 0 + Copy dst mips 6,7 -> eligible!
+            Upload { op_idx: 0, into: 0, mask: Some((1 << 4) | (1 << 5)) },
+            GpuUpload { op_idx: 1, into: 0, subresource: 0 },
+            Copy { op_idx: 2, from: 9, into: 0, dst_mask: Some((1 << 6) | (1 << 7)) },
+            // Texture 1: Upload mip 0 overlaps GpuUpload mip 0 -> rejected.
+            Upload { op_idx: 3, into: 1, mask: Some(1 << 0) },
+            GpuUpload { op_idx: 4, into: 1, subresource: 0 },
+            // Texture 2: Upload mip 2 overlaps Copy dst mip 2 -> rejected.
+            Upload { op_idx: 5, into: 2, mask: Some(1 << 2) },
+            Copy { op_idx: 6, from: 9, into: 2, dst_mask: Some(1 << 2) },
+            // Texture 3: Upload subresource >= 64 alongside GpuUpload -> rejected conservatively.
+            Upload { op_idx: 7, into: 3, mask: None },
+            GpuUpload { op_idx: 8, into: 3, subresource: 0 },
+            // Texture 4: Two Uploads to same target -> rejected even if disjoint.
+            Upload { op_idx: 9, into: 4, mask: Some(1 << 3) },
+            Upload { op_idx: 10, into: 4, mask: Some(1 << 4) },
+            // Texture 9: Copy source -> rejected.
+            Upload { op_idx: 11, into: 9, mask: Some(1 << 5) },
+        ];
+        assert_eq!(candidates(&ops, 10, |_| true), [(0, 0)]);
     }
 
     #[test]
@@ -406,11 +1056,13 @@ mod tests {
             op_idx: 0,
             from: 0,
             into: 1,
+            dst_mask: Some(1),
         }];
-        ops.extend((1..=256).map(|op_idx| Upload { op_idx, into: 0 }));
+        ops.extend((1..=256).map(|op_idx| Upload { op_idx, into: 0, mask: Some(1) }));
         ops.push(Upload {
             op_idx: 257,
             into: 1,
+            mask: Some(1),
         });
         assert!(candidates(&ops, 2, |_| true).is_empty());
     }
@@ -432,21 +1084,335 @@ mod tests {
     fn late_or_failed_work_never_spills_into_another_drain() {
         let mut batch = Batch::new();
         let (sender, rx) = mpsc::sync_channel(1);
-        batch.ticket = Ticket(Some(rx));
+        batch.offers.push(PendingOffer {
+            rx,
+            offered: Vec::new(),
+            target_ptrs: Vec::new(),
+            remap: None,
+            state: Arc::new(AtomicU8::new(STATE_QUEUED)),
+        });
         let (_, late) = batch.take();
-        assert!(batch.take().1.0.is_none());
+        assert!(batch.take().1.0.is_empty());
         assert!(
             late.adopt(&mut [], &[], 0, |_| panic!(), |_, _| panic!())
-                .is_none()
+                .is_empty()
         );
         drop(sender);
         let (sender, rx) = mpsc::sync_channel(1);
         drop(sender);
-        let failed = Ticket(Some(rx));
+        let failed = Ticket(vec![PendingOffer {
+            rx,
+            offered: Vec::new(),
+            target_ptrs: Vec::new(),
+            remap: None,
+            state: Arc::new(AtomicU8::new(STATE_RUNNING)),
+        }]);
         assert!(
             failed
                 .adopt(&mut [], &[], 0, |_| panic!(), |_, _| panic!())
-                .is_none()
+                .is_empty()
         );
+    }
+
+    fn upload_meta(tex: usize) -> OpMeta {
+        OpMeta {
+            is_shows: false,
+            deferrable: true,
+            handle: 0,
+            tex_a: tex,
+            tex_b: 0,
+        }
+    }
+
+    fn copy_meta(from: usize, into: usize) -> OpMeta {
+        OpMeta {
+            is_shows: false,
+            deferrable: true,
+            handle: 0,
+            tex_a: from,
+            tex_b: into,
+        }
+    }
+
+    fn shows_meta(handle: u64, tex: usize, deferrable: bool) -> OpMeta {
+        OpMeta {
+            is_shows: true,
+            deferrable,
+            handle,
+            tex_a: tex,
+            tex_b: 0,
+        }
+    }
+
+    #[test]
+    fn partition_trailing_required_does_not_flush_unrelated_deferrable_ops() {
+        let meta = [
+            upload_meta(1),
+            shows_meta(10, 1, true),
+            upload_meta(2),
+            shows_meta(20, 2, true),
+            upload_meta(3),
+            shows_meta(30, 3, false),
+        ];
+        // With budget 0, only the required op and its Upload(3) are taken.
+        assert_eq!(
+            partition_budgeted_plan(&meta, 0),
+            (vec![false, false, false, false, true, true], 1)
+        );
+        // With budget 1, only handle 10's pair plus required handle 30's pair are taken.
+        assert_eq!(
+            partition_budgeted_plan(&meta, 1),
+            (vec![true, true, false, false, true, true], 2)
+        );
+    }
+
+    #[test]
+    fn partition_pulls_transitive_chain_for_required_show() {
+        // Upload(T1) -> Shows(H, T1, def) -> Copy(T1, T2) -> Shows(H, T2, req)
+        let meta = [
+            upload_meta(100),
+            shows_meta(1, 100, true),
+            upload_meta(999),
+            shows_meta(9, 999, true),
+            copy_meta(100, 200),
+            shows_meta(1, 200, false),
+        ];
+        assert_eq!(
+            partition_budgeted_plan(&meta, 0),
+            (vec![true, true, false, false, true, true], 2)
+        );
+    }
+
+    #[test]
+    fn partition_defers_dependents_of_deferred_ops() {
+        // Budget 1 show / 2 deferrable ops:
+        // Op 0: Shows(10, 100, def) -> taken (shows=1/1, ops=1/2).
+        // Op 1: Shows(20, 200, def) -> deferred (shows=1/1 exhausted) -> marks H=20, T=200 deferred.
+        // Op 2: Copy(200, 300)      -> blocked because T=200 is deferred, even though ops=1/2 has room!
+        // Op 3: Upload(400)         -> unrelated, fits (ops=2/2).
+        let meta = [
+            shows_meta(10, 100, true),
+            shows_meta(20, 200, true),
+            copy_meta(200, 300),
+            upload_meta(400),
+        ];
+        assert_eq!(
+            partition_budgeted_plan(&meta, 1),
+            (vec![true, false, false, true], 1)
+        );
+
+        // With Copy(200, 300) deferred above, a later Shows(20, 300) or Upload(300) stays blocked too.
+        let meta2 = [
+            shows_meta(10, 100, true),
+            shows_meta(20, 200, true),
+            copy_meta(200, 300),
+            upload_meta(300),
+        ];
+        assert_eq!(
+            partition_budgeted_plan(&meta2, 1),
+            (vec![true, false, false, false], 1)
+        );
+    }
+
+    #[test]
+    fn partition_backlog_acceleration_is_bounded_and_unlimited_drains_all() {
+        let meta: Vec<OpMeta> = (0..1200)
+            .map(|i| shows_meta(i as u64 + 1, i + 1, true))
+            .collect();
+        let (take, shows) = partition_budgeted_plan(&meta, 48);
+        assert_eq!(shows, 128);
+        assert_eq!(take.iter().filter(|&&t| t).count(), 128);
+
+        let ops_only: Vec<OpMeta> = (0..2500)
+            .map(|i| upload_meta(i + 1))
+            .collect();
+        let (take_ops, shows_ops) = partition_budgeted_plan(&ops_only, 48);
+        assert_eq!(shows_ops, 0);
+        assert_eq!(take_ops.iter().filter(|&&t| t).count(), 256);
+
+        let (take_all, shows_all) = partition_budgeted_plan(&meta, usize::MAX);
+        assert_eq!(shows_all, 1200);
+        assert!(take_all.iter().all(|&t| t));
+
+        let (take_empty, shows_empty) = partition_budgeted_plan(&[], 48);
+        assert_eq!(shows_empty, 0);
+        assert!(take_empty.is_empty());
+    }
+
+    #[test]
+    fn parse_mip_early_defaults_on_and_honors_disable_values() {
+        assert!(parse_mip_early(None));
+        assert!(parse_mip_early(Some("")));
+        assert!(parse_mip_early(Some("1")));
+        assert!(parse_mip_early(Some("true")));
+        assert!(parse_mip_early(Some("on")));
+        assert!(!parse_mip_early(Some("0")));
+        assert!(!parse_mip_early(Some("off")));
+        assert!(!parse_mip_early(Some("OFF")));
+        assert!(!parse_mip_early(Some("false")));
+        assert!(!parse_mip_early(Some("no")));
+        assert!(!parse_mip_early(Some("  False  ")));
+    }
+
+    #[test]
+    fn remap_subset_composes_across_multiple_budgeted_splits() {
+        // Split 1: indices [0, 1, 2, 3, 4, 5], take = [T, F, F, T, F, F].
+        let take1 = [true, false, false, true, false, false];
+        let o2t1 = build_old_to_new(&take1, true);
+        let o2r1 = build_old_to_new(&take1, false);
+        // Offer wholly taken on split 1.
+        let (_, taken1) =
+            remap_subset(&take1, true, &o2t1, &[0, 3], None).expect("all offered indices taken");
+        assert_eq!(taken1.get(&0), Some(&0));
+        assert_eq!(taken1.get(&3), Some(&1));
+        // Straddling offer rejected on both sides.
+        assert!(remap_subset(&take1, true, &o2t1, &[0, 1], None).is_none());
+        assert!(remap_subset(&take1, false, &o2r1, &[0, 1], None).is_none());
+        // Offer wholly remaining survives split 1: [1, 4] -> [0, 2] in remaining ([1,2,4,5]).
+        let (rem_off1, rem_map1) =
+            remap_subset(&take1, false, &o2r1, &[1, 4], None).expect("all offered indices remaining");
+        assert_eq!(rem_off1, vec![0, 2]);
+        assert_eq!(rem_map1.get(&1), Some(&0));
+        assert_eq!(rem_map1.get(&4), Some(&2));
+
+        // Split 2 on remaining (len 4): take2 = [T, F, T, F] -> [0, 2] taken into [0, 1].
+        let take2 = [true, false, true, false];
+        let o2t2 = build_old_to_new(&take2, true);
+        let o2r2 = build_old_to_new(&take2, false);
+        assert!(remap_subset(&take2, false, &o2r2, &rem_off1, Some(&rem_map1)).is_none());
+        let (final_off, final_map) =
+            remap_subset(&take2, true, &o2t2, &rem_off1, Some(&rem_map1))
+                .expect("offer survives into split 2 taken set");
+        assert_eq!(final_off, vec![0, 1]);
+        // Original worker Item.index values (1 and 4) must map to final taken indices (0 and 1).
+        assert_eq!(final_map.len(), 2);
+        assert_eq!(final_map.get(&1), Some(&0));
+        assert_eq!(final_map.get(&4), Some(&1));
+    }
+
+    #[test]
+    fn scan_offer_slice_handles_oversized_region_cap_and_upload_cap() {
+        // Oversized leading item is skipped without stalling subsequent items.
+        let entries = [(true, 5000), (false, 0), (true, 10), (true, 15)];
+        assert_eq!(scan_offer_slice(&entries, 8, 4096), (vec![2, 3], 4));
+
+        // Region cap stops cleanly at the overflowing op so the next scan resumes there.
+        let entries_reg = [(true, 2000), (true, 2000), (true, 200), (true, 100)];
+        assert_eq!(scan_offer_slice(&entries_reg, 8, 4096), (vec![0, 1], 2));
+
+        // Upload cap advances consumed to local_idx + 1.
+        let entries_up = [(false, 0), (true, 4), (true, 4), (true, 4)];
+        assert_eq!(scan_offer_slice(&entries_up, 2, 4096), (vec![1, 2], 3));
+    }
+
+    #[test]
+    fn collect_offers_cancels_queued_and_orders_running_completions() {
+        let (tx_queued, rx_queued) = mpsc::sync_channel::<u32>(1);
+        let st_queued = Arc::new(AtomicU8::new(STATE_QUEUED));
+
+        let (tx_run_late, rx_run_late) = mpsc::sync_channel::<u32>(1);
+        let st_run_late = Arc::new(AtomicU8::new(STATE_RUNNING));
+
+        let (tx_ready_now, rx_ready_now) = mpsc::sync_channel::<u32>(1);
+        let st_ready_now = Arc::new(AtomicU8::new(STATE_RUNNING));
+        tx_ready_now.send(20).unwrap();
+
+        let (tx_timeout, rx_timeout) = mpsc::sync_channel::<u32>(1);
+        let st_timeout = Arc::new(AtomicU8::new(STATE_RUNNING));
+
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let _ = tx_run_late.send(10);
+        });
+
+        let (ready, late, failed) = collect_offers(
+            vec![
+                (rx_queued, None, st_queued.clone()),
+                (rx_run_late, None, st_run_late),
+                (rx_ready_now, None, st_ready_now),
+                (rx_timeout, None, st_timeout),
+            ],
+            std::time::Duration::from_millis(40),
+        );
+        t.join().unwrap();
+        drop((tx_queued, tx_timeout));
+
+        assert_eq!(st_queued.load(Acquire), STATE_CANCELLED);
+        assert_eq!(ready.iter().map(|(idx, val, _)| (*idx, *val)).collect::<Vec<_>>(), vec![(1, 10), (2, 20)]);
+        assert_eq!(late, 2);
+        assert_eq!(failed, 0);
+    }
+
+    #[test]
+    fn incremental_op_uses_matches_full_scan() {
+        let a = 0x1000usize;
+        let b = 0x2000usize;
+        let c = 0x3000usize;
+        let d = 0x4000usize;
+        let events = [
+            (a, TargetUseKind::Upload),
+            (b, TargetUseKind::Upload),
+            (b, TargetUseKind::GpuUpload(2)),
+            (c, TargetUseKind::Upload),
+            (c, TargetUseKind::GpuUpload(64)),
+            (d, TargetUseKind::CopyFrom),
+            (d, TargetUseKind::Upload),
+            (a, TargetUseKind::CopyInto(Some(1u64 << 3))),
+        ];
+        let mut inc = FastMap::default();
+        for &(ptr, kind) in &events {
+            apply_target_use(&mut inc, ptr, kind);
+        }
+        let mut full = FastMap::default();
+        for (ptr, kind) in events {
+            apply_target_use(&mut full, ptr, kind);
+        }
+        assert_eq!(inc, full);
+        assert!(inc[&a].allows_upload(Some(1u64 << 0)));
+        assert!(!inc[&a].allows_upload(Some(1u64 << 3)));
+        assert!(inc[&b].allows_upload(Some(1u64 << 0)));
+        assert!(!inc[&b].allows_upload(Some(1u64 << 2)));
+        assert!(!inc[&c].allows_upload(Some(1u64 << 0)));
+        assert!(!inc[&d].allows_upload(Some(1u64 << 0)));
+
+        let mut batch = Batch::new();
+        assert!(batch.op_uses.is_none());
+        batch.extend(std::iter::empty());
+        assert_eq!(batch.op_uses.as_ref().map_or(0, FastMap::len), uses(&batch.ops).len());
+        let (_taken, _cnt, _ticket) = batch.take_budgeted(1);
+        assert_eq!(batch.op_uses.as_ref().map_or(0, FastMap::len), uses(&batch.ops).len());
+        let (_all, _ticket) = batch.take();
+        assert_eq!(batch.op_uses.as_ref().map_or(0, FastMap::len), 0);
+    }
+
+    #[test]
+    fn partition_budgeted_plan_respects_zero_max_shows_even_over_512() {
+        let mut meta = Vec::with_capacity(601);
+        for i in 0..600u64 {
+            meta.push(OpMeta {
+                is_shows: true,
+                deferrable: true,
+                handle: i + 1,
+                tex_a: (i as usize + 1) * 16,
+                tex_b: 0,
+            });
+        }
+        meta.push(OpMeta {
+            is_shows: true,
+            deferrable: false,
+            handle: 9999,
+            tex_a: 0x10_0000,
+            tex_b: 0,
+        });
+        let (take, shows) = partition_budgeted_plan(&meta, 0);
+        assert_eq!(shows, 1);
+        assert_eq!(take.iter().filter(|&&t| t).count(), 1);
+        assert!(take[600]);
+    }
+
+    #[test]
+    fn maybe_offer_only_advances_on_too_few_for_full_window() {
+        assert!(!advance_on_too_few(MAX_OFFER_OPS - 1));
+        assert!(advance_on_too_few(MAX_OFFER_OPS));
     }
 }
