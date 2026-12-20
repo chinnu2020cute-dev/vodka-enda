@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 84] = [
+const RUNTIME_ONLY: [&str; 87] = [
     // Which mips are streamed, the title's own order of work, which generator there is and the
     // pages of the title's memory.
     "LARP_MIP_REPAIR",
@@ -143,6 +143,9 @@ const RUNTIME_ONLY: [&str; 84] = [
     "LARP_HDR_MAX_NITS",
     "LARP_HDR_REFRESH",
     "LARP_HITCH_DETAIL",
+    "LARP_MIPS_AHEAD_POOL",
+    "LARP_DETILE_WAVE_BATCH",
+    "LARP_REMAKE_PARALLEL",
 ];
 /// Startup allocation and retention policies never change shader input.
 const UPLOAD_RUNTIME_ONLY: &[&str] = &[
