@@ -175,6 +175,22 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+thread_local! {
+    static IN_EARLY_MAKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn in_early_maker<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_EARLY_MAKER.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = IN_EARLY_MAKER.with(|flag| flag.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -188,8 +204,9 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let early = IN_EARLY_MAKER.with(|f| f.get());
     let grow = crate::cardmem::may_grow(allocator.block);
-    let made_t0 = std::time::Instant::now();
+    let made_t0 = (!early).then(std::time::Instant::now);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -205,8 +222,10 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
-    crate::host::note_hitch_us(crate::host::HITCH_TEX_MAKE, made_t0.elapsed().as_micros() as u64);
-    crate::host::note_hitch_us(crate::host::HITCH_TEX_COUNT, 1);
+    if let Some(t0) = made_t0 {
+        crate::host::note_hitch_us(crate::host::HITCH_TEX_MAKE, t0.elapsed().as_micros() as u64);
+        crate::host::note_hitch_us(crate::host::HITCH_TEX_COUNT, 1);
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -546,5 +565,22 @@ mod tests {
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+    }
+
+    #[test]
+    fn early_maker_flag_restores_nested_and_on_unwind() {
+        assert!(!IN_EARLY_MAKER.with(|f| f.get()));
+        in_early_maker(|| {
+            assert!(IN_EARLY_MAKER.with(|f| f.get()));
+            let panicked = std::panic::catch_unwind(|| {
+                in_early_maker(|| {
+                    assert!(IN_EARLY_MAKER.with(|f| f.get()));
+                    panic!("unwind check");
+                });
+            });
+            assert!(panicked.is_err());
+            assert!(IN_EARLY_MAKER.with(|f| f.get()));
+        });
+        assert!(!IN_EARLY_MAKER.with(|f| f.get()));
     }
 }

@@ -80,6 +80,7 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_DENORMALS` |  | crates/larp-hle/src/modules/placement.rs:423 | Whether title threads get [`FTZ_DAZ`]: on unless `LARP_DENORMALS=keep`. |
 | `LARP_DEPTH_OF_FIELD` |  | crates/larp-game/src/settings.rs:612 | README: **Depth of Field** (`depth_of_field` / `LARP_DEPTH_OF_FIELD=0`) — *experimental*; disables depth-of-field blur so everything stays in focus. / circle of confusion (the `F10` `depth_of_field` row, `LARP_DEPTH_OF_FIELD`). Given by |
 | `LARP_DESCRIPTOR_PARK` |  | crates/larp-gpu/src/descriptor.rs:1311 | Whether contending readers in [`read_record`] park in `WaitOnAddress` after spinning (default on; `LARP_DESCRIPTOR_PARK=0` restores spin-only waiting). |
+| `LARP_DETILE_WAVE_BATCH` |  | crates/larp-gpu/src/host.rs:18170 | Whether `mips_send` binds the GPU detile pass once per wave and batches `COMMON -> UAV -> COPY_SOURCE -> COMMON` barriers (default on; `0`/`off`/`false`/`no` runs `detile_gpu::record` per op). |
 | `LARP_DIAGNOSTIC` | launcher setting | crates/larp-core/src/logging.rs:61 | The filter without `LARP_LOG`: info, and in a diagnostics build the debug lines of the layer's own crates (every target starting `larp`). |
 | `LARP_DIRTY_4K` |  | crates/larp-gpu/src/watch.rs:125 | Whether refreshes of stale write-watched pages copy only the 4 KiB sub-pages reported by `GetWriteWatch` (`LARP_DIRTY_4K=0` disables; on by default). |
 | `LARP_DISPLAY_MODE` |  | crates/larp-game/src/settings.rs:417 | (`DISPLAY_ASKED`) and `LARP_DISPLAY_MODE` environment variable. Defaults to |
@@ -198,6 +199,7 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_MFG_UNLOCKER` | launcher setting | crates/larp-gpu/src/streamline.rs:389 | Loads the DLL requested by the user for the life of the process. Title startup calls this before creating the host device; `init` also calls it before `slInit` for callers that create the host directly. |
 | `LARP_MIP_BIAS` | launcher setting | crates/larp-gpu/src/mip_bias.rs:36 | The environment variable name. |
 | `LARP_MIP_EARLY` |  | crates/larp-gpu/src/host/mip_early.rs:43 |  |
+| `LARP_MIPS_AHEAD_POOL` |  | crates/larp-gpu/src/mips.rs:1287 | Whether `larp-mips-textures` uses a bounded multi-worker pool (up to 2 workers, queue cap 2048) instead of a single worker with cap 512 (default on; `0`/`off`/`false`/`no` reverts). |
 | `LARP_MIPS_READ_POOL` |  | crates/larp-gpu/src/mips.rs:516 | Whether read buffers come from the pool ([`Memory`]). |
 | `LARP_MMCSS_RELAY` |  | crates/larp-gpu/src/host.rs:6273 | Elevates the current worker thread (`larp-relay` / `larp-land`): defaults to `THREAD_PRIORITY_ABOVE_NORMAL` on all CPUs to avoid Windows MMCSS real-time priority inversions (especially on hybrid P+E CPUs; credit: Xmarc / @recompdev). Set `LARP_MMCSS_RELAY=1` to opt into `avrt.dll` MMCSS `"Games"` registration. |
 | `LARP_MNK` |  | crates/larp-hle/src/modules/gameinput/mnk.rs:918 |  |
@@ -275,6 +277,7 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_REFLEX_WITH_XEFG` |  | crates/larp-gpu/src/reflex.rs:176 | `LARP_REFLEX_WITH_XEFG=1` overrides the automatic pause of NVAPI Reflex while Intel XeSS Frame Generation (which runs its own XeLL pacer and doubles DXGI presents) is active. |
 | `LARP_REJECT_INDIRECT_RANGES` |  | crates/larp-gpu/src/list.rs:2515 |  |
 | `LARP_RELAUNCHED_FROM` |  | crates/larp-hle/src/modules/lifecycle.rs:246 | Set in the environment of a relaunched `larp`: an inherited handle of the process it replaces. |
+| `LARP_REMAKE_PARALLEL` |  | crates/larp-gpu/src/host.rs:18185 | Whether large batches of due mirrors, lingered unmakes, and drain remakes fan out via `shadow::wide_for_each` (default on; `0`/`off`/`false`/`no` runs sequentially on the submitting thread). |
 | `LARP_RESIDENCY_ALIAS_POOL` |  | crates/larp-gpu/src/poolheap.rs:984 | Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH` (`LARP_RESIDENCY_ALIAS_POOL`: unset or anything but `0` is on), on every card. |
 | `LARP_RESIDENCY_PRIORITY` |  | crates/larp-gpu/src/residency_priority.rs:139 | Whether the priorities are set (`LARP_RESIDENCY_PRIORITY`, on unless 0). |
 | `LARP_RESIDENCY_TUNE` |  | crates/larp-gpu/src/residency_priority.rs:86 | Whether the tuning is active (`LARP_RESIDENCY_TUNE`, on unless 0). |
