@@ -55,7 +55,9 @@ cbuffer Record : register(b0) {
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
     // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
     // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
-    // 16-byte DRAW expansion.
+    // 16-byte DRAW expansion. Bit 6: direct DISPATCH group-X ceiling division
+    // by `(has_count >> 8u) & 255u` (bits 8..15 also scale `rkind == 2` X
+    // before clamping/splitting when > 1).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -137,6 +139,25 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         return;
     }
+    // Bit 6 (uniform across the dispatch): direct DISPATCH group-X scaling
+    // for repacked compute replacements (divisor in bits 8..15).
+    if ((has_count & 64u) != 0) {
+        if ((has_count & 1u) != 0) {
+            eff_count = min(eff_count, count_buf[count_offset / 4u]);
+        }
+        if (id.x < eff_count) {
+            uint stride_words = stride / 4u;
+            uint src_at = (args_offset / 4u) + id.x * stride_words;
+            uint dst_at = id.x * stride_words;
+            uint divisor = max((has_count >> 8u) & 255u, 1u);
+            uint x = src_args[src_at];
+            dst_args[dst_at] = (x == 0u) ? 0u : ((x - 1u) / divisor + 1u);
+            for (uint off = 1u; off < stride_words; off += 1u) {
+                dst_args[dst_at + off] = src_args[src_at + off];
+            }
+        }
+        return;
+    }
     bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
@@ -176,6 +197,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        uint divisor = (has_count >> 8u) & 255u;
+        if (divisor > 1u && given.x != 0u) {
+            given.x = (given.x - 1u) / divisor + 1u;
+        }
         orig = given;
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
@@ -493,13 +518,27 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    dispatch_x_divisor: u32,
+) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    clamp_into_at(
+        list,
+        c,
+        (&dst, at),
+        budget,
+        src,
+        None,
+        spec,
+        IN_PARTS | encode_dispatch_x_divisor(dispatch_x_divisor),
+    )
+    .then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -511,6 +550,60 @@ const CHECK: u32 = 8;
 const RECT_EXPAND_DRAW: u32 = 16;
 /// Zero-GS `TOPO(19)` indirect `DRAW_INDEXED` -> packed 16-byte `DRAW` expansion.
 const RECT_EXPAND_INDEXED: u32 = 32;
+/// Direct `DISPATCH` group-X ceiling division by `(has_count >> 8) & 0xff`.
+const SCALE_DISPATCH_X: u32 = 64;
+
+fn encode_dispatch_x_divisor(divisor: u32) -> u32 {
+    if (2..=255).contains(&divisor) {
+        divisor << 8
+    } else {
+        0
+    }
+}
+
+/// Scales a dispatch group-X count using the same ceiling-division rule as the
+/// GPU indirect argument shader (`SCALE_DISPATCH_X`).
+pub(crate) fn scale_dispatch_x_cpu(x: u32, divisor: u32) -> u32 {
+    if x == 0 || divisor <= 1 {
+        x
+    } else {
+        x.div_ceil(divisor)
+    }
+}
+
+/// Records, in `list`, a compute pass that ceiling-divides indirect `DISPATCH`
+/// group-X counts by `dispatch_x_divisor` into device-local scratch memory
+/// followed by [`crate::barriers::Wait::ClampAfter`].
+pub(crate) fn scale_dispatch_x(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    records: u32,
+    dispatch_x_divisor: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    if !(2..=255).contains(&dispatch_x_divisor) {
+        return None;
+    }
+    let spec = (2, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if records == 0 {
+        return Some((src.0.clone(), src.1));
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(
+        list,
+        c,
+        (&dst, at),
+        budget,
+        src,
+        count,
+        spec,
+        SCALE_DISPATCH_X | encode_dispatch_x_divisor(dispatch_x_divisor),
+    )
+    .then_some((dst, at))
+}
 
 /// Scales a console `TOPO(19)` (`RECTANGLES`) vertex/index count or start offset
 /// (3 vertices per rectangle) to a host `TRIANGLELIST` count (6 vertices per
@@ -765,12 +858,23 @@ pub(crate) fn bound_guarded(
     stride: u32,
     records: u32,
     count: Option<(&ID3D12Resource, u64)>,
+    dispatch_x_divisor: u32,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, stride, records);
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+    clamp_into_at(
+        list,
+        c,
+        (&dst, at),
+        budget,
+        src,
+        count,
+        spec,
+        encode_dispatch_x_divisor(dispatch_x_divisor),
+    )
+    .then_some((dst, at))
 }
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
@@ -1078,5 +1182,27 @@ mod tests {
             panic!("indirect SOURCE failed to compile ({e}): {msg:?}");
         }
         assert!(code.is_some());
+    }
+
+    #[test]
+    fn dispatch_x_divisor_encoding_and_cpu_scaling() {
+        assert_eq!(encode_dispatch_x_divisor(0), 0);
+        assert_eq!(encode_dispatch_x_divisor(1), 0);
+        assert_eq!(encode_dispatch_x_divisor(4), 4 << 8);
+        assert_eq!(encode_dispatch_x_divisor(32), 32 << 8);
+        assert_eq!(encode_dispatch_x_divisor(255), 255 << 8);
+        assert_eq!(encode_dispatch_x_divisor(256), 0);
+
+        assert_eq!(scale_dispatch_x_cpu(0, 32), 0);
+        assert_eq!(scale_dispatch_x_cpu(1, 32), 1);
+        assert_eq!(scale_dispatch_x_cpu(32, 32), 1);
+        assert_eq!(scale_dispatch_x_cpu(33, 32), 2);
+        assert_eq!(scale_dispatch_x_cpu(u32::MAX, 32), u32::MAX.div_ceil(32));
+        assert_eq!(scale_dispatch_x_cpu(0, 4), 0);
+        assert_eq!(scale_dispatch_x_cpu(1, 4), 1);
+        assert_eq!(scale_dispatch_x_cpu(4, 4), 1);
+        assert_eq!(scale_dispatch_x_cpu(5, 4), 2);
+        assert_eq!(scale_dispatch_x_cpu(33, 1), 33);
+        assert_eq!(scale_dispatch_x_cpu(33, 0), 33);
     }
 }

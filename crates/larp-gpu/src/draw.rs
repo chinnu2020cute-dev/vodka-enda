@@ -4895,7 +4895,10 @@ impl State {
         }
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [mut x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        if p.dispatch_x_divisor > 1 && x > 0 {
+            x = x.div_ceil(p.dispatch_x_divisor);
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -7889,7 +7892,7 @@ impl State {
                 }
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                crate::indirect::bound_split(list, (&args.buffer, offset), p.dispatch_x_divisor)
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == DISPATCH
                 && max != 0
@@ -7900,12 +7903,31 @@ impl State {
                 // original compute root and pipeline after the clamp pass.
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 ran_compute = true;
-                crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, count_arg)
+                crate::indirect::bound_guarded(
+                    list,
+                    (&args.buffer, offset),
+                    stride,
+                    max,
+                    count_arg,
+                    p.dispatch_x_divisor,
+                )
                     .map(|(b, o)| {
                         static LOGGED: std::sync::Once = std::sync::Once::new();
                         LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
                         (Some(b), o, kind, stride)
                     })
+            } else if kind == DISPATCH && max != 0 && p.dispatch_x_divisor > 1 {
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                ran_compute = true;
+                crate::indirect::scale_dispatch_x(
+                    list,
+                    (&args.buffer, offset),
+                    count_arg,
+                    stride,
+                    max,
+                    p.dispatch_x_divisor,
+                )
+                .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == MESH && max != 0 && crate::indirect::mesh_guard_enabled() {
                 // `LARP_GUARD_MESH_INDIRECT=1`: the mesh records clamped first
                 // (`crate::indirect::bound_mesh`). Where the clamp cannot run

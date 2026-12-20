@@ -530,6 +530,12 @@ struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // reference-counted wrappers holding them, dropped once.
 unsafe impl Send for Retired {}
 
+/// Minimum wave lane count reported by the host D3D12 device (`0` if unknown).
+static HOST_MIN_WAVE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn host_min_wave() -> u32 {
+    HOST_MIN_WAVE.load(Ordering::Relaxed)
+}
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -2109,6 +2115,7 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
+            HOST_MIN_WAVE.store(o1.WaveLaneCountMin, Ordering::Relaxed);
             // `LARP_HOST_WAVE=32`: translate as for a host of 32-lane waves (the forms tested
             // on NVIDIA), on a host that also runs waves of 64 (AMD).
             let asked = std::env::var("LARP_HOST_WAVE").ok().and_then(|v| v.trim().parse::<u32>().ok());
