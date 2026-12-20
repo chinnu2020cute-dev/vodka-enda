@@ -524,11 +524,35 @@ pub(crate) fn copy_line(frames: f64) {
     );
 }
 
-/// A retired object, dropped on whatever thread finishes the submission.
-struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
+/// Pure D3D12 COM objects safe to release on the background reaper thread.
+pub(crate) enum Reapable {
+    Resource(ID3D12Resource),
+    Resources(Vec<ID3D12Resource>),
+    Heap(ID3D12Heap),
+}
+
+/// A retired object, dropped once its submission finishes (pure D3D12
+/// resources/heaps may be offloaded to the background reaper thread when
+/// `renderopt::release_held()` is enabled).
+pub(crate) struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
 unsafe impl Send for Retired {}
+
+impl Retired {
+    pub(crate) fn into_reapable(self) -> Result<Reapable, Self> {
+        match self.0.downcast::<ID3D12Resource>() {
+            Ok(res) => Ok(Reapable::Resource(*res)),
+            Err(any) => match any.downcast::<Vec<ID3D12Resource>>() {
+                Ok(vec) => Ok(Reapable::Resources(*vec)),
+                Err(any) => match any.downcast::<ID3D12Heap>() {
+                    Ok(heap) => Ok(Reapable::Heap(*heap)),
+                    Err(any) => Err(Self(any)),
+                },
+            },
+        }
+    }
+}
 
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
@@ -979,20 +1003,115 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
-pub(crate) fn retire<T: 'static>(object: T) {
-    let Some(object) = sweepfree::capture(object) else { return };
-    let started = started();
-    if started > finished() {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+thread_local! {
+    static BATCH_RETIRED: std::cell::RefCell<Option<Vec<Retired>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn parse_batched_retire(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn batched_retire_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_batched_retire(std::env::var("LARP_BATCHED_RETIRE").ok().as_deref()))
+}
+
+fn flush_retired_batch_into(
+    batch: Vec<Retired>,
+    started: u64,
+    finished_now: impl Fn() -> u64,
+    target: &Mutex<Vec<(u64, Retired)>>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let count = batch.len() as u64;
+    if started > finished_now() {
+        let mut retired = target.lock().unwrap_or_else(|e| e.into_inner());
+        if started > finished_now() {
+            RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
+            retired.extend(batch.into_iter().map(|r| (started, r)));
+            return;
+        }
+    }
+    RETIREMENTS[0].fetch_add(count, Ordering::Relaxed);
+    drop_retired(batch);
+}
+
+fn flush_retired_batch(batch: Vec<Retired>) {
+    flush_retired_batch_into(batch, started(), finished, &RETIRED);
+}
+
+/// Batches `retire()` calls made inside `f` under a single `RETIRED` lock
+/// acquisition on exit. Defaults on (`LARP_BATCHED_RETIRE=0` disables).
+pub(crate) fn with_batched_retire<R>(f: impl FnOnce() -> R) -> R {
+    if !batched_retire_on() {
+        return f();
+    }
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.0 {
+                return;
+            }
+            let batch = BATCH_RETIRED.with(|cell| cell.borrow_mut().take()).unwrap_or_default();
+            flush_retired_batch(batch);
+        }
+    }
+    let activated = BATCH_RETIRED.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_some() {
+            false
+        } else {
+            *slot = Some(Vec::new());
+            true
+        }
+    });
+    let _guard = Guard(activated);
+    f()
+}
+
+fn retire_into<T: 'static>(
+    object: T,
+    started: u64,
+    finished_now: impl Fn() -> u64,
+    target: &Mutex<Vec<(u64, Retired)>>,
+) {
+    if started > finished_now() {
+        let mut object = Some(object);
+        let queued = BATCH_RETIRED.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(batch) = slot.as_mut() {
+                batch.push(Retired(Box::new(object.take().expect("object present"))));
+                true
+            } else {
+                false
+            }
+        });
+        if queued {
+            return;
+        }
+        let object = object.expect("object not queued");
+        let mut retired = target.lock().unwrap_or_else(|e| e.into_inner());
         // The last flight can finish between the first check and the lock.
         // Its bury pass either sees this entry or already published FINISHED.
-        if started > finished() {
+        if started > finished_now() {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
             retired.push((started, Retired(Box::new(object))));
             return;
         }
+        drop(retired);
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        if crate::renderopt::release_held()
+            && std::any::TypeId::of::<T>() == std::any::TypeId::of::<ID3D12Resource>()
+        {
+            drop_retired([Retired(Box::new(object))]);
+        } else {
+            invalidate_target_views();
+            drop(object);
+        }
+        return;
     }
     RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
     if crate::renderopt::release_held()
@@ -1003,6 +1122,19 @@ pub(crate) fn retire<T: 'static>(object: T) {
         invalidate_target_views();
         drop(object);
     }
+}
+
+/// Drops `object` once every submission running now has finished: at once
+/// if none is.
+pub(crate) fn retire<T: 'static>(object: T) {
+    let Some(object) = sweepfree::capture(object) else { return };
+    retire_into(object, started(), finished, &RETIRED);
+}
+
+/// Hands already-finished objects to [`drop_retired`] so pure D3D12 resources
+/// and heaps can be released on the background reaper thread when enabled.
+pub(crate) fn reap_later<T: 'static>(item: T) {
+    drop_retired([Retired(Box::new(item))]);
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -1024,15 +1156,30 @@ fn bury(finished: u64) {
 
 /// Called after the submission tags for these objects have completed.
 fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
-    let mut objects = objects.into_iter().peekable();
-    if objects.peek().is_none() {
+    if !crate::renderopt::release_held() {
+        let mut objects = objects.into_iter().peekable();
+        if objects.peek().is_none() {
+            return;
+        }
+        invalidate_target_views();
+        drop(objects.collect::<Vec<_>>());
+        return;
+    }
+    let mut reapable = Vec::new();
+    let mut sync_drop = Vec::new();
+    for item in objects {
+        match item.into_reapable() {
+            Ok(r) => reapable.push(r),
+            Err(other) => sync_drop.push(other),
+        }
+    }
+    if reapable.is_empty() && sync_drop.is_empty() {
         return;
     }
     invalidate_target_views();
-    if crate::renderopt::release_held() {
-        crate::renderopt::reap(objects.filter_map(|object| object.0.downcast::<ID3D12Resource>().ok().map(|r| *r)));
-    } else {
-        objects.for_each(drop);
+    drop(sync_drop);
+    if !reapable.is_empty() {
+        crate::renderopt::reap_items(reapable);
     }
 }
 
@@ -7783,12 +7930,14 @@ impl Host {
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
             // by its arena until then).
-            for send in up {
-                if send.own_buffer() {
-                    retire(send.upload);
+            with_batched_retire(|| {
+                for send in up {
+                    if send.own_buffer() {
+                        retire(send.upload);
+                    }
+                    retire(send.copy);
                 }
-                retire(send.copy);
-            }
+            });
         }
         self.readback_up_send(number, owned, coalesce);
         if let Some(t0) = small_t0 {
@@ -8184,10 +8333,12 @@ impl Host {
         // queue runs behind the copies: the upload memory, and the buffer
         // written (a piece's own buffer is let go when its piece's release
         // has settled, which can be before the copy has run).
-        for c in copies {
-            retire(c.from);
-            retire(c.to);
-        }
+        with_batched_retire(|| {
+            for c in copies {
+                retire(c.from);
+                retire(c.to);
+            }
+        });
         if let Some(t0) = pieces_t0 {
             note_hitch_detail_us(HITCH_PIECES, t0.elapsed().as_micros() as u64);
         }
@@ -8669,9 +8820,11 @@ impl Host {
                 usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
             },
         );
-        for hold in gpu_holds {
-            retire(hold);
-        }
+        with_batched_retire(|| {
+            for hold in gpu_holds {
+                retire(hold);
+            }
+        });
         drop(seen);
         drop(ops);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
@@ -8782,10 +8935,12 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
-        for u in uploads {
-            retire(u.buffer);
-            retire(u.host);
-        }
+        with_batched_retire(|| {
+            for u in uploads {
+                retire(u.buffer);
+                retire(u.host);
+            }
+        });
     }
 
     /// Lists of ours just went to host queue `queue`: the clock's signal
@@ -18351,7 +18506,7 @@ fn dedup_buffers_by_key<T>(
 /// Retires each distinct upload `ID3D12Resource` once, by raw COM pointer:
 /// uploads share arena buffers, and retiring the same buffer twice would
 /// count its `GetDesc().Width` twice for the reaper budget and drop it
-/// twice. The reaper (`renderopt::reap`) measures every resource it takes, so
+/// twice. The reaper (`renderopt::reap_items`) measures every resource it takes, so
 /// one retirement each counts each unique buffer's width once. `retire`
 /// itself is unchanged (larpcity/larp#5399).
 fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
@@ -18363,9 +18518,11 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
             usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
         },
     );
-    for buffer in unique {
-        retire(buffer);
-    }
+    with_batched_retire(|| {
+        for buffer in unique {
+            retire(buffer);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -18580,5 +18737,67 @@ mod read_copy_layout_tests {
         for raw in [Some("1"), Some("on"), Some("TRUE"), Some("yes"), Some(" 1 ")] {
             assert!(super::parse_hitch_detail(raw), "{raw:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod batched_retire_tests {
+    #[test]
+    fn parse_batched_retire_defaults_on_and_opts_out() {
+        assert!(super::parse_batched_retire(None));
+        assert!(super::parse_batched_retire(Some("")));
+        assert!(super::parse_batched_retire(Some("1")));
+        assert!(super::parse_batched_retire(Some("on")));
+        assert!(super::parse_batched_retire(Some("true")));
+        assert!(!super::parse_batched_retire(Some("0")));
+        assert!(!super::parse_batched_retire(Some("off")));
+        assert!(!super::parse_batched_retire(Some("false")));
+        assert!(!super::parse_batched_retire(Some("no")));
+        assert!(!super::parse_batched_retire(Some(" OFF ")));
+    }
+
+    #[test]
+    fn with_batched_retire_nests_and_flushes_on_exit() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct DropCount(Arc<AtomicUsize>);
+        impl Drop for DropCount {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        super::with_batched_retire(|| {
+            super::retire(DropCount(dropped.clone()));
+            super::with_batched_retire(|| {
+                super::retire(DropCount(dropped.clone()));
+            });
+            super::retire(DropCount(dropped.clone()));
+        });
+        assert_eq!(dropped.load(Ordering::Relaxed), 3);
+
+        let flight_queue = Mutex::new(Vec::new());
+        let flight_dropped = Arc::new(AtomicUsize::new(0));
+        super::with_batched_retire(|| {
+            super::retire_into(DropCount(flight_dropped.clone()), 5, || 4, &flight_queue);
+            super::with_batched_retire(|| {
+                super::retire_into(DropCount(flight_dropped.clone()), 5, || 4, &flight_queue);
+                assert_eq!(
+                    super::BATCH_RETIRED.with(|cell| cell.borrow().as_ref().map(Vec::len)),
+                    Some(2)
+                );
+            });
+            super::retire_into(DropCount(flight_dropped.clone()), 5, || 4, &flight_queue);
+            let drained = super::BATCH_RETIRED
+                .with(|cell| cell.borrow_mut().as_mut().map(std::mem::take))
+                .unwrap_or_default();
+            super::flush_retired_batch_into(drained, 5, || 4, &flight_queue);
+        });
+        assert_eq!(flight_queue.lock().unwrap().len(), 3);
+        assert_eq!(flight_dropped.load(Ordering::Relaxed), 0);
+        drop(flight_queue);
+        assert_eq!(flight_dropped.load(Ordering::Relaxed), 3);
     }
 }
