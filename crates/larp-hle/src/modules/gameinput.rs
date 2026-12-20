@@ -474,7 +474,26 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// held on the host's pads (joined) and keyboard. `None` blocks the pad for
 /// the whole poll: while the menu takes the input (no keys either) or the
 /// layer holds the title at its menu (`held_at_menu` drops the keys).
-fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (Option<PadState>, Vec<KeyState>) {
+fn menu_input(pad: PadState, mut keys: Vec<KeyState>, chord: bool) -> (Option<PadState>, Vec<KeyState>) {
+    use crate::settings as menu;
+    let held = menu_bits(pad, &keys, chord);
+    let anything = !keys.is_empty() || pad.pressed();
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let taken = menu::input_with_keys(held, anything, &raw_vks);
+    keys.retain(|key| key.virtual_key != 0x76);
+    mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
+    let holding = larp_gpu::pipeline::holding_input();
+    larp_gpu::framewarp::set_menu_locked(taken || holding);
+    if taken {
+        (None, Vec::new())
+    } else {
+        ((!holding).then_some(pad), keys)
+    }
+}
+
+/// The menu's buttons held this poll. `chord`: View and Menu held together
+/// on one pad ([`menu_chord`]), which is F10 for a controller.
+fn menu_bits(pad: PadState, keys: &[KeyState], chord: bool) -> u32 {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Delete, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 12] = [
@@ -513,18 +532,43 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (Option<PadState>, Vec<
             held |= action;
         }
     }
-    let anything = !keys.is_empty() || pad.pressed();
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let taken = menu::input_with_keys(held, anything, &raw_vks);
-    keys.retain(|key| key.virtual_key != 0x76);
-    mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
-    let holding = larp_gpu::pipeline::holding_input();
-    larp_gpu::framewarp::set_menu_locked(taken || holding);
-    if taken {
-        (None, Vec::new())
-    } else {
-        ((!holding).then_some(pad), keys)
+    if chord {
+        held |= menu::TOGGLE;
     }
+    held
+}
+
+// Adapted from upstream VODKA (skuza-oss/vodka), itself adapted from
+// readmet3xt-lab/Beer-by-Foxhound 58ac30e (GPL-3.0-or-later). Both buttons
+// must be on one pad; the chord is reported held like F10, so the menu owns
+// the rising edge and the hold after closing.
+fn menu_chord(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> bool {
+    pads.iter().chain([&hid]).flatten().any(|pad| pad.buttons & (VIEW | MENU) == (VIEW | MENU))
+}
+
+#[cfg(test)]
+#[test]
+fn view_and_menu_have_the_same_toggle_edges_as_f10() {
+    use crate::settings::TOGGLE;
+    let pad = |buttons| Some(PadState { buttons, ..Default::default() });
+    let mut pads = [None; PADS];
+    pads[0] = pad(VIEW);
+    // Split over two pads is not the chord.
+    assert!(!menu_chord(&pads, pad(MENU)));
+    assert!(menu_chord(&pads, pad(VIEW | MENU)));
+    let both = VIEW | MENU;
+    let f10 = [KeyState { virtual_key: 0x79, ..Default::default() }];
+    let mut previous = 0;
+    let edges = [VIEW, MENU, both, both, both, VIEW, both, 0, both].map(|buttons| {
+        pads[0] = pad(buttons);
+        let held = menu_bits(pads[0].unwrap(), &[], menu_chord(&pads, None));
+        let keys = if buttons == both { &f10[..] } else { &[] };
+        assert_eq!(held, menu_bits(PadState::default(), keys, false));
+        let pressed = held & !previous;
+        previous = held;
+        pressed
+    });
+    assert_eq!(edges, [0, 0, TOGGLE, 0, 0, 0, TOGGLE, 0, TOGGLE]);
 }
 
 /// While the layer makes the title's pipelines the title gets a pad at
@@ -896,7 +940,8 @@ impl Hub {
         if let Some(ps) = hid_ps_pad {
             host_pad = with_keys(host_pad, &ps);
         }
-        let (pad, keys) = menu_input(host_pad, perf_key(keys));
+        let chord = menu_chord(&pads, hid_ps_pad);
+        let (pad, keys) = menu_input(host_pad, perf_key(keys), chord);
         let keys = alert_key(keys);
         // A full push at 25% no longer clears pressed()'s threshold. Use
         // the original reading for prompt arbitration even with keys held.

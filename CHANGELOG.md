@@ -4,6 +4,7 @@
 
 - **Ultrawide off with Auto resolution**: stop Auto from selecting an ultrawide output and enabling any-resolution patches despite the toggle being off. Ultrawide on still uses the monitor's resolution; explicit resolutions and 16:10 display support are unchanged. The launcher's output preview and VRAM estimate follow the same selection.
 - **`LARP_MESH_LINK`**: changing the switch no longer reuses pipelines recorded with its previous value; the next start checks them again.
+- **Open the VODKA menu from a controller**: hold **View** and **Menu** (Back and Start; Create/Share and Options on a PlayStation pad) together on one controller to open or close the F10 settings menu, as upstream VODKA does. Both buttons must be on the same pad. While the menu closes the game gets none of the buttons until they are let go. Ported from upstream VODKA (adapted there from readmet3xt-lab/Beer-by-Foxhound, GPL-3.0-or-later).
 
 ## 1.5.0-pre.2 — upstream VODKA 0.8.1 shader GPU passes, experimental XeSS 6x frame generation, launcher fixes
 
