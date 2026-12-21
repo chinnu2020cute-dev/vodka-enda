@@ -111,6 +111,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    let t0 = larp_gpu::hitch_detail_enabled().then(std::time::Instant::now);
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -118,9 +119,15 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
+            if let Some(t0) = t0 {
+                larp_gpu::note_title_fence_wait_us(t0.elapsed().as_micros() as u64);
+            }
             return fallback();
         }
         if fence_reached(observed, expected) {
+            if let Some(t0) = t0 {
+                larp_gpu::note_title_fence_wait_us(t0.elapsed().as_micros() as u64);
+            }
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
             if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
