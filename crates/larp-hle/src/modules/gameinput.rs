@@ -548,6 +548,35 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (Option<PadState>, Vec<
     }
 }
 
+#[test]
+fn input_capture_tracks_real_menu_polls() {
+    const CHILD: &str = "LARP_CAPTURE_EPOCH_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "modules::gameinput::input_capture_tracks_real_menu_polls", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated input capture test failed");
+        return;
+    }
+
+    crate::settings::load(std::env::temp_dir());
+    assert!(!larp_gpu::pipeline::holding_input());
+    let toggle = KeyState { virtual_key: 0x79, ..Default::default() };
+    let pad = PadState { buttons: RIGHT_SHOULDER, ..Default::default() };
+    assert!(menu_input(pad, vec![]).0.is_some());
+    assert_eq!(INPUT_CAPTURE_EPOCH.load(Ordering::Acquire), 0);
+    assert!(menu_input(pad, vec![toggle]).0.is_none());
+    assert_eq!(INPUT_CAPTURE_EPOCH.load(Ordering::Acquire), 1);
+    assert!(menu_input(pad, vec![]).0.is_none());
+    assert_eq!(INPUT_CAPTURE_EPOCH.load(Ordering::Acquire), 1);
+    assert!(menu_input(pad, vec![toggle]).0.is_none());
+    assert_eq!(INPUT_CAPTURE_EPOCH.load(Ordering::Acquire), 1);
+    assert!(menu_input(PadState::default(), vec![]).0.is_some());
+    assert_eq!(INPUT_CAPTURE_EPOCH.load(Ordering::Acquire), 2);
+}
+
 /// While the layer makes the title's pipelines the title gets a pad at
 /// rest and no keys (`larp_gpu::pipeline::holding_input`): it stands at
 /// its menu, and its world starts with a press made after the last
