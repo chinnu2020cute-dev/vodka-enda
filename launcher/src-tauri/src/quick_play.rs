@@ -23,6 +23,7 @@ pub struct Session {
     pending: Option<Value>,
     in_flight: bool,
     bootstrapped: bool,
+    temporary: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -32,6 +33,7 @@ enum Action {
     Play,
     Busy,
     WrongInstallation,
+    Failed(String),
     Exit,
     None,
 }
@@ -55,6 +57,9 @@ impl Session {
     }
 
     fn request(&mut self, play: bool) -> Action {
+        if self.temporary {
+            return Action::Busy;
+        }
         match (&self.phase, play) {
             (Phase::Hidden, false) => {
                 self.phase = Phase::Opening;
@@ -80,6 +85,14 @@ impl Session {
             return Action::None;
         }
         if failed {
+            if self.temporary {
+                self.phase = Phase::Exiting;
+                let message = self.pending.as_ref()
+                    .and_then(|status| status["message"].as_str())
+                    .unwrap_or("The temporary-profile launch failed.")
+                    .to_owned();
+                return Action::Failed(message);
+            }
             self.phase = Phase::Opening;
             Action::Open
         } else {
@@ -124,13 +137,14 @@ pub(crate) fn pairing_warning(selected: &std::path::Path) -> Option<String> {
     ))
 }
 
-fn play_saved(app: &AppHandle) -> Reply<()> {
+fn play_saved(app: &AppHandle, temporary_profile: Option<String>) -> Reply<()> {
     launch_process(
         app.clone(),
         &app.state::<Launcher>(),
         None,
         Kind::Play,
         Values::new(),
+        temporary_profile,
     )
 }
 
@@ -171,7 +185,7 @@ fn act(app: &AppHandle, action: Action) {
             focus(app);
             None
         }
-        Action::Play => play_saved(app).err(),
+        Action::Play => play_saved(app, None).err(),
         Action::Busy => {
             Some("VODKA is already running or starting. Wait for it to finish.".to_owned())
         }
@@ -179,6 +193,12 @@ fn act(app: &AppHandle, action: Action) {
             "Another VODKA installation is already open. Close it before using this shortcut."
                 .into(),
         ),
+        Action::Failed(message) => {
+            let app = app.clone();
+            app.clone().dialog().message(message).kind(MessageDialogKind::Error)
+                .show(move |_| app.exit(1));
+            None
+        }
         Action::None => None,
     };
     if let Some(message) = refusal {
@@ -192,7 +212,18 @@ fn act(app: &AppHandle, action: Action) {
     }
 }
 
-pub fn forward(app: &AppHandle, play: bool, same_installation: bool) {
+pub fn forward_error(app: &AppHandle, message: String) {
+    app.dialog()
+        .message(message)
+        .kind(MessageDialogKind::Warning)
+        .show(|_| {});
+}
+
+pub fn forward(app: &AppHandle, play: bool, same_installation: bool, profile: Option<crate::launch_profile::Request>) {
+    if profile.is_some() {
+        forward_error(app, "VODKA is already running. Close it before launching with a profile option.".into());
+        return;
+    }
     if play && !same_installation {
         act(app, Action::WrongInstallation);
         return;
@@ -202,7 +233,7 @@ pub fn forward(app: &AppHandle, play: bool, same_installation: bool) {
     act(app, action);
 }
 
-pub fn start(app: &AppHandle, play: bool) -> anyhow::Result<()> {
+pub fn start(app: &AppHandle, play: bool, temporary_profile: Option<String>) -> anyhow::Result<()> {
     let state = app.state::<Launcher>();
     if !play {
         state.session.lock().unwrap().phase = Phase::Opening;
@@ -214,6 +245,7 @@ pub fn start(app: &AppHandle, play: bool) -> anyhow::Result<()> {
         let mut session = session.lock().unwrap();
         session.phase = Phase::Hidden;
         session.in_flight = true;
+        session.temporary = temporary_profile.is_some();
     }
     let handle = app.clone();
     // Register before preflight. Child spawn and diagnostics run asynchronously.
@@ -231,16 +263,14 @@ pub fn start(app: &AppHandle, play: bool) -> anyhow::Result<()> {
             async_runtime::spawn_blocking(move || act(&app, action));
         }
     });
-    if let Err(error) = play_saved(app) {
+    if let Err(error) = play_saved(app, temporary_profile) {
         app.unlisten(listener);
         let action = state
             .session
             .lock()
             .unwrap()
             .observe(preflight_error(error));
-        if action == Action::Open {
-            crate::window_state::open(app)?;
-        }
+        act(app, action);
     }
     Ok(())
 }
@@ -251,6 +281,23 @@ mod tests {
     use crate::{Config, freeze_for_update, guarded_start};
 
     #[test]
+    fn temporary_session_rejects_open_and_reports_failure_without_opening_settings() {
+        let mut session = Session {
+            phase: Phase::Hidden,
+            in_flight: true,
+            temporary: true,
+            ..Session::default()
+        };
+        assert_eq!(session.request(false), Action::Busy);
+        assert_eq!(session.request(true), Action::Busy);
+        assert_eq!(
+            session.observe(json!({"active": false, "failed": true, "message": "failed"})),
+            Action::Failed("failed".into())
+        );
+        assert_eq!(session.phase, Phase::Exiting);
+    }
+
+    #[test]
     fn saved_play_migrates_only_after_admission_and_propagates_errors() {
         let dir = tempfile::tempdir().unwrap();
         let state = Launcher::new(dir.path().to_owned());
@@ -258,7 +305,7 @@ mod tests {
         for skip in [false, true] {
             config.launch.skip_intro = skip;
             config.save(dir.path()).unwrap();
-            let result = guarded_start(&state, None, |loaded| {
+            let result = guarded_start(&state, None, None, |loaded, _| {
                 assert_eq!(loaded.launch.skip_intro, skip);
                 assert!(state.settings_io.try_lock().is_err());
                 assert!(state.operations.try_lock().is_err());
@@ -268,7 +315,7 @@ mod tests {
         }
         std::fs::write(dir.path().join("launcher-config.json"), "{").unwrap();
         let error =
-            guarded_start(&state, None, |_| panic!("launched with invalid config")).unwrap_err();
+            guarded_start(&state, None, None, |_, _| panic!("launched with invalid config")).unwrap_err();
         assert!(error.contains("launcher-config.json"));
     }
 
@@ -279,7 +326,7 @@ mod tests {
         let path = dir.path().join("launcher-config.json");
         let original = br#"{"language":"obsolete"}"#;
         std::fs::write(&path, original).unwrap();
-        let forwarded = || guarded_start(&state, None, |_| panic!("launched during update"));
+        let forwarded = || guarded_start(&state, None, None, |_, _| panic!("launched during update"));
         freeze_for_update(&state, || {
             assert!(forwarded().unwrap_err().contains("update"));
             Ok(())

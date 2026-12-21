@@ -190,19 +190,33 @@ fn register(
     })
 }
 
+fn register_forwarding_plugin(primary: bool, has_profile: bool) -> Result<bool> {
+    ensure!(
+        primary || !has_profile,
+        "VODKA is already running. Close it before launching with a profile option."
+    );
+    Ok(!has_profile)
+}
+
 pub fn enter(app: &AppHandle) -> Result<()> {
     // One per-user owner even if two portable launchers point at the same
     // data. Only coordination files live here, never portable settings.
     let dir = app.path().app_local_data_dir()?.join("instance");
     let arg = std::env::args_os().nth(1);
+    let args = crate::launch_profile::Args::parse(std::env::args_os().skip(1))?;
     let restart = arg
         .as_deref()
         .and_then(|s| s.to_str())
         .and_then(|s| s.strip_prefix(RESTART));
     let identity = forward::Identity::current(&crate::shortcut::launcher_path(app)?)?;
     let owner = register(&dir, restart, |primary| {
+        // Never register the forwarding plugin for a profile request: an
+        // older owner may use the plugin without holding our owner lock.
+        if !register_forwarding_plugin(primary, args.profile.is_some())? {
+            return Ok(());
+        }
         // Keep the sender's payload live until the plugin finishes forwarding.
-        let _payload = if !primary && arg.as_deref() == Some(quick_play::ARG.as_ref()) {
+        let _payload = if !primary && args.play {
             Some(identity.publish(&dir)?)
         } else {
             None
@@ -211,10 +225,17 @@ pub fn enter(app: &AppHandle) -> Result<()> {
         app.plugin(tauri_plugin_single_instance::init(
             move |app, args, _cwd| {
                 let app = app.clone();
-                let play = args.get(1).is_some_and(|a| a == quick_play::ARG);
+                let args = match crate::launch_profile::Args::parse(args.iter().skip(1)) {
+                    Ok(args) => args,
+                    Err(error) => {
+                        quick_play::forward_error(&app, format!("Invalid profile arguments: {error:#}"));
+                        return;
+                    }
+
+                };
                 // Capture the request synchronously, before the sender exits.
-                let same = !play || identity.accepts(&ipc);
-                async_runtime::spawn_blocking(move || quick_play::forward(&app, play, same));
+                let same = !args.play || identity.accepts(&ipc);
+                async_runtime::spawn_blocking(move || quick_play::forward(&app, args.play, same, args.profile));
             },
         ))?;
         Ok(())
@@ -256,6 +277,23 @@ pub fn restart(app: &AppHandle, exe: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn profile_requests_are_rejected_before_forwarding_to_an_existing_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let _owner = register(dir.path(), None, |primary| {
+            assert!(!register_forwarding_plugin(primary, true)?);
+            Ok(())
+        }).unwrap();
+        let mut forwarded = false;
+        let result = register(dir.path(), None, |primary| {
+            register_forwarding_plugin(primary, true)?;
+            forwarded = true;
+            Ok(())
+        });
+        assert!(result.err().unwrap().to_string().contains("already running"));
+        assert!(!forwarded);
+    }
 
     #[test]
     fn automatic_probe_skips_busy_install_and_holds_lock_for_the_whole_command() {

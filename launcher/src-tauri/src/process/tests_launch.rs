@@ -208,6 +208,22 @@ fn child_env<'a>(child: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> 
         .and_then(|(_, value)| value)
 }
 
+#[test]
+fn temporary_profile_uses_session_settings_for_play_and_shader_preparation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    fs::create_dir_all(&cfg.paths.data_dir).unwrap();
+    let session = root.join("session-settings.ini");
+    fs::write(&session, "[picture]\nupscaler = fsr\n").unwrap();
+    cfg.session_settings = Some(session.clone());
+    for kind in [Kind::Play, Kind::Shaders] {
+        let child = prepare_command_for_adapter(&cfg, root, kind, None).unwrap();
+        assert_eq!(child_env(&child, "LARP_SETTINGS_FILE"), Some(session.as_os_str()));
+        assert_eq!(child_env(&child, "LARP_DATA_DIR"), Some(cfg.paths.data_dir.as_os_str()));
+    }
+}
+
 fn set_frame_generation(cfg: &Config, generator: &str, multiplier: &str) {
     settings::save(
         &cfg.paths.data_dir,

@@ -72,6 +72,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
     "LARP_DATA_DIR",
+    "LARP_SETTINGS_FILE",
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
@@ -292,6 +293,9 @@ fn build_for_adapter(
     };
     child.env("LARP_SHADER_REPLACE", dir);
     let launch = &config.launch;
+    if let Some(path) = &config.session_settings {
+        child.env("LARP_SETTINGS_FILE", path);
+    }
     // Preparing shaders runs with the gameplay environment (the recorded
     // pipelines are prepared for it), but writes nothing and goes on without
     // a usable data folder, which only Play needs.
@@ -407,7 +411,9 @@ fn build_for_adapter(
     if let Some(dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
-    let saved_settings = if paths.data_dir.is_absolute() {
+    let saved_settings = if let Some(path) = &config.session_settings {
+        settings::load_file(path)?
+    } else if paths.data_dir.is_absolute() {
         settings::load(&paths.data_dir).unwrap_or_default()
     } else {
         Values::new()

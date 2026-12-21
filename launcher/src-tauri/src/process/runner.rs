@@ -278,6 +278,7 @@ impl Runner {
         kind: Kind,
         changes: Values,
         quick_play: bool,
+        temporary: Option<tempfile::TempDir>,
     ) -> Result<()> {
         let operation = self.reserve(kind)?;
         config.validate()?;
@@ -287,6 +288,12 @@ impl Runner {
         let root = runtime_dir(&config.paths.larp_exe)?;
         let launcher = crate::shortcut::launcher_path(&app)?;
         let installation = crate::instance::lock_runner(&app, &root, &launcher)?;
+        if temporary.is_some() {
+            crate::launch_profile::require_core(&crate::cpu::game_exe(
+                &config.paths.larp_exe,
+                config.launch.cpu_optimized,
+            ))?;
+        }
         let hardware = crate::hardware::detect();
         let vendor = hardware.vendor_id;
         // vodka-rdna: Radeon cards below the verified Adrenalin release do not launch.
@@ -322,7 +329,11 @@ impl Runner {
                 Some(tier) => crate::presets::enforced_settings(tier),
                 None => ctx.settings_changes(&config, changes),
             };
-            settings::save(&config.paths.data_dir, &changes)?;
+            if let Some(path) = &config.session_settings {
+                settings::save_file(path, &changes)?;
+            } else {
+                settings::save(&config.paths.data_dir, &changes)?;
+            }
         }
         let logs = base.join("logs");
         let safe_marker = base.join(SAFE_START_MARKER);
@@ -343,6 +354,7 @@ impl Runner {
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
+            let _temporary = temporary;
             let unix_now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());

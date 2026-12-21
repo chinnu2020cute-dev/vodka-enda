@@ -397,6 +397,8 @@ pub struct SettingsProfile {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(skip)]
+    pub(crate) session_settings: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     pub(crate) linux: crate::platform::Options,
     pub paths: Paths,
@@ -418,6 +420,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            session_settings: None,
             #[cfg(target_os = "linux")]
             linux: Default::default(),
             paths: Paths::default(),
@@ -481,51 +484,7 @@ impl Config {
     pub fn load(base: &Path) -> Result<Self> {
         match Self::read_saved(base)? {
             Some(mut config) => {
-                #[cfg(target_os = "linux")]
-                crate::platform::Environment::capture().populate(&mut config)?;
-                let beside = env::current_exe()
-                    .ok()
-                    .and_then(|exe| exe.parent().map(Path::to_owned));
-                let mut dirty = crate::platform::migrate_core(&mut config.paths, beside.as_deref());
-                let workers = config.launch.subrender_workers;
-                if workers != 0 && !(5..=8).contains(&workers) {
-                    config.launch.subrender_workers = workers.clamp(5, 8);
-                    dirty = true;
-                }
-                if !PREPARE_MODES.contains(&config.launch.prepare_mode.as_str()) {
-                    config.launch.prepare_mode = "full".into();
-                    dirty = true;
-                }
-                // The old Mods switch is the launch option now (`LARP_NO_MODS`).
-                if !config.mods.enabled {
-                    config.mods.enabled = true;
-                    config.launch.disable_native_mods = true;
-                    dirty = true;
-                }
-                if let Some(workers) = config.launch.pipeline_workers {
-                    let clamped = workers.clamp(1, 32);
-                    if clamped != workers {
-                        config.launch.pipeline_workers = Some(clamped);
-                        dirty = true;
-                    }
-                }
-                if !SUPPORTED_OVERLAY_LANGUAGES.contains(&config.launch.overlay_language.as_str()) {
-                    config.launch.overlay_language = "auto".into();
-                    dirty = true;
-                }
-                if config.launch.rt != "hardware" {
-                    config.launch.rt = "hardware".into();
-                    dirty = true;
-                }
-                if !SUPPORTED_LANGUAGES.contains(&config.language.as_str()) {
-                    config.language = default_language();
-                    dirty = true;
-                }
-                if !SUPPORTED_GAME_LANGUAGES.contains(&config.launch.game_language.as_str()) {
-                    config.launch.game_language = "auto".into();
-                    dirty = true;
-                }
-                if config.migrate_profiles() || dirty {
+                if config.migrate_saved()? {
                     let _ = config.save(base);
                 }
                 Ok(config)
@@ -535,6 +494,60 @@ impl Config {
                 Ok(Self::initial(base))
             }
         }
+    }
+
+    pub(crate) fn migrate_saved(&mut self) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        crate::platform::Environment::capture().populate(self)?;
+        let beside = env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_owned));
+        let mut dirty = crate::platform::migrate_core(&mut self.paths, beside.as_deref());
+        dirty |= self.migrate_launch();
+        if !SUPPORTED_LANGUAGES.contains(&self.language.as_str()) {
+            self.language = default_language();
+            dirty = true;
+        }
+        Ok(self.migrate_profiles() || dirty)
+    }
+
+    pub(crate) fn migrate_launch(&mut self) -> bool {
+        let mut dirty = false;
+        let workers = self.launch.subrender_workers;
+        if workers != 0 && !(5..=8).contains(&workers) {
+            self.launch.subrender_workers = workers.clamp(5, 8);
+            dirty = true;
+        }
+        if !PREPARE_MODES.contains(&self.launch.prepare_mode.as_str()) {
+            self.launch.prepare_mode = "full".into();
+            dirty = true;
+        }
+        // The old Mods switch is the launch option now (`LARP_NO_MODS`).
+        if !self.mods.enabled {
+            self.mods.enabled = true;
+            self.launch.disable_native_mods = true;
+            dirty = true;
+        }
+        if let Some(workers) = self.launch.pipeline_workers {
+            let clamped = workers.clamp(1, 32);
+            if clamped != workers {
+                self.launch.pipeline_workers = Some(clamped);
+                dirty = true;
+            }
+        }
+        if !SUPPORTED_OVERLAY_LANGUAGES.contains(&self.launch.overlay_language.as_str()) {
+            self.launch.overlay_language = "auto".into();
+            dirty = true;
+        }
+        if self.launch.rt != "hardware" {
+            self.launch.rt = "hardware".into();
+            dirty = true;
+        }
+        if !SUPPORTED_GAME_LANGUAGES.contains(&self.launch.game_language.as_str()) {
+            self.launch.game_language = "auto".into();
+            dirty = true;
+        }
+        dirty
     }
 
     pub fn save(&self, base: &Path) -> Result<()> {
@@ -652,6 +665,7 @@ impl Config {
             "TMP",
             "LARP_GAME_DIR",
             "LARP_DATA_DIR",
+            "LARP_SETTINGS_FILE",
             "LARP_CACHE_DIR",
             "LARP_SHADER_REPLACE",
             "LARP_MFG_UNLOCKER",

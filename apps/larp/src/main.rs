@@ -77,6 +77,8 @@ fn tune_allocator() {
 /// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
 #[used]
 static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+#[used]
+static PROFILE_TEMP_SETTINGS: &str = "VODKA-PROFILE-TEMP-SETTINGS:1;";
 
 #[derive(Parser)]
 #[command(
@@ -215,6 +217,7 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    std::hint::black_box(PROFILE_TEMP_SETTINGS);
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();

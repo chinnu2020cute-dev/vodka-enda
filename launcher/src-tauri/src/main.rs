@@ -8,6 +8,7 @@ mod diagnostics;
 mod first_run;
 mod hardware;
 mod instance;
+mod launch_profile;
 mod mods;
 mod nr;
 mod pcsetup;
@@ -541,7 +542,7 @@ async fn start_process(
     changes: Values,
 ) -> Reply<()> {
     let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || launch_process(app, &state, Some(config), kind, changes))
+    async_runtime::spawn_blocking(move || launch_process(app, &state, Some(config), kind, changes, None))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -552,13 +553,14 @@ fn launch_process(
     config: Option<Config>,
     kind: process::Kind,
     changes: Values,
+    temporary_profile: Option<String>,
 ) -> Reply<()> {
     let quick_play = config.is_none();
-    guarded_start(state, config, |config| {
+    guarded_start(state, config, temporary_profile.as_deref(), |config, temporary| {
         reply(
             state
                 .runner
-                .start(app, &state.base, config, kind, changes, quick_play),
+                .start(app, &state.base, config, kind, changes, quick_play, temporary),
         )
     })
 }
@@ -566,7 +568,8 @@ fn launch_process(
 fn guarded_start(
     state: &Launcher,
     config: Option<Config>,
-    start: impl FnOnce(Config) -> Reply<()>,
+    temporary_profile: Option<&str>,
+    start: impl FnOnce(Config, Option<tempfile::TempDir>) -> Reply<()>,
 ) -> Reply<()> {
     // Quick-play (--play) bypasses the webview's runtime-auto join flow, so
     // cancel any background automatic runtime batch and wait briefly for its
@@ -581,11 +584,21 @@ fn guarded_start(
     }
     // Only the owner may load (and potentially migrate) saved settings. Hold
     // the same guards for that read and the entire Play preflight.
-    let config = match config {
-        Some(config) => config,
-        None => reply(Config::load(&state.base))?,
+    let config = match (config, temporary_profile) {
+        (Some(_), Some(_)) => return Err("A temporary profile cannot replace an edited configuration.".into()),
+        (None, Some(_)) => reply(Config::read_saved(&state.base))?
+            .ok_or_else(|| "Set up VODKA and create the requested profile first.".to_owned())?,
+        (Some(config), None) => config,
+        (None, None) => reply(Config::load(&state.base))?,
     };
-    start(config)
+    let (config, temporary) = match temporary_profile {
+        Some(name) => {
+            let (config, temporary) = reply(launch_profile::temporary(config, name))?;
+            (config, Some(temporary))
+        }
+        None => (config, None),
+    };
+    start(config, temporary)
 }
 
 #[tauri::command]
@@ -1181,13 +1194,27 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
     if platform::UPDATES {
         updater::cleanup_old_launcher();
     }
-    let play = std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == quick_play::ARG);
-    quick_play::start(app, play)
+    let args = launch_profile::Args::parse(std::env::args_os().skip(1))?;
+    if let Some(request) = args.profile.as_ref().filter(|request| !request.temporary) {
+        let state = app.state::<Launcher>();
+        let _guards = begin_operation(&state, "Another operation is in progress.").map_err(anyhow::Error::msg)?;
+        let config = Config::read_saved(&state.base)?
+            .context("Set up VODKA and create the requested profile first.")?;
+        launch_profile::select(&state.base, config, &request.name)?;
+    }
+    let temporary = args.profile.filter(|request| request.temporary).map(|request| request.name);
+    quick_play::start(app, args.play, temporary)
 }
 
 fn main() {
+    std::hint::black_box(launch_profile::CAPABILITY_MARKER);
+    if std::env::args_os().nth(1).as_deref() == Some(launch_profile::CAPABILITY_ARG.as_ref()) {
+        use std::io::Write;
+        if std::io::stdout().write_all(launch_profile::CAPABILITY_REPLY.as_bytes()).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     // Before any DLL load: never pick up game mod proxies beside the launcher.
     #[cfg(windows)]
     platform::dll_search::restrict();
