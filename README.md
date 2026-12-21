@@ -273,6 +273,8 @@ The launcher's **PC Setup** page (opened once on first start) checks the usual c
 
 `.dll` and `.asi` mods in a `mods` folder beside `vodka.exe` load before the game starts (ported from LarpCity). `.asi` files beside ViceHook (`vicehook.dll`) are left to it. `LARP_MODS_DIR` adds another folder, `LARP_NO_MODS=1` turns loading off. Mods run with full access to your PC: only use ones you trust.
 
+For in-process Windows mods, `vodka.exe` exports the read-only, aligned 32-bit data symbol `vodka_input_capture_epoch`. Read it atomically: bit 0 is set when the F10 overlay or pipeline preparation captures gamepad input, and the value increments on each capture transition (wrapping at 32 bits). Mods that replay or inject input can discard work prepared under an earlier value. Older builds do not export the symbol.
+
 ### Ultrawide (built-in VI-Ultrawide)
 
 Turn on **Ultrawide** in the launcher's Graphics page (or set `LARP_ULTRAWIDE=1`) to play at your monitor's own resolution: 21:9, 32:9 or any other shape, with the HUD and menus laid out for it and the loading art fitted. It is [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) by **outcome**, built into `vodka.exe` (no `dxgi.dll` needed). Its options (a fixed `res_x`/`res_y` instead of the monitor's, `fov_scale`, `hud_scale`, `disable_upscaling`, ...) are in `ultrawide\uw-options.ini` beside `vodka.exe`, created on the first start with it on. Off by default; 16:9 players need nothing.
