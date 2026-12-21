@@ -89,7 +89,7 @@ impl Session {
                 self.phase = Phase::Exiting;
                 let message = self.pending.as_ref()
                     .and_then(|status| status["message"].as_str())
-                    .unwrap_or("The temporary-profile launch failed.")
+                    .unwrap_or("The profile launch failed.")
                     .to_owned();
                 return Action::Failed(message);
             }
@@ -137,14 +137,14 @@ pub(crate) fn pairing_warning(selected: &std::path::Path) -> Option<String> {
     ))
 }
 
-fn play_saved(app: &AppHandle, temporary_profile: Option<String>) -> Reply<()> {
+fn play_saved(app: &AppHandle, profile: Option<crate::launch_profile::Request>) -> Reply<()> {
     launch_process(
         app.clone(),
         &app.state::<Launcher>(),
         None,
         Kind::Play,
         Values::new(),
-        temporary_profile,
+        profile,
     )
 }
 
@@ -233,7 +233,7 @@ pub fn forward(app: &AppHandle, play: bool, same_installation: bool, profile: Op
     act(app, action);
 }
 
-pub fn start(app: &AppHandle, play: bool, temporary_profile: Option<String>) -> anyhow::Result<()> {
+pub fn start(app: &AppHandle, play: bool, profile: Option<crate::launch_profile::Request>) -> anyhow::Result<()> {
     let state = app.state::<Launcher>();
     if !play {
         state.session.lock().unwrap().phase = Phase::Opening;
@@ -245,7 +245,7 @@ pub fn start(app: &AppHandle, play: bool, temporary_profile: Option<String>) -> 
         let mut session = session.lock().unwrap();
         session.phase = Phase::Hidden;
         session.in_flight = true;
-        session.temporary = temporary_profile.is_some();
+        session.temporary = profile.is_some();
     }
     let handle = app.clone();
     // Register before preflight. Child spawn and diagnostics run asynchronously.
@@ -263,7 +263,7 @@ pub fn start(app: &AppHandle, play: bool, temporary_profile: Option<String>) -> 
             async_runtime::spawn_blocking(move || act(&app, action));
         }
     });
-    if let Err(error) = play_saved(app, temporary_profile) {
+    if let Err(error) = play_saved(app, profile) {
         app.unlisten(listener);
         let action = state
             .session

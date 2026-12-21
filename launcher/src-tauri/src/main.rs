@@ -553,14 +553,14 @@ fn launch_process(
     config: Option<Config>,
     kind: process::Kind,
     changes: Values,
-    temporary_profile: Option<String>,
+    profile: Option<launch_profile::Request>,
 ) -> Reply<()> {
     let quick_play = config.is_none();
-    guarded_start(state, config, temporary_profile.as_deref(), |config, temporary| {
+    guarded_start(state, config, profile.as_ref(), |config, session| {
         reply(
             state
                 .runner
-                .start(app, &state.base, config, kind, changes, quick_play, temporary),
+                .start(app, &state.base, config, kind, changes, quick_play, session),
         )
     })
 }
@@ -568,8 +568,8 @@ fn launch_process(
 fn guarded_start(
     state: &Launcher,
     config: Option<Config>,
-    temporary_profile: Option<&str>,
-    start: impl FnOnce(Config, Option<tempfile::TempDir>) -> Reply<()>,
+    profile: Option<&launch_profile::Request>,
+    start: impl FnOnce(Config, Option<launch_profile::Session>) -> Reply<()>,
 ) -> Reply<()> {
     // Quick-play (--play) bypasses the webview's runtime-auto join flow, so
     // cancel any background automatic runtime batch and wait briefly for its
@@ -584,21 +584,18 @@ fn guarded_start(
     }
     // Only the owner may load (and potentially migrate) saved settings. Hold
     // the same guards for that read and the entire Play preflight.
-    let config = match (config, temporary_profile) {
-        (Some(_), Some(_)) => return Err("A temporary profile cannot replace an edited configuration.".into()),
+    let config = match (config, profile) {
+        (Some(_), Some(_)) => return Err("A profile launch cannot replace an edited configuration.".into()),
         (None, Some(_)) => reply(Config::read_saved(&state.base))?
             .ok_or_else(|| "Set up VODKA and create the requested profile first.".to_owned())?,
         (Some(config), None) => config,
         (None, None) => reply(Config::load(&state.base))?,
     };
-    let (config, temporary) = match temporary_profile {
-        Some(name) => {
-            let (config, temporary) = reply(launch_profile::temporary(config, name))?;
-            (config, Some(temporary))
-        }
+    let (config, session) = match profile {
+        Some(request) => reply(launch_profile::prepare(&state.base, config, request))?,
         None => (config, None),
     };
-    start(config, temporary)
+    start(config, session)
 }
 
 #[tauri::command]
@@ -1195,15 +1192,7 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
         updater::cleanup_old_launcher();
     }
     let args = launch_profile::Args::parse(std::env::args_os().skip(1))?;
-    if let Some(request) = args.profile.as_ref().filter(|request| !request.temporary) {
-        let state = app.state::<Launcher>();
-        let _guards = begin_operation(&state, "Another operation is in progress.").map_err(anyhow::Error::msg)?;
-        let config = Config::read_saved(&state.base)?
-            .context("Set up VODKA and create the requested profile first.")?;
-        launch_profile::select(&state.base, config, &request.name)?;
-    }
-    let temporary = args.profile.filter(|request| request.temporary).map(|request| request.name);
-    quick_play::start(app, args.play, temporary)
+    quick_play::start(app, args.play, args.profile)
 }
 
 fn main() {

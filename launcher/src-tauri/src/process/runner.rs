@@ -224,7 +224,7 @@ impl Operation {
         self,
         mut status: Status,
         message: String,
-        temporary: Option<tempfile::TempDir>,
+        temporary: Option<crate::launch_profile::Session>,
         emit: impl FnOnce(&Status),
     ) {
         status.active = false;
@@ -285,7 +285,7 @@ impl Runner {
         kind: Kind,
         changes: Values,
         quick_play: bool,
-        temporary: Option<tempfile::TempDir>,
+        temporary: Option<crate::launch_profile::Session>,
     ) -> Result<()> {
         let operation = self.reserve(kind)?;
         config.validate()?;
@@ -581,6 +581,18 @@ impl Runner {
                 message
             };
             output.note(&message);
+            if let Some(session) = &_temporary {
+                let state = output.app.state::<crate::Launcher>();
+                let kept = {
+                    let _settings = state.settings_io.lock().unwrap();
+                    session.keep_changes()
+                };
+                match kept {
+                    Ok(0) => {}
+                    Ok(count) => output.note(format!("Kept {count} changed setting(s) in the launched profile.")),
+                    Err(error) => output.note(format!("The launched profile's changes were not saved: {error:#}")),
+                }
+            }
             operation.finish(output.status, message, _temporary, |status| {
                 let _ = output.app.emit("process-status", status);
             });
@@ -969,7 +981,7 @@ fn temporary_profile_is_removed_before_terminal_status() {
     operation.finish(
         Status::starting(Kind::Play),
         "finished".into(),
-        Some(temporary),
+        Some(crate::launch_profile::Session::discarding(temporary)),
         |_| {
             assert!(
                 !path.exists(),
