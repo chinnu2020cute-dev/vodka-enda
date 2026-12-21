@@ -292,6 +292,27 @@ fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
         ((2560, 1080), true, "default", None, None),
         ((1920, 1080), true, "default", None, None),
         (
+            (5120, 1440),
+            false,
+            "5120x1440",
+            Some("5120x1440"),
+            Some("5120x1440"),
+        ),
+        (
+            (1280, 800),
+            false,
+            "1280x800",
+            Some("1280x800"),
+            Some("1280x800"),
+        ),
+        (
+            (1280, 800),
+            false,
+            "default",
+            Some("1280x800"),
+            Some("1280x800"),
+        ),
+        (
             (3840, 1600),
             true,
             "3440x1440",
@@ -303,7 +324,7 @@ fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
             false,
             "default",
             Some("2560x1440"),
-            Some("3440x1440"),
+            Some("2560x1440"),
         ),
         ((5120, 2160), false, "default", Some("2560x1440"), None),
         (
@@ -311,7 +332,14 @@ fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
             false,
             "default",
             Some("2560x1440"),
-            Some("3440x1440"),
+            Some("2560x1440"),
+        ),
+        (
+            (3440, 1440),
+            false,
+            "default",
+            Some("2560x1440"),
+            Some("2560x1440"),
         ),
         ((2560, 1080), false, "default", None, Some("1920x1080")),
     ] {

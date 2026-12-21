@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Ultrawide off with Auto resolution**: stop Auto from selecting an ultrawide output and enabling any-resolution patches despite the toggle being off. Ultrawide on still uses the monitor's resolution; explicit resolutions and 16:10 display support are unchanged. The launcher's output preview and VRAM estimate follow the same selection.
+
 ## 1.5.0-pre.2 — upstream VODKA 0.8.1 shader GPU passes, experimental XeSS 6x frame generation, launcher fixes
 
 Ports upstream VODKA 0.8.1's shader translator GPU passes (#410), adds experimental 6x XeSS frame generation (#411), and fixes launcher diagnostic preset layout and shader pack checks (#392).
