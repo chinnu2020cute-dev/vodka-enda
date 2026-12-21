@@ -1321,6 +1321,8 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
+    // With 2 workers, both may pass this check before either finishes, so the
+    // cap is approximate (may be exceeded by at most 1).
     if crate::texevents::early_undrained().0 >= early_most() {
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
@@ -1402,7 +1404,6 @@ impl<T: Send + 'static> Ahead<T> {
             let res = std::thread::Builder::new().name(spawn_name).spawn(move || {
                 let _alive = AliveGuard(q.clone());
                 larp_tracy::thread_name(&thread_name);
-                crate::host::frame_thread();
                 let mut panics = 0u64;
                 loop {
                     let thing = {
@@ -2418,16 +2419,36 @@ pub(crate) fn kept_bytes() -> u64 {
 /// resources — they are placed resources (`CreatePlacedResource` inside D3D12MA
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
+const TRIM_MAX_SKIP_FRAMES: u64 = 4;
+
+fn should_block_for_trim(pool_enabled: bool, frame: u64, last_trimmed: u64) -> bool {
+    !pool_enabled
+        || last_trimmed == u64::MAX
+        || frame.saturating_sub(last_trimmed) >= TRIM_MAX_SKIP_FRAMES
+}
+
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST_TRIMMED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    match MIPS.try_lock() {
-        Ok(mut g) => g.get_or_insert_with(Mips::default).store.trim(),
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().get_or_insert_with(Mips::default).store.trim(),
-        Err(std::sync::TryLockError::WouldBlock) => {}
+    if should_block_for_trim(mips_ahead_pool_enabled(), frame, LAST_TRIMMED_FRAME.load(Relaxed)) {
+        with_mips(|m| m.store.trim());
+        LAST_TRIMMED_FRAME.store(frame, Relaxed);
+    } else {
+        match MIPS.try_lock() {
+            Ok(mut g) => {
+                g.get_or_insert_with(Mips::default).store.trim();
+                LAST_TRIMMED_FRAME.store(frame, Relaxed);
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                e.into_inner().get_or_insert_with(Mips::default).store.trim();
+                LAST_TRIMMED_FRAME.store(frame, Relaxed);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
     }
     if compact_enabled() {
         check_compaction(frame);
@@ -3904,27 +3925,39 @@ mod read_pool_tests {
     }
 
     #[test]
+    fn should_block_for_trim_respects_switch_and_skip_bound() {
+        assert!(super::should_block_for_trim(false, 10, 9));
+        assert!(super::should_block_for_trim(true, 10, u64::MAX));
+        assert!(!super::should_block_for_trim(true, 10, 9));
+        assert!(!super::should_block_for_trim(true, 10, 7));
+        assert!(super::should_block_for_trim(true, 10, 6));
+        assert!(super::should_block_for_trim(true, 10, 0));
+    }
+
+    #[test]
     fn ahead_pool_drains_concurrently_and_enforces_cap() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Condvar, Mutex};
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let active = Arc::new(AtomicUsize::new(0));
-        let max_active = Arc::new(AtomicUsize::new(0));
-        let done = Arc::new(AtomicUsize::new(0));
-        let g = gate.clone();
-        let a = active.clone();
-        let ma = max_active.clone();
-        let d = done.clone();
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct State {
+            open: bool,
+            active: usize,
+            max_active: usize,
+            done: usize,
+        }
+
+        let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let s_work = shared.clone();
         let pool = super::Ahead::start("test-ahead", 4, 2, move |_v: usize| {
-            let cur = a.fetch_add(1, Ordering::AcqRel) + 1;
-            ma.fetch_max(cur, Ordering::AcqRel);
-            let mut open = g.0.lock().unwrap();
-            while !*open {
-                open = g.1.wait(open).unwrap();
-            }
-            drop(open);
-            a.fetch_sub(1, Ordering::AcqRel);
-            d.fetch_add(1, Ordering::AcqRel);
+            let mut st = s_work.0.lock().unwrap();
+            st.active += 1;
+            st.max_active = st.max_active.max(st.active);
+            s_work.1.notify_all();
+            st = s_work.1.wait_while(st, |s| !s.open).unwrap();
+            st.active -= 1;
+            st.done += 1;
+            s_work.1.notify_all();
         })
         .expect("pool starts");
 
@@ -3941,27 +3974,25 @@ mod read_pool_tests {
                 super::Given::Stopped => panic!("worker stopped"),
             }
             if i == 1 {
-                // Give workers a moment to pull the first 2 so cap test is deterministic.
-                let t0 = std::time::Instant::now();
-                while active.load(Ordering::Acquire) < 2
-                    && t0.elapsed() < std::time::Duration::from_millis(200)
-                {
-                    std::thread::yield_now();
-                }
+                let st = shared.0.lock().unwrap();
+                let (st, _) = shared
+                    .1
+                    .wait_timeout_while(st, Duration::from_secs(10), |s| s.active < 2)
+                    .unwrap();
+                assert_eq!(st.active, 2, "expected both workers active");
             }
         }
         assert!(full_seen, "expected bounded queue to return Full");
         assert_eq!(queued, 6, "2 active + 4 buffered = 6 queued");
-        assert_eq!(max_active.load(Ordering::Acquire), 2, "expected both workers active");
+        assert_eq!(shared.0.lock().unwrap().max_active, 2, "expected both workers active");
 
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_all();
-        let t0 = std::time::Instant::now();
-        while done.load(Ordering::Acquire) < queued
-            && t0.elapsed() < std::time::Duration::from_secs(2)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(done.load(Ordering::Acquire), queued);
+        let mut st = shared.0.lock().unwrap();
+        st.open = true;
+        shared.1.notify_all();
+        let (st, _) = shared
+            .1
+            .wait_timeout_while(st, Duration::from_secs(10), |s| s.done < queued)
+            .unwrap();
+        assert_eq!(st.done, queued);
     }
 }

@@ -18434,12 +18434,6 @@ fn dedup_buffers_by_key<T>(
     (unique, total_bytes)
 }
 
-/// Retires each distinct upload `ID3D12Resource` once, by raw COM pointer:
-/// uploads share arena buffers, and retiring the same buffer twice would
-/// count its `GetDesc().Width` twice for the reaper budget and drop it
-/// twice. The reaper (`renderopt::reap`) measures every resource it takes, so
-/// one retirement each counts each unique buffer's width once. `retire`
-/// itself is unchanged (larpcity/larp#5399).
 const REMAKE_WIDE_MIN: usize = 64;
 
 fn parse_detile_wave_batch(raw: Option<&str>) -> bool {
@@ -18499,6 +18493,12 @@ fn remake_batch(handles: Vec<u64>) {
     });
 }
 
+/// Retires each distinct upload `ID3D12Resource` once, by raw COM pointer:
+/// uploads share arena buffers, and retiring the same buffer twice would
+/// count its `GetDesc().Width` twice for the reaper budget and drop it
+/// twice. The reaper (`renderopt::reap`) measures every resource it takes, so
+/// one retirement each counts each unique buffer's width once. `retire`
+/// itself is unchanged (larpcity/larp#5399).
 fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
     let (unique, _bytes) = dedup_buffers_by_key(
         buffers,
