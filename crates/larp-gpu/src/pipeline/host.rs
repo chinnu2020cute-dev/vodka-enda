@@ -787,6 +787,24 @@ struct LinkStage<'a> {
     container: &'a [u8],
     host: &'a larp_shader::emit::HostShader,
     replaced: bool,
+    /// The screen effects its cached translation left out
+    /// (`crate::shader_cache::postfx_strips`): a relink leaves out the same.
+    strips: larp_shader::emit::Strips,
+}
+
+/// Whether `build` links a mesh program to its pixel stage
+/// ([`link_mesh_stages`]): a mesh pipeline with a pixel stage of the title's
+/// own (not the quad mask variant's synthetic one, which reads no mesh
+/// outputs), unless `LARP_MESH_LINK=0` turns the link off.
+fn mesh_link_wanted(mesh: bool, stages: usize, synthetic_pixel: bool, switch: Option<&str>) -> bool {
+    let off = switch.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+    mesh && stages == 2 && !synthetic_pixel && !off
+}
+
+/// `LARP_MESH_LINK`, read once.
+fn mesh_link_switch() -> Option<&'static str> {
+    static SWITCH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SWITCH.get_or_init(|| std::env::var("LARP_MESH_LINK").ok()).as_deref()
 }
 
 /// What [`link_mesh_stages`] gives.
@@ -822,7 +840,7 @@ fn link_mesh_stages(
     if mesh.replaced || mesh.container.is_empty() {
         return MeshLink::Unchanged;
     }
-    let mut linked = match link_mesh(mesh.container, mesh_dxil, pixel_dxil) {
+    let mut linked = match larp_shader::emit::with_postfx_strips(mesh.strips, || link_mesh(mesh.container, mesh_dxil, pixel_dxil)) {
         Ok(None) => return MeshLink::Unchanged,
         Ok(Some(linked)) => linked,
         Err(error) => {
@@ -837,7 +855,7 @@ fn link_mesh_stages(
     if pixel.replaced || pixel.container.is_empty() {
         return MeshLink::Linked(mesh_bytes, None);
     }
-    let mut compact = match link_pixel(pixel.container, masked) {
+    let mut compact = match larp_shader::emit::with_postfx_strips(pixel.strips, || link_pixel(pixel.container, masked)) {
         Ok(compact) => compact,
         Err(error) => {
             tracing::warn!(%error, "host mesh pipeline: pixel signature link failed");
@@ -931,13 +949,25 @@ impl HostPipeline {
         }
         // A mesh program cached in its depth-only form, linked against this
         // pipeline's pixel stage (`link_mesh_stages`, #444).
-        if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
+        if let Some(ms) =
+            mesh.filter(|_| mesh_link_wanted(true, dxils.len(), quad_stage.is_some(), mesh_link_switch()))
+        {
             let (ps, _, masked) = stages[1];
             let (ms_t, ps_t) = (translation(ms, false, fallback)?, translation(ps, masked, fallback)?);
             let link = link_mesh_stages(
-                LinkStage { container: &ms.container, host: &ms_t.host, replaced: ms_t.replaced },
+                LinkStage {
+                    container: &ms.container,
+                    host: &ms_t.host,
+                    replaced: ms_t.replaced,
+                    strips: crate::shader_cache::postfx_strips(&ms.container),
+                },
                 dxils[0].as_deref()?,
-                LinkStage { container: &ps.container, host: &ps_t.host, replaced: ps_t.replaced },
+                LinkStage {
+                    container: &ps.container,
+                    host: &ps_t.host,
+                    replaced: ps_t.replaced,
+                    strips: crate::shader_cache::postfx_strips(&ps.container),
+                },
                 dxils[1].as_deref()?,
                 masked,
                 |original, cached, pixel| {
@@ -2004,7 +2034,45 @@ mod mesh_link_tests {
     }
 
     fn stage<'a>(container: &'a [u8], host: &'a HostShader, replaced: bool) -> LinkStage<'a> {
-        LinkStage { container, host, replaced }
+        LinkStage { container, host, replaced, strips: Strips::default() }
+    }
+
+    use larp_shader::emit::{Strips, postfx_strips_in_effect};
+
+    #[test]
+    fn relinks_leave_out_the_screen_effects_their_cached_translations_did() {
+        let (ms, ps) = cached();
+        let mesh_strips = Strips { heat_haze: true, ..Strips::default() };
+        let pixel_strips = Strips { dof: true, vignette: true, ..Strips::default() };
+        let link = link_mesh_stages(
+            LinkStage { strips: mesh_strips, ..stage(b"ms", &ms, false) },
+            b"ms",
+            LinkStage { strips: pixel_strips, ..stage(b"ps", &ps, false) },
+            b"ps",
+            false,
+            |_, _, _| {
+                assert_eq!(postfx_strips_in_effect(), mesh_strips);
+                Ok(Some(host_shader(larp_shader::HwStage::Ms, b"ms linked", 1)))
+            },
+            |_, _| {
+                assert_eq!(postfx_strips_in_effect(), pixel_strips);
+                Ok(host_shader(larp_shader::HwStage::Ps, b"ps linked", 2))
+            },
+        );
+        assert_eq!(link, MeshLink::Linked(Arc::from(&b"ms linked"[..]), Some(Arc::from(&b"ps linked"[..]))));
+        assert_eq!(postfx_strips_in_effect(), Strips::default());
+    }
+
+    #[test]
+    fn only_a_mesh_pipeline_with_its_own_pixel_stage_is_linked_unless_switched_off() {
+        assert!(mesh_link_wanted(true, 2, false, None));
+        assert!(mesh_link_wanted(true, 2, false, Some("1")));
+        assert!(!mesh_link_wanted(false, 2, false, None), "no mesh stage");
+        assert!(!mesh_link_wanted(true, 1, false, None), "no pixel stage");
+        assert!(!mesh_link_wanted(true, 2, true, None), "the quad mask variant's synthetic pixel stage");
+        for off in ["0", "off", "FALSE", " 0 "] {
+            assert!(!mesh_link_wanted(true, 2, false, Some(off)), "LARP_MESH_LINK={off}");
+        }
     }
 
     #[test]
