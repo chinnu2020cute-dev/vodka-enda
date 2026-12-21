@@ -663,7 +663,7 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-const MIPS_FRAME_MAX_DEFAULT: usize = 48;
+const MIPS_FRAME_MAX_DEFAULT: usize = usize::MAX;
 
 fn parse_mips_frame_max(raw: Option<&str>) -> usize {
     match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
@@ -707,10 +707,17 @@ pub(crate) fn take() -> (Vec<Op>, UploadTicket) {
             q.frame = frame;
             q.shows_taken = 0;
         }
-        let max_shows = if unlimited { usize::MAX } else { budget.saturating_sub(q.shows_taken) };
-        let (taken, count, ticket) = q.batch.take_budgeted(max_shows);
-        q.shows_taken = q.shows_taken.saturating_add(count);
-        (taken, ticket)
+        if unlimited {
+            let (taken, ticket) = q.batch.take();
+            let count = taken.iter().filter(|op| matches!(op, Op::Shows { .. })).count();
+            q.shows_taken = q.shows_taken.saturating_add(count);
+            (taken, ticket)
+        } else {
+            let max_shows = budget.saturating_sub(q.shows_taken);
+            let (taken, count, ticket) = q.batch.take_budgeted(max_shows);
+            q.shows_taken = q.shows_taken.saturating_add(count);
+            (taken, ticket)
+        }
     };
     crate::host::mip_early::prepare();
     (ops, ticket)
@@ -1417,6 +1424,33 @@ fn make_early(hosted: Arc<Hosted>) {
         1,
     );
     hosted.early_dealt_with();
+}
+
+/// Bounded early texture creation for `host::mip_early` workers: enforces
+/// `EARLY_MOST`, skips already-done/unmade/unheld textures, and updates the
+/// same counters as `make_early`.
+pub(crate) fn make_early_bounded(hosted: &Arc<Hosted>) -> Option<ID3D12Resource> {
+    use crate::texevents::MadeEarly;
+    if let Some(tex) = hosted.made() {
+        return Some(tex.clone());
+    }
+    if hosted.unmade() || hosted.early_done() || Arc::strong_count(hosted) <= 1 {
+        return None;
+    }
+    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+        add(EARLY_HELD_BACK, 1);
+        return None;
+    }
+    let made = hosted.make_early();
+    add(
+        match made {
+            MadeEarly::Made => EARLY_MADE,
+            MadeEarly::NotMade => EARLY_NOT_MADE,
+            MadeEarly::Already => EARLY_ALREADY,
+        },
+        1,
+    );
+    hosted.made().cloned()
 }
 
 const EARLY_MOST: u64 = 512;
@@ -3837,8 +3871,9 @@ mod mips_frame_max_tests {
 
     #[test]
     fn parse_mips_frame_max_clamps_and_defaults() {
+        assert_eq!(parse_mips_frame_max(None), usize::MAX);
+        assert_eq!(parse_mips_frame_max(Some("bad")), usize::MAX);
         assert_eq!(parse_mips_frame_max(None), MIPS_FRAME_MAX_DEFAULT);
-        assert_eq!(parse_mips_frame_max(Some("bad")), MIPS_FRAME_MAX_DEFAULT);
         assert_eq!(parse_mips_frame_max(Some("0")), usize::MAX);
         assert_eq!(parse_mips_frame_max(Some("99999")), 2048);
         assert_eq!(parse_mips_frame_max(Some("64")), 64);

@@ -18,7 +18,6 @@ const MAX_OFFER_OPS: usize = 256;
 const MAX_OFFERS: usize = 48;
 const WORKERS: usize = 4;
 const MAX_QUEUED_JOBS: usize = 64;
-const ADOPT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_micros(500);
 
 const STATE_QUEUED: u8 = 0;
 const STATE_RUNNING: u8 = 1;
@@ -211,10 +210,11 @@ fn record_batch(items: Vec<Item>) -> Option<Ready> {
     // never held open across resource creation and empty batches never touch the pool.
     let mut resolved = Vec::with_capacity(items.len());
     for item in items {
-        let texture = item.target.made().cloned().or_else(|| {
-            let _ = item.target.make_early();
-            item.target.made().cloned()
-        });
+        let texture = item
+            .target
+            .made()
+            .cloned()
+            .or_else(|| crate::mips::make_early_bounded(&item.target));
         if let Some(texture) = texture {
             resolved.push((item, texture));
         }
@@ -335,12 +335,17 @@ struct PendingOffer {
 
 // A queue and its one-shot completions travel together through take(). No
 // global ready slot or recycled generation can leak a result into a later drain.
+// Up to `MAX_OFFERS` kept `PendingOffer`s may hold closed lists and allocator
+// leases across budgeted splits until their ops drain or straddle a split.
 pub(crate) struct Batch {
     ops: Vec<Op>,
     op_uses: Option<FastMap<usize, TargetUse>>,
     offers: Vec<PendingOffer>,
     offered_targets: Option<FastSet<usize>>,
     offered_end: usize,
+    total_uploads: usize,
+    retry_at_uploads: usize,
+    retry_at_len: usize,
 }
 
 pub(crate) struct Ticket(Vec<PendingOffer>);
@@ -397,6 +402,20 @@ fn advance_on_too_few(window_len: usize) -> bool {
     window_len >= MAX_OFFER_OPS
 }
 
+fn should_check_offer(
+    ops_len: usize,
+    offered_end: usize,
+    offers_len: usize,
+    total_uploads: usize,
+    retry_at_uploads: usize,
+    retry_at_len: usize,
+) -> bool {
+    if offers_len >= MAX_OFFERS || ops_len.saturating_sub(offered_end) < MIN_OPS {
+        return false;
+    }
+    total_uploads >= retry_at_uploads || ops_len >= retry_at_len
+}
+
 impl Batch {
     pub(crate) const fn new() -> Self {
         Self {
@@ -405,6 +424,9 @@ impl Batch {
             offers: Vec::new(),
             offered_targets: None,
             offered_end: 0,
+            total_uploads: 0,
+            retry_at_uploads: 0,
+            retry_at_len: 0,
         }
     }
 
@@ -429,12 +451,24 @@ impl Batch {
                 OfferOutcome::Sent { pending, consumed } => {
                     self.offers.push(pending);
                     self.offered_end += consumed.max(1);
+                    self.retry_at_uploads = 0;
+                    self.retry_at_len = 0;
                 }
-                OfferOutcome::Busy => break,
-                OfferOutcome::TooFew => {
+                OfferOutcome::Busy => {
+                    self.retry_at_uploads = usize::MAX;
+                    self.retry_at_len = self.ops.len().saturating_add(MIN_OPS);
+                    break;
+                }
+                OfferOutcome::TooFew { found } => {
                     if advance_on_too_few(slice_end - self.offered_end) {
                         self.offered_end = slice_end;
+                        self.retry_at_uploads = 0;
+                        self.retry_at_len = 0;
                     } else {
+                        self.retry_at_uploads = self
+                            .total_uploads
+                            .saturating_add(MIN_UPLOADS.saturating_sub(found).max(1));
+                        self.retry_at_len = self.offered_end.saturating_add(MAX_OFFER_OPS);
                         break;
                     }
                 }
@@ -443,20 +477,35 @@ impl Batch {
     }
 
     pub(crate) fn extend(&mut self, ops: impl IntoIterator<Item = Op>) {
+        if !enabled() {
+            self.ops.extend(ops);
+            return;
+        }
         let counts = self.op_uses.get_or_insert_with(FastMap::default);
         for op in ops {
+            if matches!(op, Op::Upload { .. }) {
+                self.total_uploads = self.total_uploads.saturating_add(1);
+            }
             track_op_uses(counts, &op);
             self.ops.push(op);
         }
-        if self.offers.len() < MAX_OFFERS
-            && self.ops.len().saturating_sub(self.offered_end) >= MIN_OPS
-        {
+        if should_check_offer(
+            self.ops.len(),
+            self.offered_end,
+            self.offers.len(),
+            self.total_uploads,
+            self.retry_at_uploads,
+            self.retry_at_len,
+        ) {
             self.maybe_offer();
         }
     }
 
     pub(crate) fn take(&mut self) -> (Vec<Op>, Ticket) {
         self.offered_end = 0;
+        self.total_uploads = 0;
+        self.retry_at_uploads = 0;
+        self.retry_at_len = 0;
         if let Some(counts) = self.op_uses.as_mut() {
             counts.clear();
         }
@@ -467,6 +516,11 @@ impl Batch {
     }
 
     pub(crate) fn take_budgeted(&mut self, max_shows: usize) -> (Vec<Op>, usize, Ticket) {
+        if self.ops.is_empty() || max_shows == usize::MAX {
+            let (ops, ticket) = self.take();
+            let shows = ops.iter().filter(|op| matches!(op, Op::Shows { .. })).count();
+            return (ops, shows, ticket);
+        }
         let meta: Vec<OpMeta> = self.ops.iter().map(op_meta).collect();
         let (take, shows) = partition_budgeted_plan(&meta, max_shows);
         if take.iter().all(|&t| t) {
@@ -502,15 +556,28 @@ impl Batch {
                 }
             }
             self.ops = remaining;
-            self.op_uses = Some(uses(&self.ops));
             self.offers = kept_offers;
             self.offered_end = 0;
-            let targets = self.offered_targets.get_or_insert_with(FastSet::default);
-            targets.clear();
-            for p in &self.offers {
-                targets.extend(p.target_ptrs.iter().copied());
+            self.retry_at_uploads = 0;
+            self.retry_at_len = 0;
+            if enabled() {
+                self.total_uploads = self.ops.iter().filter(|op| matches!(op, Op::Upload { .. })).count();
+                self.op_uses = Some(uses(&self.ops));
+                let targets = self.offered_targets.get_or_insert_with(FastSet::default);
+                targets.clear();
+                for p in &self.offers {
+                    targets.extend(p.target_ptrs.iter().copied());
+                }
+                self.maybe_offer();
+            } else {
+                self.total_uploads = 0;
+                if let Some(counts) = self.op_uses.as_mut() {
+                    counts.clear();
+                }
+                if let Some(targets) = self.offered_targets.as_mut() {
+                    targets.clear();
+                }
             }
-            self.maybe_offer();
             (taken, shows, Ticket(taken_offers))
         }
     }
@@ -559,6 +626,9 @@ fn op_meta(op: &Op) -> OpMeta {
 /// Always takes every non-deferrable `Op::Shows` plus its transitive dependencies
 /// (by `handle` and `Arc<Hosted>` pointer), then fills the remaining deferrable
 /// show and op budgets left-to-right without reordering dependent ops.
+/// When `max_shows == 0`, `effective_ops` is also `0`, so all remaining
+/// non-required ops (including standalone uploads/detiles/copies) defer until
+/// the next frame budget resets.
 fn partition_budgeted_plan(meta: &[OpMeta], max_shows: usize) -> (Vec<bool>, usize) {
     let total_ops = meta.len();
     let total_shows = meta.iter().filter(|m| m.is_shows).count();
@@ -725,7 +795,7 @@ fn eligible_upload(
 enum OfferOutcome {
     Sent { pending: PendingOffer, consumed: usize },
     Busy,
-    TooFew,
+    TooFew { found: usize },
 }
 
 fn scan_offer_slice(
@@ -784,7 +854,7 @@ fn offer(
         .collect();
     let (selected, consumed) = scan_offer_slice(&entries, MAX_UPLOADS, MAX_REGIONS);
     if selected.len() < MIN_UPLOADS {
-        return OfferOutcome::TooFew;
+        return OfferOutcome::TooFew { found: selected.len() };
     }
     let mut items = Vec::with_capacity(selected.len());
     let mut offered = Vec::with_capacity(selected.len());
@@ -855,10 +925,8 @@ fn all_match(
 
 fn collect_offers<T>(
     offers: Vec<(mpsc::Receiver<T>, Option<FastMap<usize, usize>>, Arc<AtomicU8>)>,
-    wait_budget: std::time::Duration,
 ) -> (Vec<(usize, T, Option<FastMap<usize, usize>>)>, u64, u64) {
     let mut ready_list = Vec::with_capacity(offers.len());
-    let mut running = Vec::new();
     let mut late = 0u64;
     let mut failed = 0u64;
     for (offer_idx, (rx, remap, state)) in offers.into_iter().enumerate() {
@@ -866,41 +934,36 @@ fn collect_offers<T>(
             Ok(ready) => ready_list.push((offer_idx, ready, remap)),
             Err(mpsc::TryRecvError::Disconnected) => failed += 1,
             Err(mpsc::TryRecvError::Empty) => {
-                if state
-                    .compare_exchange(STATE_QUEUED, STATE_CANCELLED, AcqRel, Acquire)
-                    .is_ok()
-                {
-                    late += 1;
-                } else {
-                    running.push((offer_idx, rx, remap));
-                }
+                let _ = state.compare_exchange(STATE_QUEUED, STATE_CANCELLED, AcqRel, Acquire);
+                late += 1;
             }
         }
     }
-    if !running.is_empty() {
-        let deadline = std::time::Instant::now() + wait_budget;
-        for (offer_idx, rx, remap) in running {
-            let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            let received = if rem.is_zero() {
-                match rx.try_recv() {
-                    Ok(ready) => Ok(ready),
-                    Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        Err(mpsc::RecvTimeoutError::Disconnected)
-                    }
-                }
-            } else {
-                rx.recv_timeout(rem)
-            };
-            match received {
-                Ok(ready) => ready_list.push((offer_idx, ready, remap)),
-                Err(mpsc::RecvTimeoutError::Timeout) => late += 1,
-                Err(mpsc::RecvTimeoutError::Disconnected) => failed += 1,
-            }
-        }
-    }
-    ready_list.sort_unstable_by_key(|(idx, _, _)| *idx);
     (ready_list, late, failed)
+}
+
+fn remap_and_validate_ready_indices(
+    orig_indices: &[usize],
+    remap: Option<&FastMap<usize, usize>>,
+    allowed: &[(usize, usize)],
+    claimed_ops: &FastSet<usize>,
+    mut check_item: impl FnMut(usize, usize, usize) -> bool,
+) -> Option<Vec<usize>> {
+    let mut mapped = Vec::with_capacity(orig_indices.len());
+    if let Some(map) = remap {
+        for &orig in orig_indices {
+            mapped.push(*map.get(&orig)?);
+        }
+    } else {
+        mapped.extend_from_slice(orig_indices);
+    }
+    let mut pos = 0usize;
+    let valid = all_match(mapped.iter().copied(), allowed, |index, slot| {
+        let item_pos = pos;
+        pos += 1;
+        !claimed_ops.contains(&index) && check_item(item_pos, index, slot)
+    });
+    valid.then_some(mapped)
 }
 
 impl Ticket {
@@ -924,38 +987,22 @@ impl Ticket {
             .into_iter()
             .map(|p| (p.rx, p.remap, p.state))
             .collect();
-        let (ready_list, late, failed) = collect_offers(pending, ADOPT_WAIT_BUDGET);
+        let (ready_list, late, failed) = collect_offers(pending);
         if late != 0 {
             LATE.fetch_add(late, Relaxed);
         }
         if failed != 0 {
             FAILED.fetch_add(failed, Relaxed);
         }
-        for (_, mut ready, remap) in ready_list {
-            if let Some(map) = remap {
-                let mut ok = true;
-                for item in &mut ready.items {
-                    if let Some(&new_idx) = map.get(&item.index) {
-                        item.index = new_idx;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    CONFLICT.fetch_add(1, Relaxed);
-                    continue;
-                }
-            }
-            let mut items = ready.items.iter();
-            let valid = all_match(
-                ready.items.iter().map(|i| i.index),
+        for (_, ready, remap) in ready_list {
+            let orig_indices: Vec<usize> = ready.items.iter().map(|i| i.index).collect();
+            let Some(mapped_indices) = remap_and_validate_ready_indices(
+                &orig_indices,
+                remap.as_ref(),
                 &allowed,
-                |index, slot| {
-                    let Some(i) = items.next() else { return false };
-                    if claimed_ops.contains(&index) {
-                        return false;
-                    }
+                &claimed_ops,
+                |item_pos, index, slot| {
+                    let i = &ready.items[item_pos];
                     let Some(Op::Upload {
                         into,
                         buffer,
@@ -974,15 +1021,14 @@ impl Ticket {
                         && texture_matches(slot, &i.texture)
                         && copies.len() == i.copies_len
                 },
-            );
-            if !valid {
+            ) else {
                 CONFLICT.fetch_add(1, Relaxed);
                 continue;
-            }
+            };
             let mut regions = 0;
-            for item in &ready.items {
-                claimed_ops.insert(item.index);
-                if let Op::Upload { copies, .. } = &mut ops[item.index] {
+            for index in mapped_indices {
+                claimed_ops.insert(index);
+                if let Op::Upload { copies, .. } = &mut ops[index] {
                     regions += copies.len() as u64;
                     copies.clear();
                 }
@@ -1306,74 +1352,87 @@ mod tests {
     }
 
     #[test]
-    fn collect_offers_cancels_queued_and_orders_running_completions() {
+    fn collect_offers_cancels_queued_and_preserves_ready_order() {
         let (tx_queued, rx_queued) = mpsc::sync_channel::<u32>(1);
         let st_queued = Arc::new(AtomicU8::new(STATE_QUEUED));
 
-        let (tx_run_late, rx_run_late) = mpsc::sync_channel::<u32>(1);
-        let st_run_late = Arc::new(AtomicU8::new(STATE_RUNNING));
+        let (tx_running_empty, rx_running_empty) = mpsc::sync_channel::<u32>(1);
+        let st_running_empty = Arc::new(AtomicU8::new(STATE_RUNNING));
 
-        let (tx_ready_now, rx_ready_now) = mpsc::sync_channel::<u32>(1);
-        let st_ready_now = Arc::new(AtomicU8::new(STATE_RUNNING));
-        tx_ready_now.send(20).unwrap();
+        let (tx_ready_first, rx_ready_first) = mpsc::sync_channel::<u32>(1);
+        let st_ready_first = Arc::new(AtomicU8::new(STATE_RUNNING));
 
-        let (tx_timeout, rx_timeout) = mpsc::sync_channel::<u32>(1);
-        let st_timeout = Arc::new(AtomicU8::new(STATE_RUNNING));
+        let (tx_ready_second, rx_ready_second) = mpsc::sync_channel::<u32>(1);
+        let st_ready_second = Arc::new(AtomicU8::new(STATE_RUNNING));
+        // Send second offer before first to verify offer order (not send order) is preserved.
+        tx_ready_second.send(20).unwrap();
+        tx_ready_first.send(10).unwrap();
 
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            let _ = tx_run_late.send(10);
-        });
+        let (tx_disc, rx_disc) = mpsc::sync_channel::<u32>(1);
+        let st_disc = Arc::new(AtomicU8::new(STATE_RUNNING));
+        drop(tx_disc);
 
-        let (ready, late, failed) = collect_offers(
-            vec![
-                (rx_queued, None, st_queued.clone()),
-                (rx_run_late, None, st_run_late),
-                (rx_ready_now, None, st_ready_now),
-                (rx_timeout, None, st_timeout),
-            ],
-            std::time::Duration::from_millis(40),
-        );
-        t.join().unwrap();
-        drop((tx_queued, tx_timeout));
+        let (ready, late, failed) = collect_offers(vec![
+            (rx_queued, None, st_queued.clone()),
+            (rx_running_empty, None, st_running_empty.clone()),
+            (rx_ready_first, None, st_ready_first),
+            (rx_ready_second, None, st_ready_second),
+            (rx_disc, None, st_disc),
+        ]);
+        drop((tx_queued, tx_running_empty));
 
         assert_eq!(st_queued.load(Acquire), STATE_CANCELLED);
-        assert_eq!(ready.iter().map(|(idx, val, _)| (*idx, *val)).collect::<Vec<_>>(), vec![(1, 10), (2, 20)]);
+        assert_eq!(st_running_empty.load(Acquire), STATE_RUNNING);
+        assert_eq!(
+            ready.iter().map(|(idx, val, _)| (*idx, *val)).collect::<Vec<_>>(),
+            vec![(2, 10), (3, 20)]
+        );
         assert_eq!(late, 2);
-        assert_eq!(failed, 0);
+        assert_eq!(failed, 1);
     }
 
     #[test]
-    fn incremental_op_uses_matches_full_scan() {
-        let a = 0x1000usize;
-        let b = 0x2000usize;
-        let c = 0x3000usize;
-        let d = 0x4000usize;
-        let events = [
-            (a, TargetUseKind::Upload),
-            (b, TargetUseKind::Upload),
-            (b, TargetUseKind::GpuUpload(2)),
-            (c, TargetUseKind::Upload),
-            (c, TargetUseKind::GpuUpload(64)),
-            (d, TargetUseKind::CopyFrom),
-            (d, TargetUseKind::Upload),
-            (a, TargetUseKind::CopyInto(Some(1u64 << 3))),
+    fn incremental_op_uses_matches_independent_candidates_scan() {
+        let resolved = [
+            Upload { op_idx: 0, into: 0, mask: Some(1u64 << 0) },
+            Copy { op_idx: 1, from: 4, into: 0, dst_mask: Some(1u64 << 3) },
+            Upload { op_idx: 2, into: 1, mask: Some(1u64 << 0) },
+            GpuUpload { op_idx: 3, into: 1, subresource: 2 },
+            Upload { op_idx: 4, into: 2, mask: Some(1u64 << 0) },
+            GpuUpload { op_idx: 5, into: 2, subresource: 64 },
+            Upload { op_idx: 6, into: 3, mask: Some(1u64 << 3) },
+            Copy { op_idx: 7, from: 5, into: 3, dst_mask: Some(1u64 << 3) },
+            Upload { op_idx: 8, into: 4, mask: Some(1u64 << 0) },
         ];
         let mut inc = FastMap::default();
-        for &(ptr, kind) in &events {
-            apply_target_use(&mut inc, ptr, kind);
+        for op in &resolved {
+            match *op {
+                Upload { into, .. } => apply_target_use(&mut inc, into, TargetUseKind::Upload),
+                GpuUpload { into, subresource, .. } => {
+                    apply_target_use(&mut inc, into, TargetUseKind::GpuUpload(subresource));
+                }
+                Copy { from, into, dst_mask, .. } => {
+                    apply_target_use(&mut inc, from, TargetUseKind::CopyFrom);
+                    apply_target_use(&mut inc, into, TargetUseKind::CopyInto(dst_mask));
+                }
+            }
         }
-        let mut full = FastMap::default();
-        for (ptr, kind) in events {
-            apply_target_use(&mut full, ptr, kind);
+        let expected: FastSet<usize> = candidates(&resolved, 6, |_| true)
+            .into_iter()
+            .map(|(op_idx, _)| op_idx)
+            .collect();
+        for op in &resolved {
+            if let Upload { op_idx, into, mask } = *op {
+                assert_eq!(
+                    inc[&into].allows_upload(mask),
+                    expected.contains(&op_idx),
+                    "mismatch for op_idx={op_idx}, into={into}"
+                );
+            }
         }
-        assert_eq!(inc, full);
-        assert!(inc[&a].allows_upload(Some(1u64 << 0)));
-        assert!(!inc[&a].allows_upload(Some(1u64 << 3)));
-        assert!(inc[&b].allows_upload(Some(1u64 << 0)));
-        assert!(!inc[&b].allows_upload(Some(1u64 << 2)));
-        assert!(!inc[&c].allows_upload(Some(1u64 << 0)));
-        assert!(!inc[&d].allows_upload(Some(1u64 << 0)));
+        assert_eq!(expected.len(), 2);
+        assert!(expected.contains(&0));
+        assert!(expected.contains(&2));
 
         let mut batch = Batch::new();
         assert!(batch.op_uses.is_none());
@@ -1383,6 +1442,75 @@ mod tests {
         assert_eq!(batch.op_uses.as_ref().map_or(0, FastMap::len), uses(&batch.ops).len());
         let (_all, _ticket) = batch.take();
         assert_eq!(batch.op_uses.as_ref().map_or(0, FastMap::len), 0);
+    }
+
+    #[test]
+    fn budgeted_split_remaps_and_adopts_surviving_offer() {
+        // Split 1: [Shows(1,defer), Upload(10), Upload(11), Shows(2,defer), Shows(3,non-defer)]
+        // With max_shows = 1, Shows(3) is required and Shows(1) fills the single deferrable show.
+        let meta1 = [
+            shows_meta(1, 100, true),
+            upload_meta(200),
+            upload_meta(201),
+            shows_meta(2, 300, true),
+            shows_meta(3, 400, false),
+        ];
+        // Note: effective_ops = 2 so Upload(200) is also taken; Upload(201) and Shows(2) remain.
+        let (take1, shows1) = partition_budgeted_plan(&meta1, 1);
+        assert_eq!((take1.clone(), shows1), (vec![true, true, false, false, true], 2));
+        let o2r1 = build_old_to_new(&take1, false);
+        // Offer originally covered [2] (Upload(201)) in batch 1.
+        let (rem_off1, rem_map1) =
+            remap_subset(&take1, false, &o2r1, &[2], None).expect("Upload(201) survives split 1");
+        assert_eq!(rem_off1, vec![0]);
+        assert_eq!(rem_map1.get(&2), Some(&0));
+
+        // Split 2 on remaining [Upload(201), Shows(2,defer)] with max_shows = 1: both taken.
+        let meta2 = [upload_meta(201), shows_meta(2, 300, true)];
+        let (take2, shows2) = partition_budgeted_plan(&meta2, 1);
+        assert_eq!((take2.clone(), shows2), (vec![true, true], 1));
+        let o2t2 = build_old_to_new(&take2, true);
+        let (_, final_map) = remap_subset(&take2, true, &o2t2, &rem_off1, Some(&rem_map1))
+            .expect("Upload(201) taken in split 2");
+
+        let allowed = [(0usize, 0usize)];
+        let mut claimed = FastSet::default();
+        let mapped = remap_and_validate_ready_indices(
+            &[2],
+            Some(&final_map),
+            &allowed,
+            &claimed,
+            |_, idx, slot| idx == 0 && slot == 0,
+        )
+        .expect("remapped offer adopts cleanly");
+        assert_eq!(mapped, vec![0]);
+        claimed.extend(mapped);
+
+        // Duplicate claim rejected.
+        assert!(
+            remap_and_validate_ready_indices(&[2], Some(&final_map), &allowed, &claimed, |_, _, _| true)
+                .is_none()
+        );
+        // Missing remap key rejected.
+        let empty_claimed = FastSet::default();
+        assert!(
+            remap_and_validate_ready_indices(&[99], Some(&final_map), &allowed, &empty_claimed, |_, _, _| true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn should_check_offer_gates_retries_on_uploads_or_window_growth() {
+        assert!(!should_check_offer(MIN_OPS - 1, 0, 0, 0, 0, 0));
+        assert!(!should_check_offer(MIN_OPS, 0, MAX_OFFERS, 0, 0, 0));
+        assert!(should_check_offer(MIN_OPS, 0, 0, 0, 0, 0));
+        // After TooFew(found=2) at total_uploads=2, offered_end=0: waits until uploads=8 or len=256.
+        assert!(!should_check_offer(32, 0, 0, 7, 8, 256));
+        assert!(should_check_offer(32, 0, 0, 8, 8, 256));
+        assert!(should_check_offer(256, 0, 0, 2, 8, 256));
+        // After Busy at len=40: waits until len=40+MIN_OPS even with more uploads.
+        assert!(!should_check_offer(40 + MIN_OPS - 1, 0, 0, 100, usize::MAX, 40 + MIN_OPS));
+        assert!(should_check_offer(40 + MIN_OPS, 0, 0, 100, usize::MAX, 40 + MIN_OPS));
     }
 
     #[test]
