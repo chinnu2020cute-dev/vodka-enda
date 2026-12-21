@@ -387,7 +387,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     if mappings.is_empty() {
         return;
     }
-    let t0 = crate::host::hitch_trace_on().then(std::time::Instant::now);
+    let t0 = crate::host::hitch_detail_on().then(std::time::Instant::now);
     let count = mappings.len() as u64;
     host.tiles_send(false, |queue| {
         for m in &mappings {
@@ -421,9 +421,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     // those physical tiles before copying into a newly mapped tiled buffer.
     host.geometry_tiles_sent();
     if let Some(t0) = t0 {
-        crate::host::note_hitch_us(crate::host::HITCH_SPARSE, t0.elapsed().as_micros() as u64);
-        crate::host::note_hitch_us(crate::host::HITCH_TILE_OPS, count);
-        crate::host::note_hitch_us(crate::host::HITCH_POOL_TILES, count);
+        crate::host::note_hitch_detail_us(crate::host::HITCH_POOL_SEND, t0.elapsed().as_micros() as u64);
+        crate::host::note_hitch_detail_us(crate::host::HITCH_POOL_TILES, count);
     }
 }
 

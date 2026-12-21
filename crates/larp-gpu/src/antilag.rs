@@ -255,7 +255,7 @@ pub(crate) fn tick() {
         REFUSED.fetch_add(1, Relaxed);
     }
     let waited = before.elapsed().as_micros() as u64;
-    crate::host::note_hitch_us(crate::host::HITCH_REFLEX, waited);
+    crate::host::note_hitch_detail_us(crate::host::HITCH_ANTILAG, waited);
     DELAYS.fetch_add(1, Relaxed);
     DELAYED_US.fetch_add(waited, Relaxed);
     LONGEST_US.fetch_max(waited, Relaxed);

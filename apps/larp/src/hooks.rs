@@ -111,7 +111,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
-    let t0 = larp_gpu::hitch_trace_enabled().then(std::time::Instant::now);
+    let t0 = larp_gpu::hitch_detail_enabled().then(std::time::Instant::now);
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {

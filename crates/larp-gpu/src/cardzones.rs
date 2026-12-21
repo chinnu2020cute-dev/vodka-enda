@@ -101,6 +101,8 @@ use windows::core::Interface;
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
+/// Mark recorded for the swap-chain present copy (`Host::present`).
+pub(crate) const PRESENT_COPY: &str = "layer: the present's copy";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
@@ -742,7 +744,14 @@ struct SlowFrame {
 }
 
 impl SlowFrame {
-    fn push(&mut self, marks: &[(&str, u64)], start: u64, end: u64, last_name: &str, emit: bool) -> Option<FinishedSlowFrame> {
+    fn push<'a>(
+        &mut self,
+        marks: impl IntoIterator<Item = (&'a str, u64)>,
+        start: u64,
+        end: u64,
+        last_name: &str,
+        emit: bool,
+    ) -> Option<FinishedSlowFrame> {
         if self.prev_end != 0 && start > self.prev_end {
             let g = start - self.prev_end;
             self.gap_ticks += g;
@@ -751,7 +760,7 @@ impl SlowFrame {
                 self.max_gap_after = self.last_name.clone();
             }
         }
-        for &(name, dt) in marks {
+        for (name, dt) in marks {
             self.busy_ticks += dt;
             if let Some(entry) = self.by_mark.get_mut(name) {
                 *entry += dt;
@@ -763,7 +772,7 @@ impl SlowFrame {
         self.prev_end = self.prev_end.max(end);
         self.last_name.clear();
         self.last_name.push_str(last_name);
-        if last_name == "layer: the present's copy" {
+        if last_name == PRESENT_COPY {
             let out = if emit && self.frame_start != 0 && end > self.frame_start {
                 let mut top: Vec<(String, u64)> = self.by_mark.drain().collect();
                 top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -803,12 +812,11 @@ fn record_slow_frame(marks: &[Mark], t: &[u64], end: u64, last_name: &str) {
     let finished = {
         let mut guard = SLOW_FRAME.lock().unwrap_or_else(|e| e.into_inner());
         let sf = guard.get_or_insert_with(SlowFrame::default);
-        let pairs: Vec<(&str, u64)> = marks
+        let pairs = marks
             .iter()
             .enumerate()
-            .map(|(k, mark)| (mark.name.as_ref(), t[k + 1].saturating_sub(t[k])))
-            .collect();
-        sf.push(&pairs, t[0], end, last_name, !crate::pipeline::startup_active())
+            .map(|(k, mark)| (mark.name.as_ref(), t[k + 1].saturating_sub(t[k])));
+        sf.push(pairs, t[0], end, last_name, !crate::pipeline::startup_active())
     };
     let Some((total_t, busy_t, gap_t, max_gap_t, max_gap_after, lists, top)) = finished else {
         return;
@@ -1133,16 +1141,16 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 
 #[cfg(test)]
 mod slow_frame_tests {
-    use super::SlowFrame;
+    use super::{PRESENT_COPY, SlowFrame};
 
     #[test]
     fn slow_frame_tracks_gaps_busy_and_top_five_marks() {
         let mut sf = SlowFrame::default();
-        assert!(sf.push(&[("init", 10)], 0, 10, "layer: the present's copy", true).is_none());
-        assert!(sf.push(&[("a", 5), ("b", 30)], 15, 50, "b", true).is_none());
-        assert!(sf.push(&[("c", 20), ("d", 15), ("e", 10), ("f", 2)], 60, 107, "f", true).is_none());
+        assert!(sf.push([("init", 10)], 0, 10, PRESENT_COPY, true).is_none());
+        assert!(sf.push([("a", 5), ("b", 30)], 15, 50, "b", true).is_none());
+        assert!(sf.push([("c", 20), ("d", 15), ("e", 10), ("f", 2)], 60, 107, "f", true).is_none());
         let (total, busy, gap, max_gap, max_gap_after, lists, top) = sf
-            .push(&[("a", 25), ("layer: the present's copy", 3)], 109, 137, "layer: the present's copy", true)
+            .push([("a", 25), (PRESENT_COPY, 3)], 109, 137, PRESENT_COPY, true)
             .expect("frame closes on present copy");
         assert_eq!(total, 127);
         assert_eq!(busy, 5 + 30 + 20 + 15 + 10 + 2 + 25 + 3);

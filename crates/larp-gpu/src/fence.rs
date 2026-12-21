@@ -307,14 +307,14 @@ impl Fence {
             drop(waiters);
         }
         settle();
-        let fence_t0 = crate::host::hitch_trace_on().then(std::time::Instant::now);
+        let fence_t0 = crate::host::hitch_detail_on().then(std::time::Instant::now);
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         let _waiters = self
             .changed
             .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
             .unwrap_or_else(|e| e.into_inner());
         if let Some(t0) = fence_t0 {
-            crate::host::note_hitch_us(crate::host::HITCH_FENCE_WAIT, t0.elapsed().as_micros() as u64);
+            crate::host::note_hitch_detail_us(crate::host::HITCH_HOST_FENCE_WAIT, t0.elapsed().as_micros() as u64);
         }
         S_OK
     }
