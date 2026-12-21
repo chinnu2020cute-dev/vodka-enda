@@ -1207,6 +1207,9 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
 }
 
 fn main() {
+    // Before any DLL load: never pick up game mod proxies beside the launcher.
+    #[cfg(windows)]
+    platform::dll_search::restrict();
     std::hint::black_box(launch_profile::CAPABILITY_MARKER);
     if std::env::args_os().nth(1).as_deref() == Some(launch_profile::CAPABILITY_ARG.as_ref()) {
         use std::io::Write;
@@ -1215,9 +1218,6 @@ fn main() {
         }
         return;
     }
-    // Before any DLL load: never pick up game mod proxies beside the launcher.
-    #[cfg(windows)]
-    platform::dll_search::restrict();
     // The narrow elevated helper of PC Setup, before any window or
     // single-instance forwarding.
     #[cfg(windows)]
