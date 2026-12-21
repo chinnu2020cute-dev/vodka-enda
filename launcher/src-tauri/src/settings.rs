@@ -235,7 +235,11 @@ pub fn path(data_dir: &Path) -> std::path::PathBuf {
 }
 
 pub fn load(data_dir: &Path) -> Result<Values> {
-    Ok(parse(&read_optional(&path(data_dir))?))
+    load_file(&path(data_dir))
+}
+
+pub(crate) fn load_file(path: &Path) -> Result<Values> {
+    Ok(parse(&read_optional(path)?))
 }
 
 pub(crate) use crate::budget::vram::VramObserved;
@@ -438,8 +442,11 @@ pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
 }
 
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
-    let path = path(data_dir);
-    save_with(&path, changes, |file| file.persist(&path))
+    save_file(&path(data_dir), changes)
+}
+
+pub(crate) fn save_file(path: &Path, changes: &Values) -> Result<Values> {
+    save_with(path, changes, |file| file.persist(path))
 }
 
 fn save_with(
