@@ -141,14 +141,14 @@ const LARGE_BLOCK_CHUNK: u64 = 256 << 10;
 const LARGE_CARD_FOR_BLOCKS: u64 = 10 << 30;
 
 fn parse_rt_large_blocks(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
 /// Whether GPUs with >= 10 GiB VRAM use 256 KiB reserved structure block
-/// chunks (`LARP_RT_LARGE_BLOCKS`, default on; `0`/`off`/`false`/`no` keeps 64 KiB).
+/// chunks (`LARP_RT_LARGE_BLOCKS`, default off; `1`/`on`/`true`/`yes` opts in).
 fn rt_large_blocks_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_rt_large_blocks(std::env::var("LARP_RT_LARGE_BLOCKS").ok().as_deref()))
@@ -2751,14 +2751,7 @@ struct Job {
     sources: Vec<Source>,
 }
 
-/// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
-/// the title's asks for compacted sizes (the descriptions' post-build information) are
-/// answered from the host structures.
-///
-/// Each structure is built at its destination, in the block of the title's structure memory
-/// it lies in, when its host size fits the range the title gave it ([`placed`], decided here,
-/// where no lock of the layer is held: the arena's entries take a lock of the title's), with
-/// the scratch the title gave it ([`title_scratch`]).
+/// Small 4-entry direct-mapped/ring cache of resolved address spans keyed by a table epoch.
 struct SpanCache<T> {
     seq: u64,
     entries: [Option<(T, u64, u64, u64)>; 4],
@@ -2798,6 +2791,7 @@ impl<T: Clone> SpanCache<T> {
     }
 }
 
+/// Per-call cache of [`crate::shadow::Shadow`] spans invalidated whenever [`crate::shadow::opened`] advances.
 type ShadowCache = SpanCache<Arc<crate::shadow::Shadow>>;
 
 impl ShadowCache {
@@ -2807,6 +2801,27 @@ impl ShadowCache {
     }
 }
 
+fn can_batch_built_dests(dests: &[u64]) -> bool {
+    if dests.len() < 16 {
+        return false;
+    }
+    let mut seen = crate::host::FastSet::with_capacity_and_hasher(dests.len(), Default::default());
+    for &dest in dests {
+        if dest != 0 && !seen.insert(dest) {
+            return false;
+        }
+    }
+    true
+}
+
+/// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
+/// the title's asks for compacted sizes (the descriptions' post-build information) are
+/// answered from the host structures.
+///
+/// Each structure is built at its destination, in the block of the title's structure memory
+/// it lies in, when its host size fits the range the title gave it ([`placed`], decided here,
+/// where no lock of the layer is held: the arena's entries take a lock of the title's), with
+/// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
     if off() {
@@ -2821,8 +2836,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready else { return };
     larp_tracy::message!("rt built: {count} descriptions");
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
-    // Every description's scratch address (+0x28): each build's range ends where the next of
-    // the call begins.
+    // Every description's destination (+0x00) and scratch address (+0x28): each build's
+    // scratch range ends where the next of the call begins, and duplicate non-zero
+    // destinations stay on the serial loop to preserve exact side-effect order.
+    let dests: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80).unwrap_or(0)).collect();
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let mut shadows = ShadowCache::default();
@@ -2855,10 +2872,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         job.scratch = Some(scratch);
         jobs.push(job);
     };
-    if count < 16 {
-        for i in 0..count {
-            let d = descs as u64 + i * 80;
-            let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+    if !can_batch_built_dests(&dests) {
+        for (idx, &dest) in dests.iter().enumerate() {
+            if dest == 0 {
+                continue;
+            }
+            let d = descs as u64 + (idx as u64) * 80;
             let posts = post_asks(d);
             let made = {
                 let _z = larp_tracy::zone!("rt built: job");
@@ -2878,14 +2897,16 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 let standing = (job.flags & 0x20 != 0)
                     .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
                     .flatten();
-                place_job(&mut shadows, i as usize, job, standing, &mut jobs);
+                place_job(&mut shadows, idx, job, standing, &mut jobs);
             }
         }
     } else {
-        let mut parsed: Vec<(usize, Job)> = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let d = descs as u64 + i * 80;
-            let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+        let mut parsed: Vec<(usize, Job)> = Vec::with_capacity(dests.len());
+        for (idx, &dest) in dests.iter().enumerate() {
+            if dest == 0 {
+                continue;
+            }
+            let d = descs as u64 + (idx as u64) * 80;
             let posts = post_asks(d);
             let made = {
                 let _z = larp_tracy::zone!("rt built: job");
@@ -2893,7 +2914,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             };
             if let Some(mut job) = made {
                 job.posts = posts;
-                parsed.push((i as usize, job));
+                parsed.push((idx, job));
             }
         }
         size_jobs(ready, &mut parsed);
@@ -3040,11 +3061,14 @@ fn answer_off(list: usize, count: u64, descs: u64) {
     }
 }
 
-fn size_jobs(ready: &'static Ready, parsed: &mut Vec<(usize, Job)>) {
-    if parsed.len() >= 16 {
-        let chunk_size = (parsed.len() / 5).max(4);
-        let mut work: Vec<(usize, Vec<(usize, Job)>)> = Vec::new();
-        let mut rest = std::mem::take(parsed);
+fn size_items_parallel<T: Send + 'static>(
+    items: &mut Vec<T>,
+    work_fn: impl Fn(&mut T) + Send + Sync + 'static,
+) {
+    if items.len() >= 16 {
+        let chunk_size = (items.len() / 5).max(4);
+        let mut work: Vec<(usize, Vec<T>)> = Vec::new();
+        let mut rest = std::mem::take(items);
         let mut idx = 0usize;
         while !rest.is_empty() {
             let take = chunk_size.min(rest.len());
@@ -3053,27 +3077,32 @@ fn size_jobs(ready: &'static Ready, parsed: &mut Vec<(usize, Job)>) {
             rest = tail;
             idx += 1;
         }
-        let slots: Arc<Vec<Mutex<Option<Vec<(usize, Job)>>>>> =
+        let slots: Arc<Vec<Mutex<Option<Vec<T>>>>> =
             Arc::new((0..work.len()).map(|_| Mutex::new(None)).collect());
         let slots_out = slots.clone();
+        let work_fn = Arc::new(work_fn);
         crate::shadow::wide_for_each(work, move |(slot, mut chunk)| {
             let _z = larp_tracy::zone!("rt built: size_job");
-            for (_, job) in &mut chunk {
-                size_job(ready, job);
+            for item in &mut chunk {
+                work_fn(item);
             }
             *slots_out[slot].lock().unwrap_or_else(|e| e.into_inner()) = Some(chunk);
         });
         for slot in slots.iter() {
             if let Some(chunk) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                parsed.extend(chunk);
+                items.extend(chunk);
             }
         }
     } else {
         let _z = larp_tracy::zone!("rt built: size_job");
-        for (_, job) in parsed.iter_mut() {
-            size_job(ready, job);
+        for item in items.iter_mut() {
+            work_fn(item);
         }
     }
+}
+
+fn size_jobs(ready: &'static Ready, parsed: &mut Vec<(usize, Job)>) {
+    size_items_parallel(parsed, move |(_, job)| size_job(ready, job));
 }
 
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
@@ -3639,12 +3668,12 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     }
 }
 
-/// Build rehydrated BLASes with `PREFER_FAST_BUILD` instead of `PREFER_FAST_TRACE`
-/// by default; set `LARP_RT_REHYDRATE_FAST_BUILD=0/off/false/no` to disable.
+/// Opt-in: build rehydrated BLASes with `PREFER_FAST_BUILD` instead of `PREFER_FAST_TRACE`
+/// when `LARP_RT_REHYDRATE_FAST_BUILD=1/on/true/yes` (default off).
 fn parse_rehydrate_fast_build(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
@@ -7279,13 +7308,16 @@ mod triangles_shader_tests {
 
     #[test]
     fn rt_large_blocks_env_parsing() {
-        assert!(super::parse_rt_large_blocks(None));
-        assert!(super::parse_rt_large_blocks(Some("1")));
-        assert!(super::parse_rt_large_blocks(Some("on")));
+        assert!(!super::parse_rt_large_blocks(None));
+        assert!(!super::parse_rt_large_blocks(Some("")));
         assert!(!super::parse_rt_large_blocks(Some("0")));
         assert!(!super::parse_rt_large_blocks(Some("off")));
         assert!(!super::parse_rt_large_blocks(Some("FALSE")));
         assert!(!super::parse_rt_large_blocks(Some("no")));
+        assert!(super::parse_rt_large_blocks(Some("1")));
+        assert!(super::parse_rt_large_blocks(Some("on")));
+        assert!(super::parse_rt_large_blocks(Some("TRUE")));
+        assert!(super::parse_rt_large_blocks(Some(" yes ")));
     }
 
     #[test]
@@ -7335,13 +7367,49 @@ mod triangles_shader_tests {
     }
 
     #[test]
-    fn parse_rehydrate_fast_build_defaults_on_and_honors_disable() {
-        assert!(super::parse_rehydrate_fast_build(None));
-        assert!(super::parse_rehydrate_fast_build(Some("1")));
-        assert!(super::parse_rehydrate_fast_build(Some("true")));
+    fn parse_rehydrate_fast_build_defaults_off_and_honors_enable() {
+        assert!(!super::parse_rehydrate_fast_build(None));
+        assert!(!super::parse_rehydrate_fast_build(Some("")));
         assert!(!super::parse_rehydrate_fast_build(Some("0")));
         assert!(!super::parse_rehydrate_fast_build(Some("off")));
         assert!(!super::parse_rehydrate_fast_build(Some("FALSE")));
         assert!(!super::parse_rehydrate_fast_build(Some("no")));
+        assert!(super::parse_rehydrate_fast_build(Some("1")));
+        assert!(super::parse_rehydrate_fast_build(Some("on")));
+        assert!(super::parse_rehydrate_fast_build(Some("true")));
+        assert!(super::parse_rehydrate_fast_build(Some(" yes ")));
+    }
+
+    #[test]
+    fn size_items_parallel_preserves_order_across_serial_and_chunked_batches() {
+        for len in [0usize, 1, 15, 16, 17, 64, 100] {
+            let mut items: Vec<(usize, u32)> = (0..len).map(|i| (i, 0)).collect();
+            super::size_items_parallel(&mut items, |(idx, count)| {
+                *idx = (*idx).wrapping_mul(3).wrapping_add(7);
+                *count += 1;
+            });
+            let expected: Vec<(usize, u32)> = (0..len)
+                .map(|i| (i.wrapping_mul(3).wrapping_add(7), 1))
+                .collect();
+            assert_eq!(items, expected, "order/transform mismatch for len={len}");
+        }
+    }
+
+    #[test]
+    fn can_batch_built_dests_requires_threshold_and_unique_nonzero_dests() {
+        let short: Vec<u64> = (1..=15).collect();
+        assert!(!super::can_batch_built_dests(&short));
+
+        let distinct: Vec<u64> = (1..=16).collect();
+        assert!(super::can_batch_built_dests(&distinct));
+
+        let mut dup = distinct.clone();
+        dup[15] = 4;
+        assert!(!super::can_batch_built_dests(&dup));
+
+        let mut with_zeros: Vec<u64> = (1..=14).collect();
+        with_zeros.push(0);
+        with_zeros.push(0);
+        assert!(super::can_batch_built_dests(&with_zeros));
     }
 }
