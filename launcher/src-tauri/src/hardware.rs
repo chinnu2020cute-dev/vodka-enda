@@ -302,6 +302,8 @@ pub(crate) fn default_resolution(console: &str, display: Option<(u32, u32)>) -> 
     let Some((width, height)) = display else {
         return if x { "3840x2160" } else { "1920x1080" };
     };
+    // Auto must not turn any-resolution patches back on after Ultrawide is disabled.
+    let wide_display = u64::from(width) * 9 > u64::from(height) * 16;
     let cap = if x { 3840 * 2400 } else { 2560 * 1440 };
     crate::settings::SETTINGS
         .iter()
@@ -313,7 +315,7 @@ pub(crate) fn default_resolution(console: &str, display: Option<(u32, u32)>) -> 
             let (w, h) = choice.text.split_once('x')?;
             let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
             let same_aspect = u64::from(w) * u64::from(height) == u64::from(h) * u64::from(width);
-            (w <= width && h <= height && w * h <= cap)
+            (w <= width && h <= height && w * h <= cap && (!wide_display || w * 9 == h * 16))
                 .then_some(((same_aspect, w * h), choice.text))
         })
         .max_by_key(|&(rank, _)| rank)
@@ -326,7 +328,8 @@ fn auto_resolution_respects_display_aspect_and_console_budget() {
         (None, "1920x1080", "3840x2160"),
         (Some((3840, 2400)), "1920x1200", "3840x2400"),
         (Some((3840, 2160)), "2560x1440", "3840x2160"),
-        (Some((3440, 1440)), "2560x1440", "3440x1440"),
+        (Some((3440, 1440)), "2560x1440", "2560x1440"),
+        (Some((5120, 1440)), "2560x1440", "2560x1440"),
         (Some((2880, 1800)), "1920x1200", "2560x1600"),
         (Some((1366, 768)), "1280x720", "1280x720"),
         (Some((1024, 600)), "1280x720", "1280x720"),
@@ -366,7 +369,7 @@ fn auto_ultrawide_output_is_the_display_size() {
         }
     }
     for (display, s, x) in [
-        ((3840, 1600), "2560x1440", "3440x1440"),
+        ((3840, 1600), "2560x1440", "2560x1440"),
         ((5120, 2160), "2560x1440", "3840x2160"),
         ((2560, 1080), "1920x1080", "1920x1080"),
     ] {

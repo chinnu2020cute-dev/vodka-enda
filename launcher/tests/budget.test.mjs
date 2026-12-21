@@ -477,7 +477,8 @@ test('Auto uses monitor pixels, prefers matching aspect, and feeds the same budg
     [undefined, undefined, '1920x1080', '3840x2160'],
     [3840, 2400, '1920x1200', '3840x2400'],
     [3840, 2160, '2560x1440', '3840x2160'],
-    [3440, 1440, '2560x1440', '3440x1440'],
+    [3440, 1440, '2560x1440', '2560x1440'],
+    [5120, 1440, '2560x1440', '2560x1440'],
     [2880, 1800, '1920x1200', '2560x1600'],
     [1366, 768, '1280x720', '1280x720'],
     [1024, 600, '1280x720', '1280x720'],
@@ -493,10 +494,10 @@ test('Auto uses monitor pixels, prefers matching aspect, and feeds the same budg
 
 test('Auto with Ultrawide shows and budgets the native display size', () => {
   for (const [displayWidth, displayHeight, s, x] of [
-    [3840, 1600, '2560x1440', '3440x1440'],
+    [3840, 1600, '2560x1440', '2560x1440'],
     [5120, 2160, '2560x1440', '3840x2160'],
-    [5120, 1440, '2560x1440', '3440x1440'],
-    [3440, 1440, '2560x1440', '3440x1440'],
+    [5120, 1440, '2560x1440', '2560x1440'],
+    [3440, 1440, '2560x1440', '2560x1440'],
     [2560, 1080, '1920x1080', '1920x1080'],
     [1920, 1080, '1920x1080', '1920x1080'],
   ]) {
@@ -518,6 +519,16 @@ test('Auto with Ultrawide shows and budgets the native display size', () => {
   for (const display of [undefined, { displayWidth: 7681, displayHeight: 2160 }, { displayWidth: 5120, displayHeight: 4321 },
     { displayWidth: 639, displayHeight: 360 }, { displayWidth: 640, displayHeight: 359 }]) {
     assert.equal(outputSize('series-x', 'default', display, true), outputSize('series-x', 'default', display))
+  }
+})
+
+test('Ultrawide off preserves explicitly selected ultrawide and Steam Deck resolutions', () => {
+  const display = { displayWidth: 5120, displayHeight: 1440 }
+  for (const console of ['series-s', 'series-x']) {
+    for (const resolution of ['3440x1440', '5120x1440', '1280x800']) {
+      assert.equal(outputSize(console, resolution, display, false), resolution)
+    }
+    assert.equal(outputSize(console, 'default', { displayWidth: 1280, displayHeight: 800 }, false), '1280x800')
   }
 })
 

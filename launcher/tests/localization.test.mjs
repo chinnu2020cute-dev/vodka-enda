@@ -154,7 +154,7 @@ test('Auto with Ultrawide previews the native display size and its Series S nati
   const preview = (profile, mode, display, ultrawide) => renderDimensions(profile, 'default', mode, 'dlss', true, display, ultrawide)
   assert.equal(preview('series-x', 'native', wide, true), '3840×1600')
   assert.equal(preview('series-x', 'performance', wide, true), '1920×800')
-  assert.equal(preview('series-x', 'native', wide, false), '3440×1440')
+  assert.equal(preview('series-x', 'native', wide, false), '2560×1440')
   assert.equal(preview('series-x', 'native', { displayWidth: 5120, displayHeight: 2160 }, true), '5120×2160')
   assert.ok(allowsNative('series-s', 'default', 'dlss', true, wide, false))
   assert.ok(!allowsNative('series-s', 'default', 'dlss', true, wide, true))
