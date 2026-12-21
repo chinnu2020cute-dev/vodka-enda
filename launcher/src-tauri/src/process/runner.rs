@@ -285,7 +285,7 @@ impl Runner {
         kind: Kind,
         changes: Values,
         quick_play: bool,
-        temporary: Option<crate::launch_profile::Session>,
+        mut temporary: Option<crate::launch_profile::Session>,
     ) -> Result<()> {
         let operation = self.reserve(kind)?;
         config.validate()?;
@@ -341,6 +341,9 @@ impl Runner {
             } else {
                 settings::save(&config.paths.data_dir, &changes)?;
             }
+        }
+        if let Some(session) = &mut temporary {
+            session.mark_launch_settings()?;
         }
         let logs = base.join("logs");
         let safe_marker = base.join(SAFE_START_MARKER);

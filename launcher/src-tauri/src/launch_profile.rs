@@ -102,6 +102,15 @@ impl Session {
         self.dir.path().join("settings.ini")
     }
 
+    /// Takes the baseline after the launcher's own pre-launch writes, so only
+    /// what changes while the game runs is kept.
+    pub(crate) fn mark_launch_settings(&mut self) -> Result<()> {
+        if let Some(keep) = &mut self.keep {
+            keep.before = settings::load_file(&self.dir.path().join("settings.ini"))?;
+        }
+        Ok(())
+    }
+
     /// Writes only what changed during the run, so profile edits made
     /// elsewhere meanwhile survive. Returns the number of changed settings.
     pub(crate) fn keep_changes(&self) -> Result<usize> {
@@ -321,10 +330,13 @@ mod tests {
     fn profile_keeps_run_changes_without_selecting_it() {
         let (root, config, ini, original_settings) = fixture();
         let (session, profile) = prepare(root.path(), config.clone(), &request("steamdeck", false)).unwrap();
-        let profile = profile.unwrap();
+        let mut profile = profile.unwrap();
         assert_eq!(session.active_profile, "Desktop");
         let path = session.session_settings.as_ref().unwrap();
+        // The launcher's own pre-launch write (e.g. the graphics tier) is not a run change.
         settings::save_file(path, &settings::Values::from([("upscaler".into(), "xess".into())])).unwrap();
+        profile.mark_launch_settings().unwrap();
+        settings::save_file(path, &settings::Values::from([("frame_rate".into(), "30".into())])).unwrap();
         // An edit saved elsewhere during the run must survive the merge.
         let mut edited = Config::read_saved(root.path()).unwrap().unwrap();
         edited.profiles.get_mut("Steamdeck").unwrap().settings.insert("other".into(), "kept".into());
@@ -334,7 +346,8 @@ mod tests {
         let saved = Config::read_saved(root.path()).unwrap().unwrap();
         assert_eq!(saved.active_profile, "Desktop");
         let steamdeck = &saved.profiles["Steamdeck"].settings;
-        assert_eq!(steamdeck["upscaler"], "xess");
+        assert_eq!(steamdeck["frame_rate"], "30");
+        assert_eq!(steamdeck["upscaler"], "fsr");
         assert_eq!(steamdeck["other"], "kept");
         assert_eq!(fs::read(&ini).unwrap(), original_settings);
 
