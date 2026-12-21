@@ -1143,6 +1143,8 @@ pub(crate) fn defer_rt_record(
         record: Some(payload),
         #[cfg(test)]
         on_drop: None,
+        #[cfg(test)]
+        tag: 0,
     });
     f.put(RT_RECORD, &[Box::into_raw(boxed) as u64]);
     Ok(())
@@ -1513,6 +1515,8 @@ struct RtRecord {
     record: Option<Box<crate::rt::PreparedRecord>>,
     #[cfg(test)]
     on_drop: Option<std::sync::Arc<AtomicBool>>,
+    #[cfg(test)]
+    tag: u32,
 }
 
 #[cfg(test)]
@@ -2010,6 +2014,31 @@ fn dedup_bridged_barriers<'a>(bridged: &[(u64, &'a [u64], bool, bool)], after: b
 }
 
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    translate_with(list, stream, abandoned, emit_barrier_op, |list, records| {
+        let mut batch = Vec::with_capacity(records.len());
+        for mut rec in records {
+            if let Some(r) = rec.record.take() {
+                batch.push(*r);
+            }
+        }
+        if !batch.is_empty()
+            && crate::list::with_recording(list, |l, state| {
+                crate::rt::record_prepared_batch_on(l, state, batch, true);
+            })
+            .is_none()
+        {
+            crate::rt::note_no_list();
+        }
+    })
+}
+
+fn translate_with(
+    list: This,
+    stream: &[u64],
+    abandoned: &AtomicBool,
+    mut on_barrier: impl FnMut(This, u64, &[u64]),
+    mut on_rt_batch: impl FnMut(This, Vec<Box<RtRecord>>),
+) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     let mut saw_rt = false;
@@ -2050,8 +2079,11 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             continue;
         }
         if op == RT_RECORD {
+            if w.is_empty() {
+                continue;
+            }
             // SAFETY: made by `defer_rt_record`, named once.
-            let mut first = unsafe { Box::from_raw(w[0] as *mut RtRecord) };
+            let first = unsafe { Box::from_raw(w[0] as *mut RtRecord) };
             if skip {
                 drop(first);
                 continue;
@@ -2060,11 +2092,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 crate::rt::note_rt_gap_op(last_non_rt_op);
             }
             saw_rt = true;
-            let mut batch = Vec::new();
-            if let Some(rec) = first.record.take() {
-                batch.push(*rec);
-            }
-            drop(first);
+            let mut batch = vec![first];
             let mut probe = i;
             let mut pending: Vec<(u64, &[u64], bool, bool)> = Vec::new();
             let mut bridged: Vec<(u64, &[u64], bool, bool)> = Vec::new();
@@ -2080,11 +2108,8 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     pending_calls = 0;
                     if !nw.is_empty() {
                         // SAFETY: made by `defer_rt_record`, named once.
-                        let mut next = unsafe { Box::from_raw(nw[0] as *mut RtRecord) };
-                        if let Some(rec) = next.record.take() {
-                            batch.push(*rec);
-                        }
-                        drop(next);
+                        let next = unsafe { Box::from_raw(nw[0] as *mut RtRecord) };
+                        batch.push(next);
                     }
                 } else if let Some((nb, na)) = can_bridge_rt_barrier(next_op, nw) {
                     pending.push((next_op, nw, nb, na));
@@ -2098,16 +2123,11 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 crate::rt::note_rt_bridged_barriers(bridged.len() as u64);
             }
             for (bop, bw) in dedup_bridged_barriers(&bridged, false) {
-                emit_barrier_op(list, bop, bw);
+                on_barrier(list, bop, bw);
             }
-            if !batch.is_empty()
-                && crate::list::with_recording(list, |l, state| crate::rt::record_prepared_batch_on(l, state, batch))
-                    .is_none()
-            {
-                crate::rt::note_no_list();
-            }
+            on_rt_batch(list, batch);
             for (bop, bw) in dedup_bridged_barriers(&bridged, true) {
-                emit_barrier_op(list, bop, bw);
+                on_barrier(list, bop, bw);
             }
             continue;
         }
@@ -2132,7 +2152,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 closed = true;
             }
             BARRIER | BARRIER_GROUPS => {
-                emit_barrier_op(list, op, w);
+                on_barrier(list, op, w);
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
@@ -2770,6 +2790,7 @@ mod priority_tests {
         let rec_abandoned = Box::new(RtRecord {
             record: None,
             on_drop: Some(dropped_abandoned.clone()),
+            tag: 0,
         });
         let stream_abandoned = [RT_RECORD | (1u64 << 16), Box::into_raw(rec_abandoned) as u64];
         let abandoned = AtomicBool::new(true);
@@ -2783,6 +2804,7 @@ mod priority_tests {
         let rec_untranslated = Box::new(RtRecord {
             record: None,
             on_drop: Some(dropped_untranslated.clone()),
+            tag: 0,
         });
         let stream_untranslated = [RT_RECORD | (1u64 << 16), Box::into_raw(rec_untranslated) as u64];
         drop_untranslated_stream(&stream_untranslated);
@@ -2899,5 +2921,163 @@ mod priority_tests {
             dedup_bridged_barriers(&bridged, true),
             vec![(BARRIER_GROUPS, &a[..]), (BARRIER_GROUPS, &c[..])]
         );
+    }
+
+    fn push_op(stream: &mut Vec<u64>, op: u64, words: &[u64]) {
+        stream.push(op | ((words.len() as u64) << 16));
+        stream.extend_from_slice(words);
+    }
+
+    fn make_group_words(kind: u32, sync_before: u32, sync_after: u32) -> Vec<u64> {
+        let rec_size = group_record_size(kind).unwrap();
+        let mut bytes = vec![0u8; rec_size];
+        bytes[0..4].copy_from_slice(&sync_before.to_ne_bytes());
+        bytes[4..8].copy_from_slice(&sync_after.to_ne_bytes());
+        let mut w = vec![1u64, 1u64, u64::from(kind) | (1u64 << 32)];
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            w.push(u64::from_ne_bytes(word));
+        }
+        w
+    }
+
+    fn make_barrier_words(kind: u32) -> Vec<u64> {
+        let mut w = vec![1u64];
+        let b = Barrier {
+            kind,
+            flags: 0,
+            first: std::ptr::null(),
+            second: 0,
+            last: 0,
+        };
+        // SAFETY: `Barrier` is `#[repr(C)]` plain data of 32 bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(std::ptr::from_ref(&b).cast::<u8>(), size_of::<Barrier>())
+        };
+        for chunk in bytes.chunks_exact(8) {
+            w.push(u64::from_ne_bytes(chunk.try_into().unwrap()));
+        }
+        w
+    }
+
+    fn make_tagged_rt_record(tag: u32, dropped: &mut Vec<Arc<AtomicBool>>) -> u64 {
+        let flag = Arc::new(AtomicBool::new(false));
+        dropped.push(flag.clone());
+        Box::into_raw(Box::new(RtRecord {
+            record: None,
+            on_drop: Some(flag),
+            tag,
+        })) as u64
+    }
+
+    #[test]
+    fn translate_coalesces_rt_records_across_bridged_barriers() {
+        const SYNC_ALL: u32 = 0x1;
+        const SYNC_COMPUTE: u32 = 0x80;
+        const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Barrier(u64, Vec<u64>),
+            RtWave(Vec<u32>),
+        }
+
+        let b_build_only = make_group_words(2, SYNC_BUILD_RTAS, SYNC_BUILD_RTAS);
+        let b_comp_build = make_group_words(2, SYNC_COMPUTE, SYNC_BUILD_RTAS);
+        let b_build_all = make_group_words(2, SYNC_BUILD_RTAS, SYNC_ALL);
+        let b_uav = make_barrier_words(2);
+
+        let mut dropped = Vec::new();
+        let mut stream = Vec::new();
+        push_op(&mut stream, RT_RECORD, &[make_tagged_rt_record(1, &mut dropped)]);
+        push_op(&mut stream, BARRIER_GROUPS, &b_build_only);
+        push_op(&mut stream, RT_RECORD, &[make_tagged_rt_record(2, &mut dropped)]);
+        push_op(&mut stream, BARRIER_GROUPS, &b_comp_build);
+        push_op(&mut stream, BARRIER_GROUPS, &b_comp_build);
+        push_op(&mut stream, RT_RECORD, &[make_tagged_rt_record(3, &mut dropped)]);
+        push_op(&mut stream, BARRIER_GROUPS, &b_build_all);
+        push_op(&mut stream, RT_RECORD, &[make_tagged_rt_record(4, &mut dropped)]);
+        push_op(&mut stream, BARRIER, &b_uav);
+        push_op(&mut stream, RT_RECORD, &[make_tagged_rt_record(5, &mut dropped)]);
+        push_op(&mut stream, BARRIER, &b_uav);
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let abandoned = AtomicBool::new(false);
+        let fake_list = 0x1234usize as This;
+        let (calls, closed) = translate_with(
+            fake_list,
+            &stream,
+            &abandoned,
+            |_, op, w| events.borrow_mut().push(Ev::Barrier(op, w.to_vec())),
+            |_, recs| events.borrow_mut().push(Ev::RtWave(recs.iter().map(|r| r.tag).collect())),
+        );
+        assert_eq!(calls, 11);
+        assert!(!closed);
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                Ev::Barrier(BARRIER_GROUPS, b_comp_build),
+                Ev::Barrier(BARRIER, b_uav.clone()),
+                Ev::RtWave(vec![1, 2, 3, 4, 5]),
+                Ev::Barrier(BARRIER_GROUPS, b_build_all),
+                Ev::Barrier(BARRIER, b_uav.clone()),
+                Ev::Barrier(BARRIER, b_uav),
+            ]
+        );
+        assert!(dropped.iter().all(|f| f.load(Acquire)));
+    }
+
+    #[test]
+    fn translate_splits_rt_wave_on_non_bridgeable_barrier_and_ignores_empty_rt_record() {
+        const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Barrier(u64, Vec<u64>),
+            RtWave(Vec<u32>),
+        }
+
+        let b_global = make_group_words(0, SYNC_BUILD_RTAS, SYNC_BUILD_RTAS);
+        let b_tex = make_group_words(1, SYNC_BUILD_RTAS, SYNC_BUILD_RTAS);
+        let b_transition = make_barrier_words(0);
+
+        let mut dropped = Vec::new();
+        let mut stream = Vec::new();
+        // Leading empty malformed RT_RECORD must not panic.
+        push_op(&mut stream, RT_RECORD, &[]);
+        push_op(&mut stream, RT_RECORD, &[make_tagged_rt_record(1, &mut dropped)]);
+        push_op(&mut stream, BARRIER_GROUPS, &b_global);
+        push_op(&mut stream, RT_RECORD, &[make_tagged_rt_record(2, &mut dropped)]);
+        push_op(&mut stream, BARRIER_GROUPS, &b_tex);
+        push_op(&mut stream, RT_RECORD, &[make_tagged_rt_record(3, &mut dropped)]);
+        push_op(&mut stream, BARRIER, &b_transition);
+        push_op(&mut stream, RT_RECORD, &[make_tagged_rt_record(4, &mut dropped)]);
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let abandoned = AtomicBool::new(false);
+        let fake_list = 0x1234usize as This;
+        let (calls, closed) = translate_with(
+            fake_list,
+            &stream,
+            &abandoned,
+            |_, op, w| events.borrow_mut().push(Ev::Barrier(op, w.to_vec())),
+            |_, recs| events.borrow_mut().push(Ev::RtWave(recs.iter().map(|r| r.tag).collect())),
+        );
+        assert_eq!(calls, 8);
+        assert!(!closed);
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                Ev::RtWave(vec![1]),
+                Ev::Barrier(BARRIER_GROUPS, b_global),
+                Ev::RtWave(vec![2]),
+                Ev::Barrier(BARRIER_GROUPS, b_tex),
+                Ev::RtWave(vec![3]),
+                Ev::Barrier(BARRIER, b_transition),
+                Ev::RtWave(vec![4]),
+            ]
+        );
+        assert!(dropped.iter().all(|f| f.load(Acquire)));
     }
 }

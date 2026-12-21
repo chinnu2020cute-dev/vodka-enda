@@ -1026,6 +1026,11 @@ struct Structure {
     /// The host list that recorded this version, and whether it has been submitted since:
     /// until then a trace on another list does not see it ([`structure`]).
     recorded: Recorded,
+    /// True when a deferred BLAS build or copy keeps the same `(gpu, resource, range, span)`
+    /// as the previously visible version, so `live()` keeps emitting it without waiting for `bind`.
+    in_place_ready: bool,
+    /// Previous visible BLAS retained across an `UNRECORDED` replacement window until `bind` runs.
+    prev_live: Option<Arc<Mutex<Option<LiveBottom>>>>,
     /// A top level: the earlier versions a trace on another list may still bind, oldest
     /// first, from the newest one submitted when this one was recorded ([`earlier_of`]).
     earlier: Vec<Earlier>,
@@ -1046,6 +1051,13 @@ struct Recorded {
 }
 
 impl Recorded {
+    /// A version recorded on `l` now: submitted when `l` is (its submission-time steps).
+    fn on(l: &HostList) -> Recorded {
+        let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark = submitted.clone();
+        l.defer_host(move || mark.store(true, Ordering::Release));
+        Recorded { list: Arc::new(std::sync::atomic::AtomicU64::new(l.id())), submitted }
+    }
     /// A version prepared on the title thread before its commands are emitted on a host list.
     /// Until [`Self::bind`] runs on the recording list, no list may see it.
     fn pending() -> Recorded {
@@ -1242,44 +1254,158 @@ fn map_read() -> std::sync::RwLockReadGuard<'static, Option<BTreeMap<u64, Struct
 /// table again only after one.
 static BOTTOMS: AtomicU64 = AtomicU64::new(1);
 
+type BottomKey = (u64, usize, usize, Option<(u64, u32, u32)>);
+
+#[derive(Clone)]
+struct LiveBottom {
+    gpu: u64,
+    resource: ID3D12Resource,
+    range: Option<Arc<Range>>,
+    lease: Option<Arc<Lease>>,
+    span: Option<Arc<Span>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for LiveBottom {}
+// SAFETY: as above.
+unsafe impl Sync for LiveBottom {}
+
+impl LiveBottom {
+    fn from_structure(s: &Structure) -> Self {
+        Self {
+            gpu: s.gpu,
+            resource: s.resource.clone(),
+            range: s.range.clone(),
+            lease: s.lease.clone(),
+            span: s.span.clone(),
+        }
+    }
+
+    fn key(&self) -> BottomKey {
+        bottom_key(self.gpu, &self.resource, self.range.as_ref(), self.span.as_ref())
+    }
+}
+
+fn bottom_key(
+    gpu: u64,
+    resource: &ID3D12Resource,
+    range: Option<&Arc<Range>>,
+    span: Option<&Arc<Span>>,
+) -> BottomKey {
+    use windows::core::Interface;
+    (
+        gpu,
+        resource.as_raw() as usize,
+        range.map_or(0, |r| Arc::as_ptr(r) as usize),
+        span.map(|p| p.chunks()),
+    )
+}
+
 /// What the instance pass reads of a bottom level, with the chunks of its span (what a top
 /// level built over it holds of its memory); `None` for a top level.
-#[allow(clippy::type_complexity)]
-fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)> {
-    use windows::core::Interface;
-    (!s.top).then(|| {
-        (
-            s.gpu,
-            s.resource.as_raw() as usize,
-            s.range.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize),
-            s.span.as_ref().map(|p| p.chunks()),
-        )
-    })
+fn bottom(s: &Structure) -> Option<BottomKey> {
+    (!s.top).then(|| bottom_key(s.gpu, &s.resource, s.range.as_ref(), s.span.as_ref()))
+}
+
+fn visible_live_bottom(s: &Structure) -> Option<LiveBottom> {
+    if s.top {
+        return None;
+    }
+    if s.recorded.is_recorded() || s.in_place_ready {
+        return Some(LiveBottom::from_structure(s));
+    }
+    let slot = s.prev_live.as_ref()?;
+    if let Some(prev) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Some(prev.clone());
+    }
+    s.recorded.is_recorded().then(|| LiveBottom::from_structure(s))
+}
+
+fn visible_bottom_key(s: &Structure) -> Option<BottomKey> {
+    if s.top {
+        return None;
+    }
+    if s.recorded.is_recorded() || s.in_place_ready {
+        return bottom(s);
+    }
+    visible_live_bottom(s).map(|b| b.key())
+}
+
+/// Classifies deferred BLAS visibility relative to the previously visible entry:
+/// returns `(in_place_ready, keep_prev_live, bump_bottoms_on_bind)`.
+fn classify_bottom_visibility<K: Eq>(
+    top: bool,
+    is_sync: bool,
+    new_key: K,
+    old_vis_key: Option<K>,
+) -> (bool, bool, bool) {
+    if top || is_sync {
+        return (false, false, false);
+    }
+    match old_vis_key {
+        Some(prev) if prev == new_key => (true, false, false),
+        Some(_) => (false, true, true),
+        None => (false, false, true),
+    }
 }
 
 /// Monotonic counter for [`Structure::build_gen`].
 static BUILD_GEN: AtomicU64 = AtomicU64::new(1);
 
-/// Maps `s` at `at`, returning any previous structure replaced so the caller
-/// can keep it alive until its command list finishes on the GPU.
-fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
-    let new = bottom(&s);
-    #[cfg(feature = "diagnostics")]
-    with(&ENDED, |e| e.remove(&at));
-    let old = m.insert(at, s);
-    if new != old.as_ref().and_then(bottom) {
-        BOTTOMS.fetch_add(1, Ordering::Release);
+fn put_in<V, K: Eq>(
+    m: &mut BTreeMap<u64, V>,
+    at: u64,
+    v: V,
+    vis_key: impl Fn(&V) -> Option<K>,
+    bottoms: &AtomicU64,
+) -> Option<V> {
+    let new = vis_key(&v);
+    let old = m.insert(at, v);
+    if new != old.as_ref().and_then(&vis_key) {
+        bottoms.fetch_add(1, Ordering::Release);
     }
     old
 }
 
-/// Takes the structure mapped at `at` out.
-fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
+fn gone_in<V>(
+    m: &mut BTreeMap<u64, V>,
+    at: u64,
+    is_visible_bottom: impl Fn(&V) -> bool,
+    bottoms: &AtomicU64,
+) -> Option<V> {
     let old = m.remove(&at);
-    if old.as_ref().is_some_and(|s| !s.top) {
-        BOTTOMS.fetch_add(1, Ordering::Release);
+    if old.as_ref().is_some_and(is_visible_bottom) {
+        bottoms.fetch_add(1, Ordering::Release);
     }
     old
+}
+
+fn gone_if_gen_in<V>(
+    m: &mut BTreeMap<u64, V>,
+    at: u64,
+    expected_gen: u64,
+    gen_of: impl Fn(&V) -> u64,
+    is_visible_bottom: impl Fn(&V) -> bool,
+    bottoms: &AtomicU64,
+) -> Option<V> {
+    if matches_build_gen(m.get(&at).map(gen_of), expected_gen) {
+        gone_in(m, at, is_visible_bottom, bottoms)
+    } else {
+        None
+    }
+}
+
+/// Maps `s` at `at`, returning any previous structure replaced so the caller
+/// can keep it alive until its command list finishes on the GPU.
+fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
+    #[cfg(feature = "diagnostics")]
+    with(&ENDED, |e| e.remove(&at));
+    put_in(m, at, s, visible_bottom_key, &BOTTOMS)
+}
+
+/// Takes the structure mapped at `at` out.
+fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
+    gone_in(m, at, |s| visible_bottom_key(s).is_some(), &BOTTOMS)
 }
 
 fn matches_build_gen(found: Option<u64>, expected_gen: u64) -> bool {
@@ -1288,11 +1414,7 @@ fn matches_build_gen(found: Option<u64>, expected_gen: u64) -> bool {
 
 /// Removes the structure mapped at `at` only if it still matches `expected_gen`.
 fn gone_if_gen(m: &mut BTreeMap<u64, Structure>, at: u64, expected_gen: u64) -> Option<Structure> {
-    if matches_build_gen(m.get(&at).map(|s| s.build_gen), expected_gen) {
-        gone(m, at)
-    } else {
-        None
-    }
+    gone_if_gen_in(m, at, expected_gen, |s| s.build_gen, |s| visible_bottom_key(s).is_some(), &BOTTOMS)
 }
 
 /// Byte layout of the packed GPU buffer holding a [`Live`] snapshot's `(table, offsets)`
@@ -1457,21 +1579,43 @@ fn live() -> Arc<Live> {
             // Single pass directly into output vectors, deduplicating slab
             // ID3D12Resources by raw COM pointer BEFORE cloning (avoids thousands
             // of redundant COM AddRef/Release + Arc refcount bounces per BLAS update).
-            for (&a, s) in m.iter().filter(|(_, s)| !s.top && s.recorded.is_recorded()) {
-                table.push(a);
-                table.push(s.gpu);
-                offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
-                if seen_bufs.insert(s.resource.as_raw() as usize) {
-                    buffers.push(s.resource.clone());
+            // Fast path avoids locking `prev_live` when recorded or in-place ready.
+            for (&a, s) in m.iter() {
+                if s.top {
+                    continue;
                 }
-                if let Some(r) = &s.range {
-                    ranges.push(r.clone());
-                }
-                if let Some(l) = &s.lease {
-                    leases.push(l.clone());
-                }
-                if let Some(sp) = &s.span {
-                    spans.push(sp.clone());
+                if s.recorded.is_recorded() || s.in_place_ready {
+                    table.push(a);
+                    table.push(s.gpu);
+                    offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+                    if seen_bufs.insert(s.resource.as_raw() as usize) {
+                        buffers.push(s.resource.clone());
+                    }
+                    if let Some(r) = &s.range {
+                        ranges.push(r.clone());
+                    }
+                    if let Some(l) = &s.lease {
+                        leases.push(l.clone());
+                    }
+                    if let Some(sp) = &s.span {
+                        spans.push(sp.clone());
+                    }
+                } else if let Some(prev) = visible_live_bottom(s) {
+                    table.push(a);
+                    table.push(prev.gpu);
+                    offsets.push(prev.range.as_ref().map_or(NONE, |r| r.at as u32));
+                    if seen_bufs.insert(prev.resource.as_raw() as usize) {
+                        buffers.push(prev.resource);
+                    }
+                    if let Some(r) = prev.range {
+                        ranges.push(r);
+                    }
+                    if let Some(l) = prev.lease {
+                        leases.push(l);
+                    }
+                    if let Some(sp) = prev.span {
+                        spans.push(sp);
+                    }
                 }
             }
         }
@@ -1590,6 +1734,13 @@ pub(crate) fn held_spans(thing: &(dyn std::any::Any + Send), out: &mut Vec<crate
         pair.iter().for_each(|r| range(r, out));
     } else if let Some(v) = thing.downcast_ref::<Arc<Vec<Arc<Range>>>>() {
         v.iter().for_each(|r| range(r, out));
+    } else if let Some(b) = thing.downcast_ref::<LiveBottom>() {
+        if let Some(sp) = &b.span {
+            out.push(sp.chunks());
+        }
+        if let Some(r) = &b.range {
+            range(r, out);
+        }
     } else if let Some(s) = thing.downcast_ref::<Structure>() {
         out.extend([&s.span, &s.prev_span].into_iter().flatten().map(|p| p.chunks()));
         [&s.holds, &s.prev_holds].into_iter().flatten().for_each(|h| holds(h, out));
@@ -1598,6 +1749,16 @@ pub(crate) fn held_spans(thing: &(dyn std::any::Any + Send), out: &mut Vec<crate
         }
         if let Some(v) = &s.ranges {
             v.iter().for_each(|r| range(r, out));
+        }
+        if let Some(slot) = &s.prev_live
+            && let Some(prev) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        {
+            if let Some(sp) = &prev.span {
+                out.push(sp.chunks());
+            }
+            if let Some(r) = &prev.range {
+                range(r, out);
+            }
         }
     }
 }
@@ -3042,6 +3203,8 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 struct DeferredCopy {
     ready: &'static Ready,
     recorded: Recorded,
+    prev_live_slot: Option<Arc<Mutex<Option<LiveBottom>>>>,
+    bump_bottoms_on_bind: bool,
     dest: u64,
     top: bool,
     build_gen: u64,
@@ -3090,6 +3253,7 @@ fn prepare_copied(
     gpu: u64,
     span: Option<Arc<Span>>,
     lease: Option<Arc<Lease>>,
+    sync_list: Option<&HostList>,
 ) -> Option<DeferredCopy> {
     let mut m = map();
     let m = m.get_or_insert_with(BTreeMap::new);
@@ -3144,13 +3308,27 @@ fn prepare_copied(
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
     };
     let earlier = if top { earlier_of(m.get(&dest)) } else { Vec::new() };
-    let recorded = Recorded::pending();
+    let new_key = bottom_key(gpu, &resource, range.as_ref(), span.as_ref());
+    let old_vis = if !top && sync_list.is_none() {
+        m.get(&dest).and_then(visible_live_bottom)
+    } else {
+        None
+    };
+    let (in_place_ready, keep_prev_live, bump_bottoms_on_bind) =
+        classify_bottom_visibility(top, sync_list.is_some(), new_key, old_vis.as_ref().map(LiveBottom::key));
+    let prev_live_slot = keep_prev_live.then(|| Arc::new(Mutex::new(old_vis)));
+    let recorded = match sync_list {
+        Some(l) => Recorded::on(l),
+        None => Recorded::pending(),
+    };
     let build_gen = BUILD_GEN.fetch_add(1, Ordering::Relaxed);
     let old = put(
         m,
         dest,
         Structure {
             recorded: recorded.clone(),
+            in_place_ready,
+            prev_live: prev_live_slot.clone(),
             earlier,
             resource: resource.clone(),
             gpu,
@@ -3189,6 +3367,8 @@ fn prepare_copied(
     Some(DeferredCopy {
         ready,
         recorded,
+        prev_live_slot,
+        bump_bottoms_on_bind,
         dest,
         top,
         build_gen,
@@ -3230,8 +3410,15 @@ fn record_copied_on(l: &HostList, state: &mut crate::draw::State, mut c: Deferre
     // SAFETY: an open list; both structures (and the process-lifetime positions pool)
     // live while the list holds them.
     l.note_rt_write();
-    if c.recorded.bind(l) && !c.top {
-        BOTTOMS.fetch_add(1, Ordering::Release);
+    if c.recorded.bind(l) {
+        if let Some(slot) = &c.prev_live_slot
+            && let Some(prev) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            l.hold(Box::new(prev));
+        }
+        if c.bump_bottoms_on_bind && !c.top {
+            BOTTOMS.fetch_add(1, Ordering::Release);
+        }
     }
     unsafe {
         l4.ResourceBarrier(&pre_barriers[..pre_len]);
@@ -3355,6 +3542,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gpu,
             span,
             lease,
+            None,
         ) else {
             return;
         };
@@ -3374,6 +3562,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     }
     let done = crate::list::with_recording(title_list, |l, state| {
+        if l.list.cast::<ID3D12GraphicsCommandList4>().is_err() {
+            map().as_mut().and_then(|m| gone(m, dest));
+            return;
+        }
         if let Some(payload) = prepare_copied(
             ready,
             dest,
@@ -3386,6 +3578,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gpu,
             span,
             lease,
+            Some(l),
         ) {
             record_copied_on(l, state, payload);
         }
@@ -3682,7 +3875,8 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
 
 /// Defer BLAS-only RT builds and copies onto thin command lists and coalesce
 /// consecutive BLAS waves (`LARP_RT_DEFER_COALESCE`, default on;
-/// `0`/`off`/`false`/`no` runs synchronously on `with_recording`).
+/// `0`/`off`/`false`/`no` restores synchronous `Recorded::on` recording, global
+/// `title_scratch` barriers, and uncapped layer scratch).
 fn parse_rt_defer_coalesce(raw: Option<&str>) -> bool {
     !matches!(
         raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -3994,6 +4188,8 @@ unsafe impl Send for PreparedInstance {}
 
 struct PreparedBuild {
     recorded: Recorded,
+    prev_live_slot: Option<Arc<Mutex<Option<LiveBottom>>>>,
+    bump_bottoms_on_bind: bool,
     job_index: usize,
     dest: u64,
     top: bool,
@@ -4137,11 +4333,13 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if !has_top && rt_defer_coalesce_enabled() && crate::list::can_defer_external(title_list) {
         let prepared = {
             let _z = larp_tracy::zone!("rt record: prepare");
-            prepare_record(ready, copies, jobs, rehydrate)
+            prepare_record(ready, copies, jobs, rehydrate, None)
         };
         if let Err(prepared) = crate::list::defer_rt_record(title_list, Box::new(prepared))
-            && crate::list::with_recording(title_list, |l, state| record_prepared_batch_on(l, state, vec![*prepared]))
-                .is_none()
+            && crate::list::with_recording(title_list, |l, state| {
+                record_prepared_batch_on(l, state, vec![*prepared], true);
+            })
+            .is_none()
         {
             C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
         }
@@ -4149,8 +4347,11 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
     let _with = larp_tracy::zone!("rt record: with_recording (all)");
     let done = crate::list::with_recording(title_list, |l, state| {
-        let prepared = prepare_record(ready, copies, jobs, rehydrate);
-        record_prepared_batch_on(l, state, vec![prepared]);
+        if l.list.cast::<ID3D12GraphicsCommandList4>().is_err() {
+            return;
+        }
+        let prepared = prepare_record(ready, copies, jobs, rehydrate, Some(l));
+        record_prepared_batch_on(l, state, vec![prepared], false);
     });
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
@@ -4240,6 +4441,7 @@ fn prepare_record(
     copies: Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
     mut jobs: Vec<Job>,
     rehydrate: bool,
+    sync_list: Option<&HostList>,
 ) -> PreparedRecord {
     let mut olds: Vec<Structure> = Vec::new();
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): sized here and
@@ -4481,12 +4683,30 @@ fn prepare_record(
             };
             let stored_compactable = compactable_after_build(flags, updating, prev_compactable);
             let earlier = if job.top { earlier_of(m.get(&job.dest)) } else { Vec::new() };
-            let recorded = Recorded::pending();
+            let new_key = bottom_key(gpu, &resource, range.as_ref(), span.as_ref());
+            let old_vis = if !job.top && sync_list.is_none() {
+                m.get(&job.dest).and_then(visible_live_bottom)
+            } else {
+                None
+            };
+            let (in_place_ready, keep_prev_live, bump_bottoms_on_bind) = classify_bottom_visibility(
+                job.top,
+                sync_list.is_some(),
+                new_key,
+                old_vis.as_ref().map(LiveBottom::key),
+            );
+            let prev_live_slot = keep_prev_live.then(|| Arc::new(Mutex::new(old_vis)));
+            let recorded = match sync_list {
+                Some(l) => Recorded::on(l),
+                None => Recorded::pending(),
+            };
             if let Some(old) = put(
                 m,
                 job.dest,
                 Structure {
                     recorded: recorded.clone(),
+                    in_place_ready,
+                    prev_live: prev_live_slot.clone(),
                     earlier,
                     resource: resource.clone(),
                     gpu,
@@ -4512,6 +4732,8 @@ fn prepare_record(
             }
             builds.push(PreparedBuild {
                 recorded,
+                prev_live_slot,
+                bump_bottoms_on_bind,
                 job_index: k,
                 dest: job.dest,
                 top: job.top,
@@ -4657,10 +4879,23 @@ fn pack_layer_scratch_offset(cursor: &mut u64, cap: u64, need: u64) -> u64 {
     at
 }
 
-/// Records one or more consecutive [`PreparedRecord`]s on `l`, coalescing
-/// disjoint BLAS-only records into a single wave with a capped packed scratch buffer.
-pub(crate) fn record_prepared_batch_on(l: &HostList, state: &mut crate::draw::State, batch: Vec<PreparedRecord>) {
+/// Records one or more consecutive [`PreparedRecord`]s on `l`. When `coalesce` is true,
+/// disjoint BLAS-only records merge into one wave with a capped packed scratch buffer and
+/// scoped `scratch_resource` barriers; when false, each record runs singly with uncapped
+/// layer scratch and global `title_scratch` barriers.
+pub(crate) fn record_prepared_batch_on(
+    l: &HostList,
+    state: &mut crate::draw::State,
+    batch: Vec<PreparedRecord>,
+    coalesce: bool,
+) {
     if batch.is_empty() {
+        return;
+    }
+    if !coalesce {
+        for p in batch {
+            record_prepared_chunk_on(l, state, vec![p], false);
+        }
         return;
     }
     let count = batch.len() as u64;
@@ -4670,12 +4905,17 @@ pub(crate) fn record_prepared_batch_on(l: &HostList, state: &mut crate::draw::St
     let chunks = split_coalesced_chunks(batch);
     C_COALESCE_CHUNKS.fetch_add(chunks.len() as u64, Ordering::Relaxed);
     for chunk in chunks {
-        record_prepared_chunk_on(l, state, chunk);
+        record_prepared_chunk_on(l, state, chunk, true);
     }
 }
 
-/// Records a coalesced chunk of [`PreparedRecord`]s on `l`.
-fn record_prepared_chunk_on(l: &HostList, state: &mut crate::draw::State, mut chunk: Vec<PreparedRecord>) {
+/// Records a coalesced chunk (or single synchronous record when `!coalesce`) on `l`.
+fn record_prepared_chunk_on(
+    l: &HostList,
+    state: &mut crate::draw::State,
+    mut chunk: Vec<PreparedRecord>,
+    coalesce: bool,
+) {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let ready = chunk[0].ready;
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return };
@@ -4913,8 +5153,10 @@ fn record_prepared_chunk_on(l: &HostList, state: &mut crate::draw::State, mut ch
     }
     let alloc_scratch = if total_layer_scratch == 0 {
         0
-    } else {
+    } else if coalesce {
         total_layer_scratch.min(max_single_layer.max(MAX_LAYER_SCRATCH))
+    } else {
+        total_layer_scratch
     };
     let scratch = if alloc_scratch == 0 {
         None
@@ -4955,12 +5197,19 @@ fn record_prepared_chunk_on(l: &HostList, state: &mut crate::draw::State, mut ch
             if skipped[r][b.job_index] {
                 continue;
             }
-            if b.recorded.bind(l) && !b.top {
-                BOTTOMS.fetch_add(1, Ordering::Release);
+            if b.recorded.bind(l) {
+                if let Some(slot) = &b.prev_live_slot
+                    && let Some(prev) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    l.hold(Box::new(prev));
+                }
+                if b.bump_bottoms_on_bind && !b.top {
+                    BOTTOMS.fetch_add(1, Ordering::Release);
+                }
             }
             l.keep(&b.resource);
             collect_build_resource(&mut build_resources, &b.resource);
-            if let Some(scratch_res) = &b.scratch_resource {
+            if coalesce && let Some(scratch_res) = &b.scratch_resource {
                 l.keep(scratch_res);
                 collect_build_resource(&mut build_resources, scratch_res);
             } else if b.scratch.is_some() {
@@ -7735,5 +7984,182 @@ mod triangles_shader_tests {
         assert!(matches_build_gen(Some(42), 42));
         assert!(!matches_build_gen(Some(43), 42));
         assert!(!matches_build_gen(None, 42));
+    }
+
+    #[test]
+    fn gone_if_gen_in_removes_only_matching_gen_and_respects_visibility() {
+        use std::collections::BTreeMap;
+
+        struct Entry {
+            build_gen: u64,
+            visible: bool,
+        }
+
+        let mut map = BTreeMap::new();
+        let bottoms = AtomicU64::new(1);
+        map.insert(0x1000u64, Entry { build_gen: 10, visible: true });
+
+        // Mismatched gen leaves entry and BOTTOMS untouched.
+        assert!(gone_if_gen_in(&mut map, 0x1000, 9, |e| e.build_gen, |e| e.visible, &bottoms).is_none());
+        assert!(map.contains_key(&0x1000));
+        assert_eq!(bottoms.load(Ordering::Acquire), 1);
+
+        // Matching gen removes visible entry and bumps BOTTOMS.
+        assert!(gone_if_gen_in(&mut map, 0x1000, 10, |e| e.build_gen, |e| e.visible, &bottoms).is_some());
+        assert!(!map.contains_key(&0x1000));
+        assert_eq!(bottoms.load(Ordering::Acquire), 2);
+
+        // Unrecorded brand-new BLAS removes without bumping BOTTOMS.
+        map.insert(0x2000u64, Entry { build_gen: 11, visible: false });
+        assert!(gone_if_gen_in(&mut map, 0x2000, 11, |e| e.build_gen, |e| e.visible, &bottoms).is_some());
+        assert_eq!(bottoms.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn deferred_bottom_visibility_preserves_live_cache_and_prev_entry_until_bind() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        #[derive(Clone)]
+        struct Entry {
+            build_gen: u64,
+            top: bool,
+            key: u64,
+            recorded: Recorded,
+            in_place_ready: bool,
+            prev_live: Option<Arc<Mutex<Option<u64>>>>,
+            bump_on_bind: bool,
+        }
+
+        impl Entry {
+            fn vis_key(&self) -> Option<u64> {
+                if self.top {
+                    return None;
+                }
+                if self.recorded.is_recorded() || self.in_place_ready {
+                    return Some(self.key);
+                }
+                let slot = self.prev_live.as_ref()?;
+                if let Some(prev) = *slot.lock().unwrap_or_else(|e| e.into_inner()) {
+                    return Some(prev);
+                }
+                self.recorded.is_recorded().then_some(self.key)
+            }
+
+            fn bind_for_test(&self, list_id: u64, bottoms: &AtomicU64) -> Option<u64> {
+                if self
+                    .recorded
+                    .list
+                    .compare_exchange(UNRECORDED, list_id, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return None;
+                }
+                let taken = self
+                    .prev_live
+                    .as_ref()
+                    .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
+                if self.bump_on_bind && !self.top {
+                    bottoms.fetch_add(1, Ordering::Release);
+                }
+                taken
+            }
+        }
+
+        let insert_entry = |map: &mut BTreeMap<u64, Entry>,
+                            bottoms: &AtomicU64,
+                            at: u64,
+                            build_gen: u64,
+                            key: u64,
+                            is_sync: bool|
+         -> Entry {
+            let old_vis = if is_sync {
+                None
+            } else {
+                map.get(&at).and_then(Entry::vis_key)
+            };
+            let (in_place_ready, keep_prev, bump_on_bind) =
+                classify_bottom_visibility(false, is_sync, key, old_vis);
+            let prev_live = keep_prev.then(|| Arc::new(Mutex::new(old_vis)));
+            let recorded = if is_sync {
+                Recorded {
+                    list: Arc::new(AtomicU64::new(1)),
+                    submitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                }
+            } else {
+                Recorded::pending()
+            };
+            let entry = Entry {
+                build_gen,
+                top: false,
+                key,
+                recorded,
+                in_place_ready,
+                prev_live,
+                bump_on_bind,
+            };
+            put_in(map, at, entry.clone(), Entry::vis_key, bottoms);
+            entry
+        };
+
+        let mut map = BTreeMap::new();
+        let bottoms = AtomicU64::new(1);
+
+        // 1. Brand-new deferred BLAS: invisible until bind, bumps BOTTOMS once on bind.
+        let g1 = insert_entry(&mut map, &bottoms, 0x100, 1, 1001, false);
+        assert_eq!(map[&0x100].vis_key(), None);
+        assert_eq!(bottoms.load(Ordering::Acquire), 1);
+        assert_eq!(g1.bind_for_test(10, &bottoms), None);
+        assert_eq!(map[&0x100].vis_key(), Some(1001));
+        assert_eq!(bottoms.load(Ordering::Acquire), 2);
+
+        // 2. Deferred in-place refit (same key): stays visible, 0 BOTTOMS bumps on put or bind.
+        let g1_refit = insert_entry(&mut map, &bottoms, 0x100, 2, 1001, false);
+        assert!(g1_refit.in_place_ready);
+        assert_eq!(map[&0x100].vis_key(), Some(1001));
+        assert_eq!(bottoms.load(Ordering::Acquire), 2);
+        assert_eq!(g1_refit.bind_for_test(11, &bottoms), None);
+        assert_eq!(map[&0x100].vis_key(), Some(1001));
+        assert_eq!(bottoms.load(Ordering::Acquire), 2);
+
+        // 3. Deferred replacement G1 -> G2: G1 stays visible until G2 binds, 0 bumps on put, 1 on bind.
+        let g2 = insert_entry(&mut map, &bottoms, 0x100, 3, 2002, false);
+        assert_eq!(map[&0x100].vis_key(), Some(1001));
+        assert_eq!(bottoms.load(Ordering::Acquire), 2);
+        assert_eq!(g2.bind_for_test(12, &bottoms), Some(1001));
+        assert_eq!(map[&0x100].vis_key(), Some(2002));
+        assert_eq!(bottoms.load(Ordering::Acquire), 3);
+
+        // 4. Back-to-back replacement G2 -> G3 -> G4 before G3 binds:
+        //    G2 remains visible through both, stale G3 drop doesn't delete G4,
+        //    and late G3 bind doesn't clear G4's prev_live slot.
+        let g3 = insert_entry(&mut map, &bottoms, 0x100, 4, 3003, false);
+        assert_eq!(map[&0x100].vis_key(), Some(2002));
+        let g4 = insert_entry(&mut map, &bottoms, 0x100, 5, 4004, false);
+        assert_eq!(map[&0x100].vis_key(), Some(2002));
+        assert_eq!(bottoms.load(Ordering::Acquire), 3);
+        assert!(gone_if_gen_in(&mut map, 0x100, g3.build_gen, |e| e.build_gen, |e| e.vis_key().is_some(), &bottoms).is_none());
+        assert_eq!(map[&0x100].vis_key(), Some(2002));
+        assert_eq!(g3.bind_for_test(13, &bottoms), Some(2002));
+        assert_eq!(map[&0x100].vis_key(), Some(2002));
+        assert_eq!(g4.bind_for_test(14, &bottoms), Some(2002));
+        assert_eq!(map[&0x100].vis_key(), Some(4004));
+
+        // 5. Abandoned replacement bumps BOTTOMS on removal because prev_live was visible.
+        let b_before = bottoms.load(Ordering::Acquire);
+        let g5 = insert_entry(&mut map, &bottoms, 0x100, 6, 5005, false);
+        assert_eq!(bottoms.load(Ordering::Acquire), b_before);
+        assert!(gone_if_gen_in(&mut map, 0x100, g5.build_gen, |e| e.build_gen, |e| e.vis_key().is_some(), &bottoms).is_some());
+        assert_eq!(bottoms.load(Ordering::Acquire), b_before + 1);
+
+        // 6. Synchronous is_sync=true records immediately without prev_live or bind bumps.
+        let sync1 = insert_entry(&mut map, &bottoms, 0x200, 7, 7007, true);
+        assert!(sync1.recorded.is_recorded());
+        assert!(sync1.prev_live.is_none());
+        assert!(!sync1.bump_on_bind);
+        assert_eq!(bottoms.load(Ordering::Acquire), b_before + 2);
+        let b_sync = bottoms.load(Ordering::Acquire);
+        let _sync_refit = insert_entry(&mut map, &bottoms, 0x200, 8, 7007, true);
+        assert_eq!(bottoms.load(Ordering::Acquire), b_sync);
     }
 }
