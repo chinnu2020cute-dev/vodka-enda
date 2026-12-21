@@ -129,46 +129,32 @@ pub(crate) fn format_title(
     );
 
     let mut sections = Vec::new();
-    let mut render = Vec::new();
     if metrics.fps {
-        render.push(format!("{:.0} fps", frame.fps));
+        sections.push(format!("VODKA-RDNA {:.0} FPS", frame.fps));
     }
     if metrics.frame_time {
-        render.push(format!("{:.1} ms/frame", frame.frame_ms));
+        sections.push(format!("{:.1} ms/frame", frame.frame_ms));
     }
     if metrics.draws {
-        render.push(format!("{:.0} draws/frame", frame.draws));
+        sections.push(format!("{:.0} draws/frame", frame.draws));
     }
-    if !render.is_empty() {
-        sections.push(format!("VODKA {}", render.join(" ")));
-    }
-
-    let mut cpu_metrics = Vec::new();
     if metrics.cpu {
-        cpu_metrics.push(format!("CPU {cpu}"));
+        sections.push(format!("CPU {cpu}"));
     }
     if metrics.ram {
-        cpu_metrics.push(format!("RAM {ram}"));
+        sections.push(format!("RAM {ram}"));
     }
-    if !cpu_metrics.is_empty() {
-        sections.push(cpu_metrics.join(" "));
-    }
-
-    let mut gpu_metrics = Vec::new();
     if metrics.gpu {
-        gpu_metrics.push(format!("GPU {gpu}"));
+        sections.push(format!("GPU {gpu}"));
     }
     if metrics.vram {
-        gpu_metrics.push(format!("VRAM {vram}"));
-    }
-    if !gpu_metrics.is_empty() {
-        sections.push(gpu_metrics.join(" "));
+        sections.push(format!("VRAM {vram}"));
     }
     if metrics.resolution {
         sections.push(resolution);
     }
 
-    format!("{title} | {}", sections.join(" | "))
+    format!("{title}  |  {}", sections.join("  |  "))
 }
 
 fn format_memory(memory: Option<(u64, u64)>) -> String {
@@ -180,10 +166,10 @@ fn format_memory(memory: Option<(u64, u64)>) -> String {
                 return "--".to_owned();
             }
             format!(
-                "{:.1}/{:.1} GB ({:.0}%)",
+                "{:.0}% ({:.1}/{:.1})",
+                used as f64 * 100.0 / total as f64,
                 used as f64 / GIB,
-                total as f64 / GIB,
-                used as f64 * 100.0 / total as f64
+                total as f64 / GIB
             )
         },
     )
@@ -621,7 +607,7 @@ mod tests {
                 MetricSelection { gpu: true, ..MetricSelection::default() },
                 frame
             ),
-            "GTA6-testing | VODKA 60 fps 16.7 ms/frame 1074 draws/frame | CPU 40% RAM 8.0/32.0 GB (25%) | GPU 92% VRAM 12.0/24.0 GB (50%) | 2560x1440"
+            "GTA6-testing  |  VODKA-RDNA 60 FPS  |  16.7 ms/frame  |  1074 draws/frame  |  CPU 40%  |  RAM 25% (8.0/32.0)  |  GPU 92%  |  VRAM 50% (12.0/24.0)  |  2560x1440"
         );
     }
 
@@ -646,7 +632,7 @@ mod tests {
 
         assert_eq!(
             format_title("GTA6-testing", true, metrics, frame),
-            "GTA6-testing | VODKA 60 fps 1074 draws/frame"
+            "GTA6-testing  |  VODKA-RDNA 60 FPS  |  1074 draws/frame"
         );
     }
 
