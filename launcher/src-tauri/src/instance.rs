@@ -46,6 +46,8 @@ impl Drop for Held {
 struct Owner {
     _lock: Held,
     dir: PathBuf,
+    #[cfg(windows)]
+    _plugin_mutex: Option<std::os::windows::io::OwnedHandle>,
 }
 
 mod forward;
@@ -187,7 +189,33 @@ fn register(
     Ok(Owner {
         _lock: Held::new(lock),
         dir: dir.to_owned(),
+        #[cfg(windows)]
+        _plugin_mutex: None,
     })
+}
+
+#[cfg(windows)]
+fn reserve_plugin_mutex(identifier: &str) -> Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateMutexW,
+        },
+        core::HSTRING,
+    };
+
+    // Match the single-instance plugin's Windows mutex without forwarding
+    // arguments to an older launcher that cannot understand profile options.
+    let name = HSTRING::from(format!("{identifier}-sim"));
+    let handle = unsafe { CreateMutexW(None, false, &name) }?;
+    let status = unsafe { GetLastError() };
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    ensure!(
+        status != ERROR_ALREADY_EXISTS,
+        "VODKA is already running. Close it before launching with a profile option."
+    );
+    Ok(handle)
 }
 
 fn register_forwarding_plugin(primary: bool, has_profile: bool) -> Result<bool> {
@@ -209,10 +237,16 @@ pub fn enter(app: &AppHandle) -> Result<()> {
         .and_then(|s| s.to_str())
         .and_then(|s| s.strip_prefix(RESTART));
     let identity = forward::Identity::current(&crate::shortcut::launcher_path(app)?)?;
+    #[cfg(windows)]
+    let mut plugin_mutex = None;
     let owner = register(&dir, restart, |primary| {
         // Never register the forwarding plugin for a profile request: an
         // older owner may use the plugin without holding our owner lock.
         if !register_forwarding_plugin(primary, args.profile.is_some())? {
+            #[cfg(windows)]
+            {
+                plugin_mutex = Some(reserve_plugin_mutex(&app.config().identifier)?);
+            }
             return Ok(());
         }
         // Keep the sender's payload live until the plugin finishes forwarding.
@@ -240,6 +274,12 @@ pub fn enter(app: &AppHandle) -> Result<()> {
         ))?;
         Ok(())
     })?;
+    #[cfg(windows)]
+    let owner = {
+        let mut owner = owner;
+        owner._plugin_mutex = plugin_mutex;
+        owner
+    };
     app.manage(owner);
     Ok(())
 }
@@ -293,6 +333,31 @@ mod tests {
         });
         assert!(result.err().unwrap().to_string().contains("already running"));
         assert!(!forwarded);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_request_reserves_the_legacy_plugin_mutex_until_exit() {
+        let id = format!(
+            "vodka-profile-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let legacy = reserve_plugin_mutex(&id).unwrap();
+        assert!(reserve_plugin_mutex(&id).unwrap_err().to_string().contains("already running"));
+        let dir = tempfile::tempdir().unwrap();
+        let result = register(dir.path(), None, |primary| {
+            if !register_forwarding_plugin(primary, true)? {
+                let _guard = reserve_plugin_mutex(&id)?;
+            }
+            Ok(())
+        });
+        assert!(result.err().unwrap().to_string().contains("already running"));
+        drop(legacy);
+        let profile = reserve_plugin_mutex(&id).unwrap();
+        assert!(reserve_plugin_mutex(&id).is_err());
+        drop(profile);
+        assert!(reserve_plugin_mutex(&id).is_ok());
     }
 
     #[test]
