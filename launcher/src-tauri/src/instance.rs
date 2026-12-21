@@ -45,6 +45,7 @@ impl Drop for Held {
 
 struct Owner {
     _lock: Held,
+    _profile: Option<Held>,
     dir: PathBuf,
     #[cfg(windows)]
     _plugin_mutex: Option<std::os::windows::io::OwnedHandle>,
@@ -188,6 +189,7 @@ fn register(
     }
     Ok(Owner {
         _lock: Held::new(lock),
+        _profile: None,
         dir: dir.to_owned(),
         #[cfg(windows)]
         _plugin_mutex: None,
@@ -218,33 +220,38 @@ fn reserve_plugin_mutex(identifier: &str) -> Result<std::os::windows::io::OwnedH
     Ok(handle)
 }
 
-const PROFILE_OWNER: &str = "profile-owner";
+const PROFILE_OWNER: &str = "profile-owner.lock";
 const PROFILE_BUSY: &str =
     "VODKA is running a game from a profile shortcut. Close that game, then try again.";
 
-// A profile owner has no forwarding endpoint, so the plugin in a second
-// launcher would exit silently. Runs under the registration gate; a marker
-// left by a crashed owner is cleared by the next elected owner.
-fn note_profile_owner(dir: &Path, primary: bool, has_profile: bool) -> Result<()> {
-    let path = dir.join(PROFILE_OWNER);
-    if !primary {
-        ensure!(has_profile || !path.exists(), PROFILE_BUSY);
-    } else if has_profile {
-        settings::atomic_write(&path, b"")?;
-    } else if let Err(error) = fs::remove_file(&path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(error.into());
-    }
-    Ok(())
+enum Route {
+    /// Register the single-instance plugin, which forwards to any owner.
+    Forward,
+    /// Own a profile session without the plugin, holding this lock until exit.
+    Profile(Held),
 }
 
-fn register_forwarding_plugin(primary: bool, has_profile: bool) -> Result<bool> {
+// A profile owner has no forwarding endpoint, so the plugin in a second
+// launcher would exit silently. The owner's lock is released by the OS when
+// it exits or crashes, and older owners never take it, so it is never stale.
+fn route(dir: &Path, primary: bool, has_profile: bool) -> Result<Route> {
     ensure!(
         primary || !has_profile,
         "VODKA is already running. Close it before launching with a profile option."
     );
-    Ok(!has_profile)
+    let lock = lock_file(&dir.join(PROFILE_OWNER))?;
+    if has_profile {
+        wait_for(&lock)?;
+        return Ok(Route::Profile(Held::new(lock)));
+    }
+    if !primary {
+        match lock.try_lock() {
+            Ok(()) => drop(Held::new(lock)),
+            Err(TryLockError::WouldBlock) => bail!(PROFILE_BUSY),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    Ok(Route::Forward)
 }
 
 pub fn enter(app: &AppHandle) -> Result<()> {
@@ -260,18 +267,18 @@ pub fn enter(app: &AppHandle) -> Result<()> {
     let identity = forward::Identity::current(&crate::shortcut::launcher_path(app)?)?;
     #[cfg(windows)]
     let mut plugin_mutex = None;
+    let mut profile_lock = None;
     let owner = register(&dir, restart, |primary| {
         // Never register the forwarding plugin for a profile request: an
         // older owner may use the plugin without holding our owner lock.
-        if !register_forwarding_plugin(primary, args.profile.is_some())? {
-            note_profile_owner(&dir, primary, true)?;
+        if let Route::Profile(lock) = route(&dir, primary, args.profile.is_some())? {
             #[cfg(windows)]
             {
                 plugin_mutex = Some(reserve_plugin_mutex(&app.config().identifier)?);
             }
+            profile_lock = Some(lock);
             return Ok(());
         }
-        note_profile_owner(&dir, primary, false)?;
         // Keep the sender's payload live until the plugin finishes forwarding.
         let _payload = if !primary && args.play {
             Some(identity.publish(&dir)?)
@@ -297,12 +304,12 @@ pub fn enter(app: &AppHandle) -> Result<()> {
         ))?;
         Ok(())
     })?;
+    let mut owner = owner;
+    owner._profile = profile_lock;
     #[cfg(windows)]
-    let owner = {
-        let mut owner = owner;
+    {
         owner._plugin_mutex = plugin_mutex;
-        owner
-    };
+    }
     app.manage(owner);
     Ok(())
 }
@@ -345,12 +352,12 @@ mod tests {
     fn profile_requests_are_rejected_before_forwarding_to_an_existing_owner() {
         let dir = tempfile::tempdir().unwrap();
         let _owner = register(dir.path(), None, |primary| {
-            assert!(!register_forwarding_plugin(primary, true)?);
+            assert!(matches!(route(dir.path(), primary, true)?, Route::Profile(_)));
             Ok(())
         }).unwrap();
         let mut forwarded = false;
         let result = register(dir.path(), None, |primary| {
-            register_forwarding_plugin(primary, true)?;
+            route(dir.path(), primary, true)?;
             forwarded = true;
             Ok(())
         });
@@ -359,31 +366,32 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_requests_fail_visibly_against_a_profile_owner() {
+    fn ordinary_requests_fail_visibly_only_while_a_profile_owner_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let enter = |has_profile: bool, forwarded: &mut bool| {
+        let enter = |has_profile: bool, forwarded: &mut bool, held: &mut Option<Held>| {
             register(dir.path(), None, |primary| {
-                if !register_forwarding_plugin(primary, has_profile)? {
-                    return note_profile_owner(dir.path(), primary, true);
+                if let Route::Profile(lock) = route(dir.path(), primary, has_profile)? {
+                    *held = Some(lock);
+                    return Ok(());
                 }
-                note_profile_owner(dir.path(), primary, false)?;
                 *forwarded = true;
                 Ok(())
             })
         };
-        let mut forwarded = false;
-        let owner = enter(true, &mut forwarded).unwrap();
-        let error = enter(false, &mut forwarded).err().unwrap().to_string();
+        let (mut forwarded, mut held) = (false, None);
+        let owner = enter(true, &mut forwarded, &mut held).unwrap();
+        let error = enter(false, &mut forwarded, &mut None).err().unwrap().to_string();
         assert!(error.contains("profile shortcut"), "{error}");
         assert!(!forwarded);
-        // A marker left behind never blocks the next elected owner, and an
-        // ordinary owner still forwards as before.
-        drop(owner);
-        let owner = enter(false, &mut forwarded).unwrap();
-        assert!(!dir.path().join(PROFILE_OWNER).exists());
-        forwarded = false;
-        let error = enter(false, &mut forwarded).err().unwrap().to_string();
+        // An owner without the profile lock (an older launcher, or after the
+        // profile game ended) gets ordinary forwarding, not a false error.
+        drop(held.take());
+        let error = enter(false, &mut forwarded, &mut None).err().unwrap().to_string();
         assert!(forwarded && error.contains("Open its existing window"), "{error}");
+        drop(owner);
+        forwarded = false;
+        let owner = enter(false, &mut forwarded, &mut None).unwrap();
+        assert!(forwarded);
         drop(owner);
     }
 
@@ -399,7 +407,7 @@ mod tests {
         assert!(reserve_plugin_mutex(&id).unwrap_err().to_string().contains("already running"));
         let dir = tempfile::tempdir().unwrap();
         let result = register(dir.path(), None, |primary| {
-            if !register_forwarding_plugin(primary, true)? {
+            if let Route::Profile(_lock) = route(dir.path(), primary, true)? {
                 let _guard = reserve_plugin_mutex(&id)?;
             }
             Ok(())
