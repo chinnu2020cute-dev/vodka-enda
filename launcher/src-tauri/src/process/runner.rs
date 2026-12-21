@@ -220,9 +220,16 @@ impl Status {
 impl Operation {
     // Consuming both the guard and status limits the worker to one final event.
     // Keep the slot reserved until that event has been published.
-    fn finish(self, mut status: Status, message: String, emit: impl FnOnce(&Status)) {
+    fn finish(
+        self,
+        mut status: Status,
+        message: String,
+        temporary: Option<tempfile::TempDir>,
+        emit: impl FnOnce(&Status),
+    ) {
         status.active = false;
         status.message = message;
+        drop(temporary);
         emit(&status);
     }
 }
@@ -574,7 +581,7 @@ impl Runner {
                 message
             };
             output.note(&message);
-            operation.finish(output.status, message, |status| {
+            operation.finish(output.status, message, _temporary, |status| {
                 let _ = output.app.emit("process-status", status);
             });
         });
@@ -939,7 +946,7 @@ fn terminal_event_precedes_release_even_after_stop() {
         }
         status.cancelled = runner.active.lock().unwrap().cancelled;
         let mut events = Vec::new();
-        guard.finish(status, "finished".into(), |s| {
+        guard.finish(status, "finished".into(), None, |s| {
             assert!(runner.busy());
             assert!(runner.reserve(Kind::Shaders).is_err());
             events.push(serde_json::to_value(s).unwrap());
@@ -950,4 +957,24 @@ fn terminal_event_precedes_release_even_after_stop() {
         assert_eq!(events[0]["cancelled"], cancelled);
         assert_eq!(events[0]["message"], "finished");
     }
+}
+
+#[test]
+fn temporary_profile_is_removed_before_terminal_status() {
+    let runner = Runner::default();
+    let operation = runner.reserve(Kind::Play).unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().to_owned();
+
+    operation.finish(
+        Status::starting(Kind::Play),
+        "finished".into(),
+        Some(temporary),
+        |_| {
+            assert!(
+                !path.exists(),
+                "temporary profile still exists at completion"
+            );
+        },
+    );
 }
