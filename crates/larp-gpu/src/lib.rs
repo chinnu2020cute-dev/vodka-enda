@@ -102,6 +102,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
+mod window_stats;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]

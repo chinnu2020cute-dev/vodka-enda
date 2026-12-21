@@ -197,6 +197,15 @@ pub struct LaunchOptions {
     pub pipeline_workers: Option<u8>,
     /// Language of the in-game F9/F10 overlays (`LARP_OVERLAY_LANG`); `auto` follows the launcher.
     pub overlay_language: String,
+    pub show_window_stats: bool,
+    pub window_stats_cpu: bool,
+    pub window_stats_ram: bool,
+    pub window_stats_gpu: bool,
+    pub window_stats_vram: bool,
+    pub window_stats_fps: bool,
+    pub window_stats_frame_time: bool,
+    pub window_stats_draws: bool,
+    pub window_stats_resolution: bool,
     /// Verbose logs and GPU debugging for a bug report (`LARP_DIAGNOSTIC` and friends).
     pub diagnostic_mode: bool,
     /// Start `vodka-znver5.exe` on an AMD Zen 5 CPU that runs it (`crate::cpu`).
@@ -297,6 +306,15 @@ impl Default for LaunchOptions {
             mfg_unlocker: PathBuf::new(),
             pipeline_workers: None,
             overlay_language: "auto".into(),
+            show_window_stats: false,
+            window_stats_cpu: true,
+            window_stats_ram: true,
+            window_stats_gpu: false,
+            window_stats_vram: true,
+            window_stats_fps: true,
+            window_stats_frame_time: true,
+            window_stats_draws: true,
+            window_stats_resolution: true,
             diagnostic_mode: false,
             cpu_optimized: true,
             graphics_preset: String::new(),
@@ -674,6 +692,8 @@ impl Config {
             "LARP_XESS_PATH",
             "LARP_STREAMLINE_DIR",
             "LARP_MNK_BINDINGS",
+            "LARP_WINDOW_STATS",
+            "LARP_WINDOW_STATS_METRICS",
         ];
         let mut seen_upper = std::collections::HashSet::with_capacity(options.custom_env.len());
         for (key, value) in &options.custom_env {
@@ -894,6 +914,38 @@ mod tests {
         let mut restored: Config = serde_json::from_value(saved).unwrap();
         assert!(!restored.launch.auto_runtimes);
         assert!(!restored.migrate_profiles());
+    }
+
+    #[test]
+    fn window_stats_options_default_validate_and_round_trip() {
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch": {"console": "series-x"}}"#).unwrap();
+        assert!(!config.launch.show_window_stats);
+        assert!(!config.launch.window_stats_gpu, "GPU sampling is opt-in");
+        assert!(
+            config.launch.window_stats_cpu
+                && config.launch.window_stats_ram
+                && config.launch.window_stats_vram
+                && config.launch.window_stats_fps
+                && config.launch.window_stats_frame_time
+                && config.launch.window_stats_draws
+                && config.launch.window_stats_resolution
+        );
+
+        config.launch.show_window_stats = true;
+        config.launch.window_stats_gpu = true;
+        config.validate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        config.save(dir.path()).unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert!(loaded.launch.show_window_stats);
+        assert!(loaded.launch.window_stats_gpu);
+
+        for key in ["LARP_WINDOW_STATS", "LARP_WINDOW_STATS_METRICS"] {
+            config.launch.custom_env.insert(key.into(), "fps".into());
+            assert!(config.validate().is_err(), "{key} is managed");
+            config.launch.custom_env.remove(key);
+        }
     }
 
     #[test]
