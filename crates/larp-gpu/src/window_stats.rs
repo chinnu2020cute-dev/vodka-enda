@@ -108,7 +108,7 @@ pub(crate) fn format_title(
     frame: FrameStats,
 ) -> String {
     if !show_stats {
-        return title.to_owned();
+        return format!("{title} | VODKA-RDNA");
     }
     if metrics.is_empty() {
         return title.to_owned();
@@ -695,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn disabling_stats_leaves_only_the_custom_title() {
+    fn disabling_stats_keeps_product_name_in_title() {
         let frame = FrameStats {
             fps: 60.0,
             frame_ms: 16.67,
@@ -704,8 +704,8 @@ mod tests {
         };
 
         assert_eq!(
-            format_title("GTA VI", false, MetricSelection::default(), frame),
-            "GTA VI"
+            format_title("Americas", false, MetricSelection::default(), frame),
+            "Americas | VODKA-RDNA"
         );
     }
 }
