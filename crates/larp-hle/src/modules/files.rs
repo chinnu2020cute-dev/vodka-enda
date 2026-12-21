@@ -184,6 +184,17 @@ impl Wide {
     fn ptr(&self) -> *const u16 {
         self.1.as_ref().map_or(self.0, |p| p.as_ptr())
     }
+
+    /// The path the host is given: the host path, else the title's own.
+    fn path(&self) -> Option<&[u16]> {
+        if let Some(host) = self.1.as_deref() {
+            return Some(host);
+        }
+        // SAFETY: the title passes a NUL-terminated path (see `wide`).
+        (!self.0.is_null()).then(|| unsafe {
+            std::slice::from_raw_parts(self.0, (0..).take_while(|&i| *self.0.add(i) != 0).count())
+        })
+    }
 }
 
 fn wide(path: *const u16) -> Wide {
@@ -225,17 +236,27 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
             return None;
         }
     }
-    let len = i32::try_from(bytes.len()).ok()?;
-    // SAFETY: sizing call, then a call with room for `n` units.
-    let wide = unsafe {
-        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
-        let mut wide = vec![0u16; usize::try_from(n).ok()?];
-        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
-        wide
-    };
+    let wide = ansi(path)?;
     let host = translate(&wide);
     trace(&wide, host.as_deref());
     host
+}
+
+/// A narrow path decoded from the ANSI code page, without its NUL.
+fn ansi(path: *const c_char) -> Option<Vec<u16>> {
+    if path.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes a NUL-terminated path.
+    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    let len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: sizing call, then a call with room for `n` units.
+    unsafe {
+        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        let mut wide = vec![0u16; usize::try_from(n).ok()?];
+        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
+        Some(wide)
+    }
 }
 
 /// An ASCII mode string (`"rb"`, `"w, ccs=UTF-8"`) for a wide CRT call.
@@ -263,7 +284,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let file = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -271,7 +292,46 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    opened_for_write(access, file, p.path());
+    file
+}
+
+/// Runs `f`, what the layer does after a host call, and leaves the title the
+/// last error that call set.
+fn keep_last_error<T>(f: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: plain thread-local accessors.
+    let error = unsafe { GetLastError() };
+    let out = f();
+    // SAFETY: as above.
+    unsafe { SetLastError(error) };
+    out
+}
+
+/// Tells the Snapmatic export about a path the title opened for writing
+/// (redirected to the host or not); it acts on photo files only.
+fn opened_for_write(access: u32, file: Handle, path: Option<&[u16]>) {
+    // GENERIC_WRITE, GENERIC_ALL, MAXIMUM_ALLOWED, FILE_WRITE_DATA, FILE_APPEND_DATA
+    const WRITE: u32 = 0x4000_0000 | 0x1000_0000 | 0x0200_0000 | 0x2 | 0x4;
+    if access & WRITE != 0
+        && file as isize != -1
+        && let Some(path) = path
+    {
+        keep_last_error(|| super::snapmatic::opened(file as usize, path));
+    }
+}
+
+/// The title's `CloseHandle`: closes on the host, then lets the Snapmatic
+/// export read a photo file the title is done writing.
+pub extern "system" fn CloseHandle(handle: Handle) -> i32 {
+    // Before the host closes it: another thread may get the same value next.
+    let photo = super::snapmatic::closing(handle as usize);
+    let closed = host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32)(handle);
+    if let Some(photo) = photo {
+        keep_last_error(|| super::snapmatic::finished(photo));
+    }
+    closed
 }
 
 pub extern "system" fn CreateFileA(
@@ -285,7 +345,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
-            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+            let file = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
                 share,
@@ -293,10 +353,12 @@ pub extern "system" fn CreateFileA(
                 disposition,
                 flags,
                 template,
-            )
+            );
+            opened_for_write(access, file, Some(&p));
+            file
         }
         None => {
-            host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+            let file = host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 path,
                 access,
                 share,
@@ -304,7 +366,13 @@ pub extern "system" fn CreateFileA(
                 disposition,
                 flags,
                 template,
-            )
+            );
+            keep_last_error(|| {
+                if super::snapmatic::enabled() {
+                    opened_for_write(access, file, ansi(path).as_deref());
+                }
+            });
+            file
         }
     }
 }
@@ -318,13 +386,15 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let file = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    opened_for_write(access, file, p.path());
+    file
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
@@ -467,11 +537,18 @@ pub extern "system" fn FindFirstFileExW(
 
 pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
     let (from, to) = (wide(from), wide(to));
-    host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
+    let moved = host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
         from.ptr(),
         to.ptr(),
         flags,
-    )
+    );
+    // A file written under another name and renamed into place is complete.
+    if moved != 0
+        && let Some(path) = to.path()
+    {
+        keep_last_error(|| super::snapmatic::renamed(path));
+    }
+    moved
 }
 
 pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
@@ -769,6 +846,7 @@ pub(crate) fn module() -> HleModule {
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-file-*",
+            "api-ms-win-core-handle-*", // CloseHandle, for the Snapmatic export
             "api-ms-win-core-processenvironment-*",
             "ucrtbase.dll",
             "api-ms-win-crt-stdio-*",
@@ -795,6 +873,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(FindFirstFileW),
             hle_export!(FindFirstFileExW),
             hle_export!(MoveFileExW),
+            hle_export!(CloseHandle),
             hle_export!(SetCurrentDirectoryA),
             hle_export!(_wfopen),
             hle_export!(_wfopen_s),
@@ -818,4 +897,31 @@ pub(crate) fn module() -> HleModule {
             },
         ],
     }
+}
+
+#[test]
+fn the_title_keeps_the_last_error_of_its_own_open() {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, SetLastError};
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    // SAFETY: plain thread-local accessors.
+    let after = |f: &dyn Fn()| unsafe {
+        SetLastError(ERROR_ALREADY_EXISTS);
+        f();
+        GetLastError()
+    };
+    // Whatever the layer's own calls leave (an unset variable is 203).
+    let clobber = || keep_last_error(|| drop(std::env::var_os("LARP_NO_SUCH_VARIABLE")));
+    assert_eq!(after(&clobber), ERROR_ALREADY_EXISTS);
+    let path: Vec<u16> = r"Z:\none\settings".encode_utf16().collect();
+    let opened = || opened_for_write(GENERIC_WRITE, 0xD001 as Handle, Some(&path));
+    assert_eq!(after(&opened), ERROR_ALREADY_EXISTS);
+    // An open that fails keeps the host's own error.
+    let missing = std::ffi::CString::new(std::env::temp_dir().join("larp-no-such-file").to_str().unwrap()).unwrap();
+    let failed = || {
+        let none = std::ptr::null_mut();
+        let file = CreateFileA(missing.as_ptr(), GENERIC_WRITE, 0, none, OPEN_EXISTING, 0, none);
+        assert_eq!(file as isize, -1);
+    };
+    assert_eq!(after(&failed), ERROR_FILE_NOT_FOUND);
 }
