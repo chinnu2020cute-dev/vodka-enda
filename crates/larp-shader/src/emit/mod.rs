@@ -125,7 +125,7 @@ mod made;
 mod meshexact;
 mod own_bits;
 mod postfx;
-pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+pub use postfx::{Strips, postfx_strips_for, postfx_strips_in_effect, with_postfx_strips};
 mod rect;
 mod sampler;
 mod shader;
