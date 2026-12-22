@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Ultrawide off with Auto resolution**: stop Auto from selecting an ultrawide output and enabling any-resolution patches despite the toggle being off. Ultrawide on still uses the monitor's resolution; explicit resolutions and 16:10 display support are unchanged. The launcher's output preview and VRAM estimate follow the same selection.
+- **`LARP_MESH_LINK`**: changing the switch no longer reuses pipelines recorded with its previous value; the next start checks them again.
 
 ## 1.5.0-pre.2 — upstream VODKA 0.8.1 shader GPU passes, experimental XeSS 6x frame generation, launcher fixes
 
