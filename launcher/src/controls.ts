@@ -882,7 +882,7 @@ export const resolutionChoices = [
 ]
 
 // Same result as hardware::auto_output: Ultrawide fills the display at its own
-// size, otherwise choices are ranked in descending pixel count.
+// size; with it off, wide displays use 16:9 modes. Other displays keep their aspect preference.
 export function outputSize(profile: string, resolution: string, display?: Display, ultrawide = false): string {
   if (resolution !== 'default') return resolution
   const { displayWidth: width, displayHeight: height } = display ?? {}
@@ -890,10 +890,11 @@ export function outputSize(profile: string, resolution: string, display?: Displa
   if (width == null || height == null) return x ? '3840x2160' : '1920x1080'
   if (ultrawide && width >= 640 && width <= 7680 && height >= 360 && height <= 4320) return `${width}x${height}`
   const cap = x ? 3840 * 2400 : 2560 * 1440
+  const wideDisplay = width * 9 > height * 16
   let largest: string | undefined
   for (const size of resolutionChoices) {
     const [w, h] = size.split('x').map(Number)
-    if (w > width || h > height || w * h > cap) continue
+    if (w > width || h > height || w * h > cap || (wideDisplay && w * 9 !== h * 16)) continue
     if (w * height === h * width) return size
     largest ??= size
   }

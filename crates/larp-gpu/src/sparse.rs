@@ -454,6 +454,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         now
     };
+    let t0 = crate::host::hitch_detail_on().then(std::time::Instant::now);
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -518,6 +519,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             Ordering::Release,
         );
     }
+    let tile_ops = (maps.len() + unmaps.len()) as u64;
+    let retired_any = !back.is_empty() || !ended.is_empty();
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
@@ -528,8 +531,14 @@ pub(crate) fn send(host: &crate::host::Host) {
         host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
-    if !back.is_empty() || !ended.is_empty() {
+    if retired_any {
         crate::host::retire((ended, back));
+    }
+    if let Some(t0) = t0
+        && (tile_ops > 0 || retired_any)
+    {
+        crate::host::note_hitch_detail_us(crate::host::HITCH_SPARSE, t0.elapsed().as_micros() as u64);
+        crate::host::note_hitch_detail_us(crate::host::HITCH_TILE_OPS, tile_ops);
     }
 }
 

@@ -220,9 +220,16 @@ impl Status {
 impl Operation {
     // Consuming both the guard and status limits the worker to one final event.
     // Keep the slot reserved until that event has been published.
-    fn finish(self, mut status: Status, message: String, emit: impl FnOnce(&Status)) {
+    fn finish(
+        self,
+        mut status: Status,
+        message: String,
+        temporary: Option<crate::launch_profile::Session>,
+        emit: impl FnOnce(&Status),
+    ) {
         status.active = false;
         status.message = message;
+        drop(temporary);
         emit(&status);
     }
 }
@@ -278,6 +285,7 @@ impl Runner {
         kind: Kind,
         changes: Values,
         quick_play: bool,
+        mut temporary: Option<crate::launch_profile::Session>,
     ) -> Result<()> {
         let operation = self.reserve(kind)?;
         config.validate()?;
@@ -287,6 +295,12 @@ impl Runner {
         let root = runtime_dir(&config.paths.larp_exe)?;
         let launcher = crate::shortcut::launcher_path(&app)?;
         let installation = crate::instance::lock_runner(&app, &root, &launcher)?;
+        if temporary.is_some() {
+            crate::launch_profile::require_core(&crate::cpu::game_exe(
+                &config.paths.larp_exe,
+                config.launch.cpu_optimized,
+            ))?;
+        }
         let hardware = crate::hardware::detect();
         let vendor = hardware.vendor_id;
         // vodka-rdna: Radeon cards below the verified Adrenalin release do not launch.
@@ -322,7 +336,14 @@ impl Runner {
                 Some(tier) => crate::presets::enforced_settings(tier),
                 None => ctx.settings_changes(&config, changes),
             };
-            settings::save(&config.paths.data_dir, &changes)?;
+            if let Some(path) = &config.session_settings {
+                settings::save_file(path, &changes)?;
+            } else {
+                settings::save(&config.paths.data_dir, &changes)?;
+            }
+        }
+        if let Some(session) = &mut temporary {
+            session.mark_launch_settings()?;
         }
         let logs = base.join("logs");
         let safe_marker = base.join(SAFE_START_MARKER);
@@ -343,6 +364,7 @@ impl Runner {
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
+            let _temporary = temporary;
             let unix_now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -562,7 +584,19 @@ impl Runner {
                 message
             };
             output.note(&message);
-            operation.finish(output.status, message, |status| {
+            if let Some(session) = &_temporary {
+                let state = output.app.state::<crate::Launcher>();
+                let kept = {
+                    let _settings = state.settings_io.lock().unwrap();
+                    session.keep_changes()
+                };
+                match kept {
+                    Ok(0) => {}
+                    Ok(count) => output.note(format!("Kept {count} changed setting(s) in the launched profile.")),
+                    Err(error) => output.note(format!("The launched profile's changes were not saved: {error:#}")),
+                }
+            }
+            operation.finish(output.status, message, _temporary, |status| {
                 let _ = output.app.emit("process-status", status);
             });
         });
@@ -927,7 +961,7 @@ fn terminal_event_precedes_release_even_after_stop() {
         }
         status.cancelled = runner.active.lock().unwrap().cancelled;
         let mut events = Vec::new();
-        guard.finish(status, "finished".into(), |s| {
+        guard.finish(status, "finished".into(), None, |s| {
             assert!(runner.busy());
             assert!(runner.reserve(Kind::Shaders).is_err());
             events.push(serde_json::to_value(s).unwrap());
@@ -938,4 +972,24 @@ fn terminal_event_precedes_release_even_after_stop() {
         assert_eq!(events[0]["cancelled"], cancelled);
         assert_eq!(events[0]["message"], "finished");
     }
+}
+
+#[test]
+fn temporary_profile_is_removed_before_terminal_status() {
+    let runner = Runner::default();
+    let operation = runner.reserve(Kind::Play).unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().to_owned();
+
+    operation.finish(
+        Status::starting(Kind::Play),
+        "finished".into(),
+        Some(crate::launch_profile::Session::discarding(temporary)),
+        |_| {
+            assert!(
+                !path.exists(),
+                "temporary profile still exists at completion"
+            );
+        },
+    );
 }

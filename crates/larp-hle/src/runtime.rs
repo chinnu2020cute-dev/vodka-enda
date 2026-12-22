@@ -122,9 +122,16 @@ impl Title {
     }
 
     /// The layer's settings file for the title (`crate::settings`): beside
-    /// the saves.
+    /// the saves unless the launcher supplies a session-only file.
     pub fn settings_file(&self) -> PathBuf {
-        self.storage.with_file_name("settings.ini")
+        match std::env::var_os("LARP_SETTINGS_FILE") {
+            Some(path) => {
+                let path = PathBuf::from(path);
+                assert!(path.is_absolute(), "LARP_SETTINGS_FILE must be an absolute path");
+                path
+            }
+            None => self.storage.with_file_name("settings.ini"),
+        }
     }
 }
 
@@ -189,6 +196,34 @@ pub fn title() -> Title {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod temporary_profile_tests {
+    use super::*;
+
+    #[test]
+    fn temporary_settings_path_does_not_change_save_path() {
+        const CHILD: &str = "VODKA_TEST_TEMP_SETTINGS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let root = std::env::temp_dir();
+            let title = Title {
+                storage: root.join("original").join("storage"),
+                ..Title::default()
+            };
+            assert_eq!(title.saves(), root.join("original").join("saves"));
+            assert_eq!(title.settings_file(), root.join("temporary").join("settings.ini"));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runtime::temporary_profile_tests::temporary_settings_path_does_not_change_save_path"])
+            .env(CHILD, "1")
+            .env("LARP_SETTINGS_FILE", std::env::temp_dir().join("temporary").join("settings.ini"))
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    }
 }
 
 /// Gives the process the console's millisecond timers and opts it out of

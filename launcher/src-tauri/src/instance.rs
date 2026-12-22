@@ -45,7 +45,10 @@ impl Drop for Held {
 
 struct Owner {
     _lock: Held,
+    _profile: Option<Held>,
     dir: PathBuf,
+    #[cfg(windows)]
+    _plugin_mutex: Option<std::os::windows::io::OwnedHandle>,
 }
 
 mod forward;
@@ -186,8 +189,69 @@ fn register(
     }
     Ok(Owner {
         _lock: Held::new(lock),
+        _profile: None,
         dir: dir.to_owned(),
+        #[cfg(windows)]
+        _plugin_mutex: None,
     })
+}
+
+#[cfg(windows)]
+fn reserve_plugin_mutex(identifier: &str) -> Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateMutexW,
+        },
+        core::HSTRING,
+    };
+
+    // Match the single-instance plugin's Windows mutex without forwarding
+    // arguments to an older launcher that cannot understand profile options.
+    let name = HSTRING::from(format!("{identifier}-sim"));
+    let handle = unsafe { CreateMutexW(None, false, &name) }?;
+    let status = unsafe { GetLastError() };
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    ensure!(
+        status != ERROR_ALREADY_EXISTS,
+        "VODKA is already running. Close it before launching with a profile option."
+    );
+    Ok(handle)
+}
+
+const PROFILE_OWNER: &str = "profile-owner.lock";
+const PROFILE_BUSY: &str =
+    "VODKA is running a game from a profile shortcut. Close that game, then try again.";
+
+enum Route {
+    /// Register the single-instance plugin, which forwards to any owner.
+    Forward,
+    /// Own a profile session without the plugin, holding this lock until exit.
+    Profile(Held),
+}
+
+// A profile owner has no forwarding endpoint, so the plugin in a second
+// launcher would exit silently. The owner's lock is released by the OS when
+// it exits or crashes, and older owners never take it, so it is never stale.
+fn route(dir: &Path, primary: bool, has_profile: bool) -> Result<Route> {
+    ensure!(
+        primary || !has_profile,
+        "VODKA is already running. Close it before launching with a profile option."
+    );
+    let lock = lock_file(&dir.join(PROFILE_OWNER))?;
+    if has_profile {
+        wait_for(&lock)?;
+        return Ok(Route::Profile(Held::new(lock)));
+    }
+    if !primary {
+        match lock.try_lock() {
+            Ok(()) => drop(Held::new(lock)),
+            Err(TryLockError::WouldBlock) => bail!(PROFILE_BUSY),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    Ok(Route::Forward)
 }
 
 pub fn enter(app: &AppHandle) -> Result<()> {
@@ -195,14 +259,28 @@ pub fn enter(app: &AppHandle) -> Result<()> {
     // data. Only coordination files live here, never portable settings.
     let dir = app.path().app_local_data_dir()?.join("instance");
     let arg = std::env::args_os().nth(1);
+    let args = crate::launch_profile::Args::parse(std::env::args_os().skip(1))?;
     let restart = arg
         .as_deref()
         .and_then(|s| s.to_str())
         .and_then(|s| s.strip_prefix(RESTART));
     let identity = forward::Identity::current(&crate::shortcut::launcher_path(app)?)?;
+    #[cfg(windows)]
+    let mut plugin_mutex = None;
+    let mut profile_lock = None;
     let owner = register(&dir, restart, |primary| {
+        // Never register the forwarding plugin for a profile request: an
+        // older owner may use the plugin without holding our owner lock.
+        if let Route::Profile(lock) = route(&dir, primary, args.profile.is_some())? {
+            #[cfg(windows)]
+            {
+                plugin_mutex = Some(reserve_plugin_mutex(&app.config().identifier)?);
+            }
+            profile_lock = Some(lock);
+            return Ok(());
+        }
         // Keep the sender's payload live until the plugin finishes forwarding.
-        let _payload = if !primary && arg.as_deref() == Some(quick_play::ARG.as_ref()) {
+        let _payload = if !primary && args.play {
             Some(identity.publish(&dir)?)
         } else {
             None
@@ -211,14 +289,27 @@ pub fn enter(app: &AppHandle) -> Result<()> {
         app.plugin(tauri_plugin_single_instance::init(
             move |app, args, _cwd| {
                 let app = app.clone();
-                let play = args.get(1).is_some_and(|a| a == quick_play::ARG);
+                let args = match crate::launch_profile::Args::parse(args.iter().skip(1)) {
+                    Ok(args) => args,
+                    Err(error) => {
+                        quick_play::forward_error(&app, format!("Invalid profile arguments: {error:#}"));
+                        return;
+                    }
+
+                };
                 // Capture the request synchronously, before the sender exits.
-                let same = !play || identity.accepts(&ipc);
-                async_runtime::spawn_blocking(move || quick_play::forward(&app, play, same));
+                let same = !args.play || identity.accepts(&ipc);
+                async_runtime::spawn_blocking(move || quick_play::forward(&app, args.play, same, args.profile));
             },
         ))?;
         Ok(())
     })?;
+    let mut owner = owner;
+    owner._profile = profile_lock;
+    #[cfg(windows)]
+    {
+        owner._plugin_mutex = plugin_mutex;
+    }
     app.manage(owner);
     Ok(())
 }
@@ -256,6 +347,78 @@ pub fn restart(app: &AppHandle, exe: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn profile_requests_are_rejected_before_forwarding_to_an_existing_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let _owner = register(dir.path(), None, |primary| {
+            assert!(matches!(route(dir.path(), primary, true)?, Route::Profile(_)));
+            Ok(())
+        }).unwrap();
+        let mut forwarded = false;
+        let result = register(dir.path(), None, |primary| {
+            route(dir.path(), primary, true)?;
+            forwarded = true;
+            Ok(())
+        });
+        assert!(result.err().unwrap().to_string().contains("already running"));
+        assert!(!forwarded);
+    }
+
+    #[test]
+    fn ordinary_requests_fail_visibly_only_while_a_profile_owner_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let enter = |has_profile: bool, forwarded: &mut bool, held: &mut Option<Held>| {
+            register(dir.path(), None, |primary| {
+                if let Route::Profile(lock) = route(dir.path(), primary, has_profile)? {
+                    *held = Some(lock);
+                    return Ok(());
+                }
+                *forwarded = true;
+                Ok(())
+            })
+        };
+        let (mut forwarded, mut held) = (false, None);
+        let owner = enter(true, &mut forwarded, &mut held).unwrap();
+        let error = enter(false, &mut forwarded, &mut None).err().unwrap().to_string();
+        assert!(error.contains("profile shortcut"), "{error}");
+        assert!(!forwarded);
+        // An owner without the profile lock (an older launcher, or after the
+        // profile game ended) gets ordinary forwarding, not a false error.
+        drop(held.take());
+        let error = enter(false, &mut forwarded, &mut None).err().unwrap().to_string();
+        assert!(forwarded && error.contains("Open its existing window"), "{error}");
+        drop(owner);
+        forwarded = false;
+        let owner = enter(false, &mut forwarded, &mut None).unwrap();
+        assert!(forwarded);
+        drop(owner);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_request_reserves_the_legacy_plugin_mutex_until_exit() {
+        let id = format!(
+            "vodka-profile-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let legacy = reserve_plugin_mutex(&id).unwrap();
+        assert!(reserve_plugin_mutex(&id).unwrap_err().to_string().contains("already running"));
+        let dir = tempfile::tempdir().unwrap();
+        let result = register(dir.path(), None, |primary| {
+            if let Route::Profile(_lock) = route(dir.path(), primary, true)? {
+                let _guard = reserve_plugin_mutex(&id)?;
+            }
+            Ok(())
+        });
+        assert!(result.err().unwrap().to_string().contains("already running"));
+        drop(legacy);
+        let profile = reserve_plugin_mutex(&id).unwrap();
+        assert!(reserve_plugin_mutex(&id).is_err());
+        drop(profile);
+        assert!(reserve_plugin_mutex(&id).is_ok());
+    }
 
     #[test]
     fn automatic_probe_skips_busy_install_and_holds_lock_for_the_whole_command() {

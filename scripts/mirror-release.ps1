@@ -7,7 +7,8 @@ Copies this fork's GitHub branches, tags and releases to the mirror on git.gtahu
    rewrote is overwritten.
 2. For each published GitHub release (drafts are skipped), creates or updates the release of the
    same tag on the mirror (title, notes, pre-release flag) and uploads every asset the mirror
-   does not have yet with the same name and size. Releases are copied oldest first, so the
+   does not have yet with the same name and size, or has from before GitHub's last change to
+   it (a file replaced with one of the same size). Releases are copied oldest first, so the
    mirror's "latest" release matches GitHub's. An asset past the mirror's upload limit (100 MB) is
    linked from the notes instead.
 
@@ -134,6 +135,31 @@ function Send-Asset {
     if ($LASTEXITCODE -ne 0) { throw "Uploading $name failed: $out" }
 }
 
+# A time stamp as JSON gave it: a string under Windows PowerShell 5.1, a [datetime] (with
+# its Kind) under PowerShell 7, whose ConvertFrom-Json and Invoke-RestMethod convert ISO 8601
+# strings. Never through [string], which drops the zone. $null when it is not one.
+function ConvertTo-Stamp {
+    param($Value)
+    if ($Value -is [datetimeoffset]) { return $Value }
+    if ($Value -is [datetime]) { return [datetimeoffset]$Value }
+    $parsed = [datetimeoffset]::MinValue
+    $styles = [Globalization.DateTimeStyles]::AssumeUniversal
+    if ($Value -is [string] -and [datetimeoffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) {
+        return $parsed
+    }
+    return $null
+}
+
+# Whether GitHub's time stamp is later than the mirror's; one missing on either side counts
+# as later, so the file is uploaded again.
+function Test-Newer {
+    param($GitHub, $Mirror)
+    $g = ConvertTo-Stamp $GitHub
+    $m = ConvertTo-Stamp $Mirror
+    if ($null -eq $g -or $null -eq $m) { return $true }
+    return $g -gt $m
+}
+
 function Copy-Release {
     param([string]$TagName, [string]$Scratch)
     $gh = Invoke-Native gh @('release', 'view', $TagName, '-R', $GitHubRepo, '--json', 'tagName,name,body,isDraft,isPrerelease,assets') | Out-String | ConvertFrom-Json
@@ -169,7 +195,10 @@ function Copy-Release {
             continue
         }
         $existing = $have[$asset.name]
-        if ($existing -and [int64]$existing.size -eq [int64]$asset.size) { continue }
+        # Kept when it has the size and was uploaded after GitHub's last change: a file
+        # replaced on GitHub with one of the same size (a checksum list) is uploaded again.
+        if ($existing -and [int64]$existing.size -eq [int64]$asset.size -and
+            -not (Test-Newer $asset.updatedAt $existing.created_at)) { continue }
         if ($existing) {
             Invoke-Mirror DELETE "/releases/$($mirror.id)/assets/$($existing.id)" | Out-Null
         }
