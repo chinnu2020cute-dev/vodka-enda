@@ -182,7 +182,7 @@ const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport recor
 /// AMD's swap chain, made at startup, shows and paces only what AMD's
 /// runtime generates; the layer's own frames need the plain one
 /// ([`mvfg_named`]).
-const AMD_SWAP_CHAIN: &str = "AMD's FSR swap chain was made at startup; restart the game with MVFG chosen";
+const AMD_SWAP_CHAIN: &str = "AMD's FSR swap chain was made at startup; restart the game with MVFG chosen and LARP_FSR_FG_PROXY not set to 1";
 
 /// `generator` can show its frames on this run's swap chain.
 fn shows(generator: Generator, amd_swap_chain: bool) -> bool {

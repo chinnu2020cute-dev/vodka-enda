@@ -52,7 +52,13 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 80] = [
+const RUNTIME_ONLY: [&str; 84] = [
+    // Which mips are streamed, the title's own order of work, which generator there is and the
+    // pages of the title's memory.
+    "LARP_MIP_REPAIR",
+    "LARP_WATER_DISTURBER_ORDER",
+    "LARP_MVFG_OFF",
+    "LARP_GUEST_LARGE_PAGES",
     // The wait after ray-tracing structure builds (`crate::rt`): recording only.
     "LARP_RT_SCOPED_BARRIERS",
     // Structure copy waits (`crate::barriers::rtas_copy_barrier`): recording only.
