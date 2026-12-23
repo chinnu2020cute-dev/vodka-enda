@@ -56,6 +56,8 @@ pub enum Target {
     FsrVersion,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// Raw reflections for Ray Reconstruction (`larp_gpu::rr::raw`): 0 off, 1 on.
+    RawReflections,
     /// Neural rendering on FSR's or XeSS's output (`larp_gpu::nr`): 0 off, 1 on.
     NeuralRendering,
     /// Its network's size as a part of the output's: 0.5 to 1.
@@ -148,6 +150,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
+            Target::RawReflections => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::NeuralReuse => Some("off"),
@@ -198,6 +201,7 @@ impl Target {
             | Target::Sharpener
             | Target::FsrVersion
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NeuralReuse
@@ -714,6 +718,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "raw_reflections",
+        page: Page::Picture,
+        label: "Raw ray reflections",
+        about: "Experimental. Gives Ray Reconstruction the reflections as traced, in place of the title's denoised ones. Needs an NVIDIA RTX card with DLSS and Ray Reconstruction on. Restart after turning this or Ray Reconstruction on or off: raw reflections are noisy without it.",
+        target: Target::RawReflections,
+        choices: SWITCH,
+        when: When::Start("the title's code and shaders are changed for it once, before it runs"),
+        env: Some("LARP_RR_RAW"),
     },
     Setting {
         key: "neural_rendering",
@@ -1408,6 +1422,20 @@ mod tests {
             assert!(s.choices.iter().map(|c| c.text).eq(choices.iter().copied()), "{key}");
             assert!(!s.target.in_block(), "{key}");
         }
+    }
+
+    #[test]
+    fn raw_reflections_are_off_and_wait_for_the_next_start() {
+        let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap_or_else(|| panic!("no {key}"));
+        assert_eq!(at("raw_reflections"), at("ray_reconstruction") + 1);
+        let s = &SETTINGS[at("raw_reflections")];
+        assert_eq!((s.page, s.env), (Page::Picture, Some("LARP_RR_RAW")));
+        assert_eq!(s.choices, SWITCH);
+        assert_eq!(s.target.layer_default(), Some("off"));
+        // The title's code and shaders are changed for it before the title runs.
+        assert!(matches!(s.when, When::Start(_)));
+        assert!(!s.target.in_block() && !s.at_launch() && !s.ini_only());
+        assert!(s.label.len() < 32 && s.about.starts_with("Experimental"));
     }
 
     #[test]

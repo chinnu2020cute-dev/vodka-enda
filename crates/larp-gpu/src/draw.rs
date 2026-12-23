@@ -4948,6 +4948,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        if crate::rr::raw::armed() && x != 0 && y != 0 && z != 0 {
+            self.raw_reflections(list, p, None);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5845,6 +5848,50 @@ impl State {
         match view {
             View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
             _ => None,
+        }
+    }
+
+    /// Raw reflections for Ray Reconstruction ([`crate::rr::raw`]): after a dispatch of `p`.
+    /// `gate`: where an indirect one's count is on the host.
+    fn raw_reflections(&mut self, list: &HostList, p: &HostPipeline, gate: Option<u64>) {
+        struct Dispatched<'a>(&'a mut State, &'a HostList);
+        impl Dispatched<'_> {
+            fn at(&self, (slot, dword): crate::rr::raw::Slot) -> Option<View> {
+                let Some(&Root::Table(table)) = self.0.roots_ref(true).get(usize::from(slot)) else {
+                    return None;
+                };
+                crate::descriptor::view(table + u64::from(dword) * 4)
+            }
+        }
+        impl crate::rr::raw::Bound for Dispatched<'_> {
+            fn view(&self, slot: crate::rr::raw::Slot) -> Option<View> {
+                let view = self.at(slot)?;
+                Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
+            }
+            fn buffer(&mut self, slot: crate::rr::raw::Slot, bytes: u64) -> Option<u64> {
+                let (address, len, asker, who) = match self.at(slot)? {
+                    View::Constant(address, size) => (address, u64::from(size), Asker::Constants, Who::TableCbv),
+                    view => {
+                        let (address, len) = crate::descriptor::host::buffer_range(&view)?;
+                        (address, len, Asker::RootSrv, Who::TableSrv)
+                    }
+                };
+                if len < bytes || !address.is_multiple_of(4) {
+                    return None;
+                }
+                let shadow = self.0.memo.find(address, bytes, asker)?;
+                if shadow.left(address) < bytes {
+                    return None;
+                }
+                shadow.refresh(self.1, address, bytes, Ask::sized(who, bytes));
+                Some(shadow.gpu(address))
+            }
+        }
+        let Some(role) = p.stages.first().and_then(|s| crate::rr::raw::role(&s.shader.hash)) else {
+            return;
+        };
+        if crate::rr::raw::dispatched(list, role, gate, &mut Dispatched(self, list)) {
+            self.after_foreign(list);
         }
     }
 
@@ -8051,6 +8098,9 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            if crate::rr::raw::armed() {
+                self.raw_reflections(list, p, counter.as_ref().map(|(s, at)| s.gpu(*at)));
+            }
         } else {
             inc_drawn();
         }

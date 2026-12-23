@@ -20,6 +20,7 @@ pub mod native_actions;
 pub mod population;
 mod registry;
 pub mod rainrange;
+pub mod rr_raw;
 pub mod runtime;
 pub mod settings;
 pub mod vehicle;

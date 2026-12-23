@@ -427,7 +427,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::NeuralRendering | Target::ScreenEffect(_) | Target::Hdr | Target::RainFix => {
+        Target::RayReconstruction | Target::RawReflections | Target::NeuralRendering | Target::ScreenEffect(_)
+        | Target::Hdr | Target::RainFix => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -485,6 +486,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::FsrVersion => larp_gpu::fsr::ask_version(value.map(|v| if v >= 4.0 { 4 } else { 3 })),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
+        Target::RawReflections => larp_gpu::rr::raw::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::nr::ask(value.is_some_and(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::nr::ask_scale(value.unwrap_or(1.0)),
         Target::NeuralReuse => larp_gpu::nr::ask_reuse(value.unwrap_or(0.0) as u32),
@@ -559,6 +561,7 @@ fn ours_status(def: &Setting) -> String {
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::FsrVersion => larp_gpu::fsr::version_status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
+        Target::RawReflections => larp_gpu::rr::raw::status(),
         Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralReuse | Target::NeuralLook(_) => {
             larp_gpu::nr::status()
         }
@@ -601,6 +604,7 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// Reads only the shader-affecting settings, without creating or changing files,
 /// menu state, or display/upscaler configuration. Missing files use gameplay's
 /// defaults and the same environment precedence; malformed files remain errors.
+/// Not raw reflections: whether they run is only settled when the title starts.
 /// Returns whether an existing settings file was read.
 pub fn prepare_shaders(path: Option<&std::path::Path>) -> std::io::Result<bool> {
     let (text, found) = preparation_text(path)?;
@@ -942,6 +946,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpener
             | Target::FsrVersion
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NeuralReuse
@@ -993,6 +998,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpener
             | Target::FsrVersion
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NeuralReuse
@@ -2042,6 +2048,48 @@ mod tests {
         assert!(!larp_gpu::nr::asked());
         let def = SETTINGS.iter().find(|d| d.target == Target::NeuralRendering).unwrap();
         assert_eq!(ours_status(def), "");
+    }
+
+    #[test]
+    fn raw_reflections_are_off_until_the_file_or_their_variable_asks() {
+        const CHILD: &str = "VODKA_TEST_RAW_REFLECTIONS_CHILD";
+        const VARIABLE: &str = "LARP_RR_RAW";
+        // The layer reads the variable once: a process for each value.
+        if std::env::var_os(CHILD).is_none() {
+            for value in [None, Some("0"), Some("1")] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "settings::tests::raw_reflections_are_off_until_the_file_or_their_variable_asks"])
+                    .env(CHILD, "1")
+                    .env_remove(VARIABLE)
+                    .envs(value.map(|v| (VARIABLE, v)))
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&output.stdout);
+                assert!(said.contains("running 1 test") && output.status.success(), "{value:?}: {said}");
+            }
+            return;
+        }
+        let variable = std::env::var(VARIABLE).ok().map(|v| v == "1");
+        let def = SETTINGS.iter().find(|d| d.key == "raw_reflections").expect("no raw_reflections");
+        // As [`load`] gives it to the layer.
+        let start = |text: &str| {
+            let opts = read_options(&file::File::parse(text), true, env).unwrap();
+            let opt = opts.iter().find(|o| o.def.key == def.key).unwrap();
+            apply_ours(def, opt.written());
+            larp_gpu::rr::raw::asked()
+        };
+        assert!(file::default_text().contains("raw_reflections = default\n"));
+        assert_eq!(start(&file::default_text()), variable.unwrap_or(false));
+        // The variable wins over the file.
+        assert_eq!(start("raw_reflections = off"), variable.unwrap_or(false));
+        assert_eq!(start("raw_reflections = on"), variable.unwrap_or(true));
+        // On where it cannot run (a test sets up no card), its status gives the reason.
+        ours(def.target, Some(1.0));
+        let why = larp_gpu::rr::raw::unavailable().unwrap();
+        assert_eq!(ours_status(def), format!("Off: {why}."));
+        // Unset, the variable is the layer's to read.
+        ours(def.target, None);
+        assert_eq!(larp_gpu::rr::raw::asked(), variable.unwrap_or(false));
     }
 
     #[test]

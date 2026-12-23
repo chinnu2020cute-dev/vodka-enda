@@ -439,6 +439,44 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
   }
 })
 
+test('raw reflections show a localized reason where they cannot run and their restart advice where they can', async () => {
+  const raw = { key: 'raw_reflections', label: settingCopy.raw_reflections.label, choices: ['off', 'on'] }
+  assert.equal(upscalingTabFields[upscalingTabFields.indexOf('ray_reconstruction') + 1], raw.key)
+  const names = ['renderTitleSettingRow', 'getFieldDimState', 'formatChoiceLabel']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  let nvidia, values
+  const value = key => values[key] ?? 'default'
+  const state = {
+    config: { launch: {} }, isNvidiaGpu: () => nvidia, settingValue: value, displayChoice: value,
+    isTitleModified: () => false, percentageKeys: new Set(),
+    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, hdrSliderFields, neuralSliderFields, TITLE_CASE: {}, icons: {},
+    t, esc, tx: (...args) => esc(t(...args)), renderSwitch,
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const about = t(friendlyDescriptions.raw_reflections)
+    assert.notEqual(about, friendlyDescriptions.raw_reflections, code)
+    assert.notEqual(t(raw.label), raw.label, code)
+    for (const [rtx, saved, reason] of [
+      [false, { ray_reconstruction: 'on' }, t('DLSS needs an RTX card. FSR works on most GPUs.')],
+      [true, { ray_reconstruction: 'on', upscaler: 'fsr' }, t('Only when Upscaler is set to DLSS or Auto.')],
+      [true, {}, t('Turn on {0} first.', t('Ray Reconstruction'))],
+      [true, { ray_reconstruction: 'on' }, undefined],
+    ]) {
+      nvidia = rtx
+      for (const on of [false, true]) {
+        values = on ? { ...saved, raw_reflections: 'on' } : saved
+        const row = state.renderTitleSettingRow(raw)
+        assert.ok(row.includes(esc(t(raw.label))) && row.includes(esc(reason ?? about)), code)
+        const input = row.match(/<input[^>]* data-title-switch="raw_reflections"[^>]*>/)[0]
+        assert.equal(input.endsWith(' disabled>'), reason !== undefined, code)
+        assert.equal(input.includes(' checked'), on, code)
+      }
+    }
+  }
+})
+
 test('the shared shell keeps preparation results and cancellation available during setup', () => {
   const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'launchNotices')
   const state = { tx: esc, icons: {}, updateMenu: () => '' }
