@@ -23,6 +23,7 @@ pub mod rainrange;
 pub mod runtime;
 pub mod settings;
 pub mod vehicle;
+pub mod water_order;
 pub mod world;
 
 pub use host::HostPolicy;
