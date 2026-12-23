@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Ring-shaped shadows around car headlights**: the depth bias of shadows drawn to the title's 16-bit depth is scaled to the 24-bit depth the PC uses. `LARP_D16_BIAS=0` turns it off. Ported from Beer by way of larp-more-better v0.8.1 (GPL-3.0).
 - **Ultrawide off with Auto resolution**: stop Auto from selecting an ultrawide output and enabling any-resolution patches despite the toggle being off. Ultrawide on still uses the monitor's resolution; explicit resolutions and 16:10 display support are unchanged. The launcher's output preview and VRAM estimate follow the same selection.
 - **`LARP_MESH_LINK`**: changing the switch no longer reuses pipelines recorded with its previous value; the next start checks them again.
 
