@@ -390,6 +390,26 @@ mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
 
     #[test]
+    fn padding_extension_protects_the_next_stripe_until_its_copy_lands() {
+        let marks = Marks::new(3 * SPAN);
+        marks.sent(std::iter::once((0, (3 * SPAN) as u64)), 1);
+        let start = SPAN - 4097;
+        marks.queued(start, SPAN);
+        let mut len = 4097;
+        let off = super::super::extend_staged(start as u64, &mut len, 4112, start as u64 + 1, 4097, |lo, hi| {
+            assert_eq!((lo, hi), (SPAN, SPAN + 1));
+            marks.queued(lo, hi);
+        });
+        assert_eq!(off, Some(1));
+        assert_eq!(len, 4098);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 1, 2), Verdict::CopyPending);
+        assert_eq!(marks.check(2 * SPAN, 2 * SPAN + 1, 1, 2), Verdict::InPlace);
+        marks.sent(std::iter::once((start as u64, len)), 3);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 2, 3), Verdict::CopyPending);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 3, 3), Verdict::InPlace);
+    }
+
+    #[test]
     fn a_pending_copy_keeps_the_stripe_queued() {
         // Copy cut by submission 10; 9 finished: not yet run.
         assert!(!may_write(10, 0, 9, 9));
