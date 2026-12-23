@@ -35,6 +35,7 @@ const TITLE_CASE: Values = {
   dlss: 'DLSS',
   fsr: 'FSR',
   xess: 'XeSS',
+  mvfg: 'MVFG',
   rcas: 'RCAS',
   cas: 'CAS',
   nis: 'NIS',
@@ -143,13 +144,13 @@ function selectedRuntimes() {
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   // XeSS generates 2×–4×, and an experimental 6×, on every card (this core unlocks libxess_fg 1.3.1.78 off
-  // Intel Arc). DLSS stops at 4×, FSR at 2×.
+  // Intel Arc). MVFG, the core's own, does too. DLSS stops at 4×, FSR at 2×.
   const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
   const fsrReason = 'FSR Frame Generation supports 2× only.'
-  const xessReason = '6× frame generation (experimental) needs Intel XeSS.'
+  const xessReason = '6× frame generation (experimental) needs Intel XeSS or MVFG.'
   return segmentedTitleControls.frame_generation.map(opt => {
     if (fsrOnly2x && ['3x', '4x', '6x'].includes(opt.value)) return { ...opt, disabled: true, title: fsrReason }
-    if (gen !== 'xess' && opt.value === '6x') return { ...opt, disabled: true, title: xessReason }
+    if (!['xess', 'mvfg'].includes(gen) && opt.value === '6x') return { ...opt, disabled: true, title: xessReason }
     return opt
   })
 }
@@ -359,7 +360,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'useMfgUnlocker') {
     if (unlockerRelevant()) return { disabled: false }
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
-    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
+    if (['fsr', 'xess', 'mvfg'].includes(gen)) return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
     return { disabled: true }
   }
   if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') {

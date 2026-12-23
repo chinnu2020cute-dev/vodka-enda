@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **MVFG frame generation (experimental)**: a new frame generator of the layer's own, 2x to 6x on any card with no extra files. Choose it as the frame generator in the launcher or F10 (`LARP_FRAME_GENERATOR=mvfg`); the default generator is unchanged. On AMD cards, start the game with it chosen: AMD's swap chain, which FSR uses, is made at startup. Ported from larp-more-better v0.8.1 (GPL-3.0).
 - **Foam and ripples flickering on small water bodies**: the game's water disturbers stay in the frame they were made for. Game version 1.0.2.1 only; `LARP_WATER_DISTURBER_ORDER=0` turns it off. Ported from larp-more-better v0.8.0 (GPL-3.0), reported by Phantom.
 - **Textures left broken or blurry by streaming**: a finer level set that arrives incomplete no longer replaces the complete texture shown, and a read of the whole image fills in what is missing. `LARP_MIP_REPAIR=0` turns it off. Ported from Vodka #4020 by way of larp-more-better v0.8.1 (GPL-3.0).
 - **Ring-shaped shadows around car headlights**: the depth bias of shadows drawn to the title's 16-bit depth is scaled to the 24-bit depth the PC uses. `LARP_D16_BIAS=0` turns it off. Ported from Beer by way of larp-more-better v0.8.1 (GPL-3.0).

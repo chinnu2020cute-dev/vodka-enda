@@ -1,11 +1,12 @@
-//! Frame generation between the title's presented frames, by one of two
+//! Frame generation between the title's presented frames, by one of three
 //! generators: NVIDIA's DLSS frame generation, through NVIDIA Streamline
-//! ([`crate::streamline`]), or AMD's FSR frame generation
-//! ([`crate::fsrfg`]). How many frames are generated to each of
-//! the title's (none, or one, two or three: 2x to 4x) and by which
+//! ([`crate::streamline`]), AMD's FSR frame generation ([`crate::fsrfg`]),
+//! or the layer's own ([`crate::mvfg`], only where it is named: up to five
+//! frames, shown as FSR's are without AMD's swap chain). How many frames are generated to each of
+//! the title's (none, or one, two, three or five: 2x to 6x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to three, FSR one, MVFG five); off until
 //! asked. Unless one is named, DLSS generates where Streamline is loaded
 //! and offers it, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -99,7 +100,7 @@ use crate::object::This;
 /// The most frames generated to one of the title's (a 4x rate).
 const MOST_GENERATED: u32 = 3;
 /// The most frames XeSS can be asked for (an experimental 6x rate, by
-/// [`crate::xeunlock`]); DLSS and FSR stay held to [`MOST_GENERATED`].
+/// [`crate::xeunlock`]), as MVFG can; DLSS stays held to [`MOST_GENERATED`].
 const XESS_MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
@@ -132,10 +133,12 @@ pub enum Generator {
     Dlss,
     /// AMD's, through its FidelityFX runtime ([`crate::fsrfg`]).
     Fsr,
+    /// The layer's own, from the title's motion vectors ([`crate::mvfg`]).
+    Mvfg,
 }
 
 impl Generator {
-    const BOTH: [Generator; 2] = [Generator::Dlss, Generator::Fsr];
+    const ALL: [Generator; 3] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg];
 
     fn index(self) -> usize {
         self as usize
@@ -145,6 +148,7 @@ impl Generator {
         match self {
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
+            Generator::Mvfg => "MVFG",
         }
     }
 }
@@ -153,12 +157,12 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 XeSS,
-/// 0 the default.
+/// 4 MVFG, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
-static OFFERED: [OnceLock<Result<u32, String>>; 2] = [OnceLock::new(), OnceLock::new()];
+static OFFERED: [OnceLock<Result<u32, String>>; 3] = [const { OnceLock::new() }; 3];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -166,7 +170,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
+static GAVE_UP: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -175,9 +179,26 @@ const NO_UPSCALER: &str =
 
 const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport records): no camera";
 
+/// AMD's swap chain, made at startup, shows and paces only what AMD's
+/// runtime generates; the layer's own frames need the plain one
+/// ([`mvfg_named`]).
+const AMD_SWAP_CHAIN: &str = "AMD's FSR swap chain was made at startup; restart the game with MVFG chosen";
+
+/// `generator` can show its frames on this run's swap chain.
+fn shows(generator: Generator, amd_swap_chain: bool) -> bool {
+    generator != Generator::Mvfg || !amd_swap_chain
+}
+
+/// MVFG is the generator named: the swap chain made at startup is then not
+/// AMD's ([`crate::fsrfg::proxy_asked`]).
+pub(crate) fn mvfg_named() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 4
+}
+
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
-    GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
+    shows(generator, crate::fsrfg::proxy())
+        && GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
 }
 
 /// The most frames `generator` can generate to one of the title's, or why
@@ -185,6 +206,9 @@ fn can(generator: Generator) -> bool {
 fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
+    }
+    if !shows(generator, crate::fsrfg::proxy()) {
+        return Err(AMD_SWAP_CHAIN.to_owned());
     }
     OFFERED[generator.index()]
         .get()
@@ -219,11 +243,11 @@ fn most_now(generator: Generator, offered: u32) -> u32 {
 
 /// For DLSS the more of `offered` and `said` (what Streamline has said,
 /// 0 not yet), held to [`MOST_GENERATED`]: a later lower report never takes
-/// back an offered multiplier. For FSR `offered`.
+/// back an offered multiplier. For the others `offered`.
 fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
     match generator {
         Generator::Dlss => offered.max(said).min(MOST_GENERATED),
-        Generator::Fsr => offered,
+        Generator::Fsr | Generator::Mvfg => offered,
     }
 }
 
@@ -233,13 +257,14 @@ fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
+        4 => Generator::Mvfg,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1, MVFG 5); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
@@ -259,18 +284,18 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    // Up to XeSS's most; DLSS and FSR are held to MOST_GENERATED by wanted().
+    // Up to XeSS's and MVFG's most; wanted() holds each generator to its own.
     ASKED.store(count.min(XESS_MOST_GENERATED), Relaxed);
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, see
+/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS, 4 MVFG; `None`: the default, see
 /// [`auto_generator`]), from any thread at any time; taken at the title's
 /// next present (XeSS is picked up at startup by [`crate::xefg`]).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=3)) => n,
+            Some(n @ (1..=4)) => n,
             _ => auto_generator(),
         },
         Relaxed,
@@ -359,7 +384,7 @@ pub fn status() -> String {
     // The layer's upscaler, whose dispatch gives the inputs: as the title
     // was last told, without fixing what it is told first.
     if !crate::dlss::on() {
-        return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
+        return "Needs the layer's upscaler (DLSS, FSR or XeSS) on.".to_owned();
     }
     let count = asked.min(most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
@@ -368,6 +393,7 @@ pub fn status() -> String {
         match generator {
             Generator::Dlss => format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1),
             Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
+            Generator::Mvfg => format!("MVFG, the layer's own, generates {count} to each frame ({}x).", count + 1),
         }
     };
     if asked > most {
@@ -390,7 +416,7 @@ fn fsr_version() -> String {
 /// startup, unlike [`generated_each`], which stays 0 until the first
 /// present that generates (menus, loading) and so changes mid-run.
 pub fn asked_each() -> u32 {
-    if ASKED_GENERATOR.load(Relaxed) == 3 { asked() } else { asked().min(MOST_GENERATED) }
+    if matches!(ASKED_GENERATOR.load(Relaxed), 3 | 4) { asked() } else { asked().min(MOST_GENERATED) }
 }
 
 /// What was asked for.
@@ -454,7 +480,7 @@ pub fn generated_each() -> u32 {
 
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
-    Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
+    Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -488,11 +514,12 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 /// each generator's answer, and what frame generation starts with.
 pub fn prepare() -> Vec<String> {
     let mut lines = Vec::new();
-    for generator in Generator::BOTH {
+    for generator in Generator::ALL {
         let found = OFFERED[generator.index()]
             .get_or_init(|| match generator {
                 Generator::Dlss => available_dlss(),
                 Generator::Fsr => available_fsr(),
+                Generator::Mvfg => available_mvfg(),
             })
             .clone();
         let name = generator.name();
@@ -501,7 +528,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss => String::new(),
+                    Generator::Dlss | Generator::Mvfg => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -552,6 +579,16 @@ fn available_fsr() -> Result<u32, String> {
     }
     let _ = FSR_VERSIONS.set(versions);
     Ok(FSR_MOST)
+}
+
+/// The most frames MVFG generates to one of the title's, or why it is not
+/// there. It needs no runtime; its shaders are compiled at the first frame
+/// generated to.
+fn available_mvfg() -> Result<u32, String> {
+    if CAMERA_SOURCE.get().is_none() {
+        return Err(NO_CAMERA_HOOK.to_owned());
+    }
+    Ok(crate::mvfg::MOST)
 }
 
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
@@ -636,11 +673,11 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static GENERATED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static FAILED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 /// Presents of the title after a stall or hitch ([`crate::fgcadence`]).
@@ -1078,20 +1115,27 @@ struct Pictures {
     over_for: Vec<(u64, u32, i32)>,
 }
 
-/// What FSR's context is made for: one is made again when any of it
-/// changes.
+/// What a generator's context is made for: one is made again when any of
+/// it changes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Made {
+    generator: Generator,
     /// The pictures' width, height and format.
     picture: (u32, u32, i32),
     render: [u32; 2],
-    /// FSR's creation flags ([`crate::fsrfg::flags`]).
+    /// FSR's creation flags ([`crate::fsrfg::flags`]); 0 for MVFG.
     flags: u32,
 }
 
-/// FSR's context, AMD's runtime's, and what it was made for.
+/// A generator's context: AMD's runtime's, or the layer's own.
+enum Of {
+    Fsr(crate::fsrfg::Context),
+    Mvfg(crate::mvfg::Context),
+}
+
+/// A context and what it was made for.
 struct Feature {
-    context: crate::fsrfg::Context,
+    context: Of,
     made_for: Made,
 }
 
@@ -1273,8 +1317,8 @@ impl Presenting {
     }
 
     fn pause_fsr_proxy(&self) {
-        if let Some(feature) = &self.feature {
-            feature.context.pause_proxy();
+        if let Some(Feature { context: Of::Fsr(context), .. }) = self.feature.as_deref() {
+            context.pause_proxy();
         }
     }
 
@@ -1502,7 +1546,7 @@ impl Presenting {
             WAITING.notify_all();
             crate::host::fail(format_args!("device removed during frame pacing"));
         } else if !self.flip(Shown::Kept) {
-            FAILED[Generator::Fsr.index()].fetch_add(1, Relaxed);
+            FAILED[running().unwrap_or(Generator::Fsr).index()].fetch_add(1, Relaxed);
             self.anew = true;
             self.earlier = None;
         }
@@ -1630,20 +1674,26 @@ impl Presenting {
     }
 }
 
-/// Makes FSR's context for `made`.
+/// Makes the context `made` names.
 fn make_feature(made: Made) -> Option<Feature> {
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
-    // (What the context takes of the card is in no pool of the account:
-    // the system's figures around its making say it.)
+    // (What the context takes of the card is in no pool of the account
+    // with FSR: the system's figures around its making say it.)
     let memory = |when| {
         if let Some(host) = crate::host::host() {
             host.log_video_memory(when);
         }
     };
+    let (size, format) = ([picture.0, picture.1], DXGI_FORMAT(picture.2));
     memory("right before the frame generation feature is made");
-    let context = crate::fsrfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render, made.flags);
+    let context = match made.generator {
+        Generator::Mvfg => crate::mvfg::Context::make(size, format, render).map(Of::Mvfg),
+        // DLSS's is Streamline's: none is made here.
+        Generator::Fsr | Generator::Dlss => crate::fsrfg::Context::make(size, format, render, made.flags).map(Of::Fsr),
+    };
     memory("right after the frame generation feature is made");
+    let name = made.generator.name();
     let context = match context {
         Ok(context) => context,
         Err(why) => {
@@ -1651,20 +1701,26 @@ fn make_feature(made: Made) -> Option<Feature> {
                 picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
                 render = format_args!("{}x{}", render[0], render[1]),
                 flags = format_args!("{:#x}", made.flags),
-                "FSR frame generation: {why}; the title's frames are presented as they are"
+                "{name} frame generation: {why}; the title's frames are presented as they are"
             );
             return None;
         }
     };
     FEATURES.fetch_add(1, Relaxed);
-    *held(&FSR_RUNS) = Some(context.provider.clone());
+    let (version, card_memory) = match &context {
+        Of::Fsr(context) => {
+            *held(&FSR_RUNS) = Some(context.provider.clone());
+            (context.provider.as_str(), context.memory)
+        }
+        Of::Mvfg(context) => ("the layer's own", context.memory),
+    };
     tracing::info!(
         picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
         render = format_args!("{}x{}", render[0], render[1]),
         flags = format_args!("{:#x}", made.flags),
-        version = %context.provider,
-        card_memory_mb = context.memory / (1 << 20),
-        "FSR frame generation: context made"
+        version,
+        card_memory_mb = card_memory / (1 << 20),
+        "{name} frame generation: context made"
     );
     Some(Feature { context, made_for: made })
 }
@@ -1793,17 +1849,17 @@ pub(crate) fn present(
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
         {
-            // The layer's own generation (FSR's) goes off first.
+            // What the layer shows (FSR's, MVFG's) goes off first.
             let mut presenting = held(&PRESENTING);
-            if running() == Some(Generator::Fsr) {
-                switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
+            if let Some(shown_by_us @ (Generator::Fsr | Generator::Mvfg)) = running() {
+                switch(&mut presenting, host, swap_chain, (window, format), (shown_by_us, 0));
             } else {
                 drop_finished(&mut presenting);
             }
         }
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
-    // FSR, shown by the layer; Streamline's goes off first.
+    // FSR or MVFG, shown by the layer; Streamline's goes off first.
     if SL_EACH.load(Relaxed) != 0 {
         streamline_off();
     } else if crate::streamline::active() && let Some(side) = held(&SL_SIDE).as_mut() {
@@ -1815,13 +1871,14 @@ pub(crate) fn present(
         return false;
     }
     let _zone = larp_tracy::zone!("frame generation: present");
+    let before = running().unwrap_or(target.0);
     // Do not wait on a worker that has exited. Switching off drains a
     // pending original on the title thread while holding PRESENTING.
     if presenting.as_ref().is_some_and(|p| p.flip_queue.is_some())
         && !PACER.get().is_some_and(pacer_available)
     {
-        give_up(Generator::Fsr, format_args!("frame pacer has stopped"));
-        switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
+        give_up(before, format_args!("frame pacer has stopped"));
+        switch(&mut presenting, host, swap_chain, (window, format), (before, 0));
         return false;
     }
     // Bound the condition wait for a prepared original. The driver
@@ -1835,8 +1892,8 @@ pub(crate) fn present(
         if timeout.timed_out() {
             tracing::warn!("FSR pacing: overdue pair, draining on the title thread");
             if !PACER.get().is_some_and(pacer_available) {
-                give_up(Generator::Fsr, format_args!("frame pacer has stopped"));
-                switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
+                give_up(before, format_args!("frame pacer has stopped"));
+                switch(&mut presenting, host, swap_chain, (window, format), (before, 0));
                 return false;
             }
         }
@@ -1991,9 +2048,13 @@ pub(crate) fn present(
     let (display_size, rect) = crate::fsrfg::frame_geometry(size, amd_path.then_some(window), proxy_viewport);
     let picture = (display_size[0], display_size[1], format.0);
     let wanted = Made {
+        generator,
         picture,
         render: inputs.render,
-        flags: crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
+        flags: match generator {
+            Generator::Mvfg => 0,
+            _ => crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
+        },
     };
     if p.refused == Some(wanted) {
         return aside(p, failed);
@@ -2114,33 +2175,53 @@ pub(crate) fn present(
                     }
                     None
                 };
-                let [right, up, forward, position] = view.axes();
-                let frame = crate::fsrfg::Frame {
-                    swap_chain,
-                    depth: &inputs.copies.depth,
-                    vectors: &inputs.copies.vectors,
-                    picture: &pictures.kept,
-                    output: pictures.generated.first(),
-                    rect,
-                    format,
-                    render: inputs.render,
-                    jitter: inputs.jitter,
-                    vectors_scale: inputs.vectors_scale,
-                    planes: inputs.planes,
-                    fov: inputs.fov,
-                    frame_ms,
-                    reset,
-                    position,
-                    up,
-                    right,
-                    forward,
-                    hudless: if amd_path {
-                        proxy_hudless_copy
-                    } else {
-                        hudless.as_ref()
-                    },
-                };
-                failure = feature.context.generate(list, &frame).err();
+                match &feature.context {
+                    Of::Fsr(context) => {
+                        let [right, up, forward, position] = view.axes();
+                        let frame = crate::fsrfg::Frame {
+                            swap_chain,
+                            depth: &inputs.copies.depth,
+                            vectors: &inputs.copies.vectors,
+                            picture: &pictures.kept,
+                            output: pictures.generated.first(),
+                            rect,
+                            format,
+                            render: inputs.render,
+                            jitter: inputs.jitter,
+                            vectors_scale: inputs.vectors_scale,
+                            planes: inputs.planes,
+                            fov: inputs.fov,
+                            frame_ms,
+                            reset,
+                            position,
+                            up,
+                            right,
+                            forward,
+                            hudless: if amd_path {
+                                proxy_hudless_copy
+                            } else {
+                                hudless.as_ref()
+                            },
+                        };
+                        failure = context.generate(list, &frame).err();
+                    }
+                    Of::Mvfg(context) => {
+                        let frame = crate::mvfg::Frame {
+                            depth: &inputs.copies.depth,
+                            vectors: &inputs.copies.vectors,
+                            picture: &pictures.kept,
+                            outputs: &pictures.generated,
+                            size,
+                            format,
+                            render: inputs.vectors_size,
+                            vectors_scale: inputs.vectors_scale,
+                            planes: inputs.planes,
+                            depth_inverted: inputs.depth_inverted,
+                            reset,
+                        };
+                        failure = context.generate(list, &frame).err();
+                    }
+                }
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
@@ -2162,6 +2243,13 @@ pub(crate) fn present(
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // History copies MVFG made again: a list before this one may name them.
+    if let Some(Of::Mvfg(context)) = feature.as_deref().map(|f| &f.context) {
+        let replaced = context.take_replaced();
+        if !replaced.is_empty() {
+            p.retire(Box::new(replaced));
+        }
+    }
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2178,7 +2266,7 @@ pub(crate) fn present(
     }
     if feature.is_none() || failure.is_some() {
         if let Some(why) = failure {
-            static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+            static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
@@ -2233,9 +2321,9 @@ pub(crate) fn present(
     // Submit both copies before the game starts its next heavy frame.
     // Both copies are on DXGI's queue. Only the second flip is delayed,
     // independently of further rendering on the graphics queue.
-    if p.flip_queue.is_some() && each == 1 && generator == Generator::Fsr {
+    if p.flip_queue.is_some() && each == 1 {
         if !PACER.get().is_some_and(pacer_available) {
-            give_up(Generator::Fsr, format_args!("frame pacer has stopped"));
+            give_up(generator, format_args!("frame pacer has stopped"));
             return aside(p, failed);
         }
         if !p.show(host, Shown::Generated(0), None) {
@@ -3017,23 +3105,24 @@ pub(crate) fn report(frames: f64) {
     }
     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
-    let [dlss, fsr] = [Generator::Dlss, Generator::Fsr].map(|g| g.index());
+    let [dlss, fsr, mvfg] = Generator::ALL.map(|g| g.index());
     let (presented, title) = (take(&PRESENTED), take(&TITLE_FRAMES));
     tracing::debug!(
-        "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
+        "  frame generation {}: per second {:.1} frames generated by DLSS, {:.1} by FSR and {:.1} by MVFG, {:.1} presented by \
          it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
          for no submitted dispatch, {:.2} for no camera, {:.2} for a stall or hitch, {:.2} for a fast camera, \
          {:.2} read back at once, \
-         {:.2} failed with DLSS and \
-         {:.2} with FSR (generation, feature or list), {:.2} resets ({:.2} camera jumps), {:.2} of its own pictures shown late (the \
+         {:.2} failed with DLSS, \
+         {:.2} with FSR and {:.2} with MVFG (generation, feature or list), {:.2} resets ({:.2} camera jumps), {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
-         start {} FSR contexts made, {} input copy pairs",
+         start {} contexts made, {} input copy pairs",
         match (running(), generated_each()) {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
             _ => "off".to_owned(),
         },
         per_second(take(&GENERATED[dlss])),
         per_second(take(&GENERATED[fsr])),
+        per_second(take(&GENERATED[mvfg])),
         per_second(presented),
         per_second(title),
         take(&COPIED) / frames,
@@ -3044,6 +3133,7 @@ pub(crate) fn report(frames: f64) {
         take(&STEPPED_ASIDE) / frames,
         take(&FAILED[dlss]) / frames,
         take(&FAILED[fsr]) / frames,
+        take(&FAILED[mvfg]) / frames,
         take(&RESETS) / frames,
         take(&CUTS) / frames,
         take(&LATE) / frames,
@@ -3056,7 +3146,25 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, auto_generator_of, camera_cut, copy_slot};
+    use super::{Arc, COPY_SLOTS, CopySlot, Generator, auto_generator_of, camera_cut, copy_slot, most_for, shows};
+
+    #[test]
+    fn mvfg_keeps_its_own_most_and_never_shows_on_amds_swap_chain() {
+        assert_eq!(most_for(Generator::Mvfg, crate::mvfg::MOST, 3), 5, "6x, whatever Streamline said");
+        assert_eq!(most_for(Generator::Fsr, 1, 3), 1);
+        assert_eq!(most_for(Generator::Dlss, 1, 5), 3);
+        assert!(shows(Generator::Mvfg, false));
+        assert!(!shows(Generator::Mvfg, true));
+        assert!(shows(Generator::Fsr, true));
+        assert!(shows(Generator::Dlss, true));
+    }
+
+    #[test]
+    fn generators_index_their_own_slots() {
+        for (at, generator) in Generator::ALL.into_iter().enumerate() {
+            assert_eq!(generator.index(), at);
+        }
+    }
 
     #[test]
     fn auto_generator_is_xess_unless_dlss_frame_generation_can_run() {
