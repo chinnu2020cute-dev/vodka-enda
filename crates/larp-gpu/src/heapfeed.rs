@@ -301,6 +301,25 @@ fn staged_offset(at: u64, len: u64, room: u64, next: u64, bytes: u64) -> Option<
     (offset <= len && bytes <= room - offset).then_some(offset)
 }
 
+/// Extending into staging padding bypasses push_queued. Protect the new
+/// tail too, since its destination can be in the next 64 KiB stripe.
+fn extend_staged(
+    at: u64,
+    len: &mut u64,
+    room: u64,
+    next: u64,
+    bytes: u64,
+    mark: impl FnOnce(usize, usize),
+) -> Option<u64> {
+    let offset = staged_offset(at, *len, room, next, bytes)?;
+    let end = offset + bytes;
+    if end > *len {
+        mark((at + *len) as usize, (at + end) as usize);
+        *len = end;
+    }
+    Some(offset)
+}
+
 /// The card buffer and what it is of.
 struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
@@ -975,6 +994,11 @@ impl Feed {
     /// offset and card-buffer destination.
     fn push_queued(&mut self, piece: Piece, at: u64, len: u64) {
         let Piece { buffer, offset, data, arena } = piece;
+        // The destination may reach a new stripe even when the copy
+        // merges into the previous queue entry.
+        if self.direct != 0 {
+            direct::queued(at as usize, (at + len) as usize);
+        }
         let room = if arena.is_some() { len.next_multiple_of(16) } else { len };
         let seq = next_seq();
         let merged = merge_if_next(&mut self.queued, seq, |q| q.seq, |prev| {
@@ -995,9 +1019,6 @@ impl Feed {
         }
         let was_empty = self.queued.is_empty();
         self.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
-        if self.direct != 0 {
-            direct::queued(at as usize, (at + len) as usize);
-        }
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -1057,8 +1078,7 @@ impl Feed {
         let at = rel_from;
         let len = byte_len as u64;
         let extend = self.queued.last_mut().and_then(|last| {
-            let offset = staged_offset(last.at, last.len, last.room, at, len)?;
-            last.len = last.len.max(offset + len);
+            let offset = extend_staged(last.at, &mut last.len, last.room, at, len, direct::queued)?;
             Some((last.data + offset as usize) as *mut u8)
         });
         let data = if let Some(data) = extend {
