@@ -35,7 +35,7 @@ pub(crate) enum Window {
     /// It began a new window; what the last one held is dropped.
     Restarted,
     /// It closed the window.
-    Closed(Report),
+    Closed(Box<Report>),
 }
 
 impl Report {
@@ -191,7 +191,7 @@ impl Ledger {
         if index == count && now_ns - self.started_ns >= WINDOW_NS {
             let report = self.report(now_ns);
             self.restart(now_ns, count);
-            return Window::Closed(report);
+            return Window::Closed(Box::new(report));
         }
         if restarted { Window::Restarted } else { Window::Open }
     }
@@ -290,7 +290,7 @@ mod tests {
             for k in 1..=3u32 {
                 let now = at + i64::from(k) * 10 * MS + moved(k);
                 if let Window::Closed(r) = ledger.shown(generated(k, 3, 10 * MS), now) {
-                    reports.push(r);
+                    reports.push(*r);
                 }
             }
         }
