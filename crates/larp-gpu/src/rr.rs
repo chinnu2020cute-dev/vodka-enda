@@ -7,6 +7,7 @@
 //! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
 
 mod convert;
+pub mod raw;
 pub(crate) mod gbuffer;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
@@ -327,6 +328,31 @@ impl View {
     }
 }
 
+impl View {
+    /// From the camera frame generation reads, if it is one.
+    fn of_camera(camera: &crate::dlssfg::Camera) -> Option<View> {
+        let [right, up, back, position] = camera.matrix.map(|row| [row[0], row[1], row[2]]);
+        let axes = [right, up, back];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let square = (0..3).all(|i| (0..3).all(|j| (dot(axes[i], axes[j]) - f32::from(u8::from(i == j))).abs() < 1e-2));
+        let (fov, aspect) = (camera.fov_degrees.to_radians(), camera.aspect);
+        if !(square && position.iter().all(|p| p.is_finite()) && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+            return None;
+        }
+        let up_scale = 1.0 / (fov / 2.0).tan();
+        let mut view_to_world = [[0.0, 0.0, 0.0, 1.0]; 4];
+        let mut world_to_view = [[0.0; 4], [0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0]];
+        for (i, axis) in axes.into_iter().enumerate() {
+            view_to_world[i] = [axis[0], axis[1], axis[2], 0.0];
+            for j in 0..3 {
+                world_to_view[j][i] = axis[j];
+            }
+            world_to_view[3][i] = -dot(position, axis);
+        }
+        Some(View { world_to_view, view_to_world, position, scale: [up_scale / aspect, up_scale] })
+    }
+}
+
 pub(crate) fn note_view(words: &[u32]) {
     if let Some(view) = View::of_constants(words) {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -366,7 +392,12 @@ pub(crate) fn view() -> Option<View> {
     if camera_off() {
         return None;
     }
-    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    // Raw reflections skip the program [`note_view`] reads the camera from on most frames.
+    let mut v = if raw::armed() {
+        View::of_camera(&crate::dlssfg::camera()?)?
+    } else {
+        (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?
+    };
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
@@ -401,6 +432,7 @@ pub(crate) fn creation_failed() {
 
 pub(crate) fn release_guides() {
     convert::release_targets();
+    raw::release();
 }
 
 pub(crate) fn eval_failed(code: u32) {
@@ -640,6 +672,35 @@ mod tests {
     #[test]
     fn default_rr_preset_is_f() {
         assert_eq!(preset(), 6);
+    }
+
+    #[test]
+    fn the_viewport_camera_is_the_view_the_constants_give() {
+        // A quarter turn around Z.
+        let camera = crate::dlssfg::Camera {
+            matrix: [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [12.5, -34.25, 7.75, 1.0]],
+            near: 0.1,
+            far: 1000.0,
+            fov_degrees: 90.0,
+            aspect: 2.0,
+        };
+        let view = View::of_camera(&camera).unwrap();
+        // The same camera as the title's constants hold it.
+        let mut words = vec![0u32; 51];
+        for row in 0..4 {
+            for col in 0..4 {
+                words[row * 4 + col] = if row < 3 { view.world_to_view[row][col] } else { f32::from(u8::from(col == 3)) }.to_bits();
+                words[32 + row * 4 + col] = view.view_to_world[row][col].to_bits();
+            }
+        }
+        for (i, p) in [12.5f32, -34.25, 7.75].into_iter().enumerate() {
+            words[48 + i] = p.to_bits();
+        }
+        let of_constants = View::of_constants(&words).unwrap();
+        assert_eq!(view.world_to_view, of_constants.world_to_view);
+        assert_eq!(view.position, of_constants.position);
+        assert!((view.scale[0] - 0.5).abs() < 1e-6 && (view.scale[1] - 1.0).abs() < 1e-6);
+        assert_eq!(View::of_camera(&crate::dlssfg::Camera { matrix: [[0.0; 4]; 4], ..camera }), None);
     }
 
     #[test]

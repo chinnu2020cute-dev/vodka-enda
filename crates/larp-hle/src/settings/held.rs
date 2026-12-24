@@ -15,6 +15,9 @@
 //! | `tree_tessellation_enabled` | off unless set | flickering trees, heavy GPU load | set it `on` |
 //!
 //! `LARP_ULTRA_HOLDS=0` turns every hold off at once.
+//!
+//! While raw reflections run (`crate::rr_raw`), `reflection_quality` is held at Ultra, the level
+//! they are made for; turning them off is the only switch for that.
 
 use std::sync::OnceLock;
 
@@ -77,7 +80,15 @@ fn free() -> Free {
 /// The value to put for `key`, given what we wrote (`None`: nothing of
 /// ours) and the title's own; `None` leaves the block as it is.
 pub(super) fn value(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
+    if let Some(v) = for_raw_reflections(key, larp_gpu::rr::raw::armed()) {
+        say(key, "reflection_quality held at Ultra: raw ray reflections run at that level");
+        return Some(v);
+    }
     value_with(key, written, title, free())
+}
+
+fn for_raw_reflections(key: &str, armed: bool) -> Option<f64> {
+    (armed && key == "reflection_quality").then_some(3.0)
 }
 
 pub(super) fn value_with(
@@ -137,7 +148,7 @@ fn say(key: &str, why: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Free, value_with};
+    use super::{Free, for_raw_reflections, value_with};
 
     const HELD: Free = Free {
         sun: false,
@@ -186,6 +197,15 @@ mod tests {
         // Other settings pass.
         assert_eq!(v("shadow_quality", Some(3.0), Some(1.0)), Some(3.0));
         assert_eq!(v("shadow_quality", None, Some(1.0)), None);
+    }
+
+    #[test]
+    fn raw_reflections_hold_the_reflections_at_ultra_and_nothing_else() {
+        assert_eq!(for_raw_reflections("reflection_quality", true), Some(3.0));
+        assert_eq!(for_raw_reflections("reflection_quality", false), None);
+        assert_eq!(for_raw_reflections("water_quality", true), None);
+        let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == "reflection_quality").unwrap();
+        assert!(def.choices.iter().any(|c| c.text == "ultra" && c.value == 3.0));
     }
 
     #[test]

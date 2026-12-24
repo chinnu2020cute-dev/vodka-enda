@@ -14869,7 +14869,12 @@ pub(crate) fn swap_buffers() -> u32 {
 }
 
 fn buffers() -> u32 {
-    if !crate::xefg::on() && crate::streamline::active() {
+    // Streamline's two are for its own generator: MVFG's frames are presented by the layer, up
+    // to five to each of the title's, and need [`own_buffers`]'. As it is named when first
+    // asked: the count stays through a resize, whatever is picked later.
+    static MVFG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mvfg = *MVFG.get_or_init(crate::dlssfg::mvfg_named);
+    if !mvfg && !crate::xefg::on() && crate::streamline::active() {
         crate::streamline::buffers()
     } else {
         own_buffers()

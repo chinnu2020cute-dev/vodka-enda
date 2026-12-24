@@ -11,7 +11,7 @@ export type Group = [string, string[]]
 export const groups: Partial<Record<SettingsTab, Group[]>> = {
   graphics: [
     ['Preset', ['graphicsPreset', 'preset', 'console']],
-    ['Image quality', ['upscaler', 'fsr_version', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction']],
+    ['Image quality', ['upscaler', 'fsr_version', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction', 'raw_reflections']],
     ['Frame generation', ['frame_generation', 'frame_generator', 'useMfgUnlocker']],
     ['Input delay', ['reflex', 'anti_lag', 'frame_warp']],
     ['Detail', ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']],
@@ -66,6 +66,6 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
 // Only When::Start settings must wait for another launch. When::Reset
 // settings can also take effect when the game recreates its renderer.
 export const startOnly = new Set([
-  'resolution', 'hdr', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges',
+  'resolution', 'raw_reflections', 'hdr', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges',
   'heat_haze', 'prompts',
 ])

@@ -52,9 +52,15 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 82] = [
+const RUNTIME_ONLY: [&str; 86] = [
     "LARP_WINDOW_STATS",
     "LARP_WINDOW_STATS_METRICS",
+    // Which mips are streamed, the title's own order of work, which generator there is and the
+    // pages of the title's memory.
+    "LARP_MIP_REPAIR",
+    "LARP_WATER_DISTURBER_ORDER",
+    "LARP_MVFG_OFF",
+    "LARP_GUEST_LARGE_PAGES",
     // The wait after ray-tracing structure builds (`crate::rt`): recording only.
     "LARP_RT_SCOPED_BARRIERS",
     // Structure copy waits (`crate::barriers::rtas_copy_barrier`): recording only.
@@ -552,6 +558,7 @@ fn translation_settings() -> [u8; 32] {
         larp_shader::emit::host_float_bits(),
         crate::shader_cache::postfx_asked(),
         larp_shader::emit::join_edges(),
+        larp_shader::emit::rr_raw_on(),
     )
 }
 
@@ -559,6 +566,7 @@ fn translation_settings_for(
     float_bits: u32,
     postfx: larp_shader::emit::Strips,
     join_edges: bool,
+    rr_raw: bool,
 ) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
@@ -575,6 +583,7 @@ fn translation_settings_for(
         u8::from(postfx.dof),
         u8::from(postfx.heat_haze),
         u8::from(join_edges),
+        u8::from(rr_raw),
     ]);
     crate::shader_cache::hash_amd_settings(&mut hash);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
@@ -702,15 +711,17 @@ mod tests {
 
     #[test]
     fn a_host_float_mode_changes_the_translation_identity() {
-        let settings = |bits| translation_settings_for(bits, Default::default(), true);
+        let settings = |bits| translation_settings_for(bits, Default::default(), true, false);
         assert_ne!(settings(0), settings(1));
         assert_ne!(settings(1), settings(0b111));
         assert_eq!(settings(0b101), settings(0b101));
+        // Raw reflections change what five programs are translated to.
+        assert_ne!(settings(0), translation_settings_for(0, Default::default(), true, true));
     }
 
     fn identity_for_settings(postfx: larp_shader::emit::Strips, join_edges: bool) -> [u8; 32] {
         let mut p = parts();
-        p.translation = translation_settings_for(0, postfx, join_edges);
+        p.translation = translation_settings_for(0, postfx, join_edges, false);
         p.identity()
     }
 

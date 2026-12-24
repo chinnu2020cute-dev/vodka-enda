@@ -613,6 +613,7 @@ export const upscalingTabFields: string[] = [
   'fsr_version',
   'upscaler_mode',
   'ray_reconstruction',
+  'raw_reflections',
   'neural_rendering',
   'neural_rendering_scale',
   'neural_reuse',
@@ -672,6 +673,7 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler: '',
   upscaler_mode: 'Higher quality looks sharper. Performance gives more FPS.',
   ray_reconstruction: 'Uses AI to make ray-traced reflections and shadows cleaner.',
+  raw_reflections: 'Experimental. Gives Ray Reconstruction the reflections as traced, not as denoised by the game. Restart the game after turning this or Ray Reconstruction on or off: raw reflections are noisy without it.',
   neural_rendering: 'Experimental DLSS 5 lighting and detail on FSR or XeSS, off by default. RX 7000 and RX 9000 cards. Needs a model made from your own nvngx_dlssnr.dll (see the README).',
   neural_style: 'Standard, Natural (softer grade) or Cinematic (filmic grade). Changes at once.',
   neural_intensity: '0 none, 1 the network\'s own, 2 twice as strong.',
@@ -739,6 +741,7 @@ export const titleSwitchOff: Partial<Record<string, string>> = {
   hdr: 'default',
   first_person: 'off',
   ray_reconstruction: 'off',
+  raw_reflections: 'off',
   neural_rendering: 'off',
   frame_warp: 'off',
   anti_lag: 'off',
@@ -825,6 +828,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
+    { value: 'mvfg', label: 'MVFG' },
   ],
   reflex: [
     { value: 'default', label: 'Auto' },
@@ -959,6 +963,7 @@ export function fitBadges(key: string, launch: LaunchOptions, display?: Display)
   switch (key) {
     case 'ray_reconstruction':
     case 'neural_rendering': return ['Experimental', 'Heavy VRAM']
+    case 'raw_reflections':
     case 'frame_warp': return ['Experimental']
     case 'dlssPreset': return ['M', 'L'].includes(launch.dlssPreset) ? ['Experimental'] : []
     case 'frame_generation': return ['Heavy VRAM']

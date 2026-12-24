@@ -351,7 +351,8 @@ const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 
 /// AMD's swap chain was asked for (`LARP_FSR_FG_PROXY`: `1`/`on` on, `0`/`off` off;
 /// unset: on for AMD hosts so FSR FG presents and paces through AMD's native proxy, unless
-/// frame generation is off for the whole run, [`generation_fixed_off`]).
+/// frame generation is off for the whole run, [`generation_fixed_off`], or the layer's own
+/// generator is named, which shows its frames itself, [`crate::dlssfg::mvfg_named`]).
 pub(crate) fn proxy_asked() -> bool {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_FSR_FG_PROXY").ok().as_deref().map(str::trim) {
@@ -366,7 +367,7 @@ pub(crate) fn proxy_asked() -> bool {
             generation_fixed_off(std::env::var("LARP_FRAME_GENERATION").ok().as_deref())
         })
     };
-    asked.unwrap_or_else(|| !fixed_off() && larp_shader::emit::host_is_amd())
+    asked.unwrap_or_else(|| !fixed_off() && !crate::dlssfg::mvfg_named() && larp_shader::emit::host_is_amd())
 }
 
 /// `LARP_FRAME_GENERATION` (`var`) fixes frame generation off for the run (the launcher's safe
