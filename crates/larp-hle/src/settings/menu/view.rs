@@ -153,7 +153,11 @@ fn setting(s: &State, item: Item) -> Setting {
                 controls::control(id, pending, listening)
             };
             let changed = !controls::is_default(id);
-            let tag = controls::waits_for_start(id, pending).then(|| tr("Next start").into());
+            let tag = if controls::env_override(id).is_some() {
+                Some(tr("Environment").into())
+            } else {
+                controls::waits_for_start(id, pending).then(|| tr("Next start").into())
+            };
             Setting { label: controls::words(id).0.into(), control, tag, changed }
         }
     }
@@ -191,6 +195,14 @@ fn info(s: &State, item: Item) -> Info {
             let (label, about) = controls::words(id);
             if controls::is_button(id) {
                 return Info { title: label.into(), about: about.into(), ..Info::default() };
+            }
+            if let Some((var, text)) = controls::env_override(id) {
+                let about = if zh::enabled() {
+                    format!("{about} 已被环境变量 {var}={text} 锁定，bindings.ini 中的值不会生效。")
+                } else {
+                    format!("{about} Fixed by {var}={text} in the environment; the file's value is not used.")
+                };
+                return Info { title: label.into(), about, ..Info::default() };
             }
             let applies = if matches!(id, Id::Bind(_)) {
                 tr("Now, saved to bindings.ini")

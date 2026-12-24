@@ -25,6 +25,7 @@ use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP,
     VIEW, X, Y,
 };
+use crate::aim_assist::AimAssistMode;
 use crate::vehicle::{AutoCenterMode, Seat};
 
 /// The settings menu (F10) takes the input: the mouse rests and the cursor
@@ -239,13 +240,20 @@ pub(crate) fn menu_open() -> bool {
 pub(crate) struct AimSettings {
     pub native: bool,
     pub sensitivity: Option<f32>,
+    pub aim_assist: AimAssistMode,
     pub invert_y: bool,
     pub menus: bool,
 }
 
 impl Default for AimSettings {
     fn default() -> Self {
-        Self { native: true, sensitivity: None, invert_y: false, menus: true }
+        Self {
+            native: true,
+            sensitivity: None,
+            aim_assist: AimAssistMode::Auto,
+            invert_y: false,
+            menus: true,
+        }
     }
 }
 
@@ -381,6 +389,7 @@ const DEFAULT_BINDINGS_INI: &str = "\
 Sensitivity = 0.135
 NativeAim = 1
 AimSensitivity = 0.0015
+AimAssist = auto
 InvertY = 0
 MenuMouse = 1
 Prompts = auto
@@ -436,6 +445,7 @@ const STANDARD_BINDINGS_INI: &str = "\
 Sensitivity = 0.135
 NativeAim = 1
 AimSensitivity = 0.0015
+AimAssist = auto
 InvertY = 0
 MenuMouse = 1
 Prompts = auto
@@ -747,6 +757,10 @@ fn parse(file: &str) -> Result<Bindings, String> {
             );
             continue;
         }
+        if out.eq_ignore_ascii_case("AimAssist") || out.eq_ignore_ascii_case("aim_assist") {
+            b.aim.aim_assist = AimAssistMode::parse(input).ok_or_else(err)?;
+            continue;
+        }
         if out.eq_ignore_ascii_case("NativeAim") {
             b.aim.native = flag(input).ok_or_else(err)?;
             continue;
@@ -1030,6 +1044,7 @@ fn sync_live(b: &Bindings) {
     if let Some(s) = b.aim.sensitivity {
         let _ = crate::mouselook::set_sensitivity(s);
     }
+    crate::aim_assist::set_mode(b.aim.aim_assist);
     crate::mouselook::set_invert_y(b.aim.invert_y);
     crate::vehicle::set_keyboard_driving(b.vehicle.keyboard_driving);
     crate::vehicle::set_auto_center_mode(b.vehicle.auto_center);
@@ -1139,6 +1154,14 @@ pub(crate) fn aim_sensitivity() -> f32 {
 pub(crate) fn set_aim_sensitivity(rad: f32) -> Result<PathBuf, String> {
     let clamped = crate::mouselook::set_sensitivity(rad);
     mutate_key("AimSensitivity", &["MouseSensitivity"], &format!("{clamped:.4}"))
+}
+
+pub(crate) fn aim_assist_mode() -> AimAssistMode {
+    load_bindings().map_or(AimAssistMode::Auto, |b| b.aim.aim_assist)
+}
+
+pub(crate) fn set_aim_assist_mode(mode: AimAssistMode) -> Result<PathBuf, String> {
+    mutate_key("AimAssist", &["aim_assist"], mode.as_str())
 }
 
 pub(crate) fn stick_sensitivity() -> f32 {
@@ -2354,6 +2377,38 @@ mod tests {
         assert_eq!(cin_ws.left_y, 1.0);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn aim_assist_parses_roundtrips_rejects_invalid_and_preserves_across_presets() {
+        let def = parse(DEFAULT_BINDINGS_INI).expect("default bindings parse");
+        assert_eq!(def.aim.aim_assist, AimAssistMode::Auto);
+
+        let std_b = parse(STANDARD_BINDINGS_INI).expect("standard bindings parse");
+        assert_eq!(std_b.aim.aim_assist, AimAssistMode::Auto);
+
+        let custom = "AimSensitivity = 0.0042\nAimAssist = off\nInvertY = 1\n";
+        let parsed = parse(custom).expect("custom bindings parse");
+        assert_eq!(parsed.aim.aim_assist, AimAssistMode::Off);
+
+        let alias = parse("aim_assist = stock\n").expect("alias parse");
+        assert_eq!(alias.aim.aim_assist, AimAssistMode::Stock);
+
+        let mnk_alias = parse("AimAssist = mnk\n").expect("mnk alias parse");
+        assert_eq!(mnk_alias.aim.aim_assist, AimAssistMode::Auto);
+
+        let updated = upsert_ini_key(custom, "AimAssist", &["aim_assist"], AimAssistMode::Stock.as_str());
+        let reparsed = parse(&updated).expect("reparsed bindings");
+        assert_eq!(reparsed.aim.aim_assist, AimAssistMode::Stock);
+
+        let standard = apply_layout_preset_to_text(custom, false);
+        assert_eq!(parse(&standard).expect("standard preset parses").aim.aim_assist, AimAssistMode::Off);
+        let classic = apply_layout_preset_to_text(&standard, true);
+        assert_eq!(parse(&classic).expect("classic preset parses").aim.aim_assist, AimAssistMode::Off);
+
+        for bad in ["none", "invalid", ""] {
+            assert!(parse(&format!("AimAssist = {bad}\n")).is_err(), "assist={bad}");
+        }
     }
 
     #[test]

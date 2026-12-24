@@ -8,12 +8,14 @@ use std::sync::OnceLock;
 use larp_overlay::settings::Control;
 
 use super::{tr, zh};
+use crate::aim_assist::AimAssistMode;
 use crate::modules::gameinput::mnk;
 use crate::vehicle::AutoCenterMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Id {
     AimSensitivity,
+    AimAssist,
     StickSensitivity,
     InvertY,
     SprintMode,
@@ -30,8 +32,8 @@ pub(super) enum Id {
 
 /// Every control but the key bindings.
 #[cfg(test)]
-pub(super) const ALL: [Id; 12] = [
-    Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
+pub(super) const ALL: [Id; 13] = [
+    Id::AimSensitivity, Id::AimAssist, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
     Id::VehicleAutoCenter, Id::NativeActions, Id::WheelWeaponSwitch, Id::PromptStyle, Id::ApplyStandardPreset,
     Id::ApplyClassicPreset, Id::ResetDefaults,
 ];
@@ -78,6 +80,18 @@ fn entry(id: Id) -> (&'static str, &'static str, &'static str, &'static str, Fie
             Slider {
                 steps: AIM_SENS_STEPS, decimals: 4, default: 0.0015,
                 get: mnk::aim_sensitivity, set: mnk::set_aim_sensitivity,
+            },
+        ),
+        Id::AimAssist => (
+            "Aim assist",
+            "Snap lock-on and camera aim assist: auto (M&K) disables on mouse/keyboard and restores on controller; off disables everywhere; stock keeps console behavior.",
+            "辅助瞄准",
+            "锁定与镜头辅助瞄准：自动 (键鼠) 在键鼠时关闭、手柄时恢复原版；关为全局自由瞄准；原版保留主机行为。",
+            Stepper {
+                names: &["off", "auto (M&K)", "stock"],
+                default: AimAssistMode::Auto as usize,
+                get: || mnk::aim_assist_mode() as usize,
+                set: |i| mnk::set_aim_assist_mode(AimAssistMode::from_u8(i as u8)),
             },
         ),
         Id::StickSensitivity => (
@@ -233,6 +247,11 @@ pub(super) fn control(id: Id, at: Option<usize>, listening: bool) -> Control {
         }
         Field::Switch { get, .. } => Control::Switch(at.map_or_else(get, |i| i != 0)),
         Field::Stepper { names, get, .. } => {
+            if id == Id::AimAssist
+                && let Some((_, mode)) = crate::aim_assist::env_override()
+            {
+                return Control::Fixed(shown(names[mode as usize]));
+            }
             let index = at.unwrap_or_else(get).min(names.len() - 1);
             Control::Stepper { value: shown(names[index]), index, count: names.len() }
         }
@@ -261,9 +280,15 @@ pub(super) fn default_text(id: Id) -> String {
     }
 }
 
+pub(super) fn env_override(id: Id) -> Option<(&'static str, &'static str)> {
+    (id == Id::AimAssist)
+        .then(|| crate::aim_assist::env_override().map(|(raw, _)| ("LARP_AIM_ASSIST", raw)))
+        .flatten()
+}
+
 pub(super) fn is_default(id: Id) -> bool {
-    // An inactive store has no saved choices to mark as changed.
-    if !mnk::enabled() {
+    // An inactive store or environment override has no editable file choice to mark changed.
+    if !mnk::enabled() || env_override(id).is_some() {
         return true;
     }
     match entry(id).4 {
@@ -286,17 +311,25 @@ pub(super) fn is_button(id: Id) -> bool {
 }
 
 pub(super) fn next_start(id: Id) -> bool {
-    id == Id::PromptStyle || (id == Id::VehicleAutoCenter && !crate::vehicle::auto_center_hook_active())
+    id == Id::PromptStyle
+        || (id == Id::VehicleAutoCenter && !crate::vehicle::auto_center_hook_active())
+        || (id == Id::AimAssist && !crate::aim_assist::installed())
 }
 
 /// The step shown differs from the one this run started with (the first
 /// time the menu read it).
 pub(super) fn waits_for_start(id: Id, shown: Option<usize>) -> bool {
-    static STARTED: [OnceLock<usize>; 2] = [OnceLock::new(), OnceLock::new()];
-    if !next_start(id) {
+    static STARTED: [OnceLock<usize>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    if env_override(id).is_some() || !next_start(id) {
         return false;
     }
-    let started = *STARTED[usize::from(id == Id::VehicleAutoCenter)].get_or_init(|| index(id));
+    let slot = match id {
+        Id::PromptStyle => 0,
+        Id::VehicleAutoCenter => 1,
+        Id::AimAssist => 2,
+        _ => return false,
+    };
+    let started = *STARTED[slot].get_or_init(|| index(id));
     shown.unwrap_or_else(|| index(id)) != started
 }
 
@@ -362,5 +395,6 @@ mod tests {
         }
         assert_eq!(count(Id::SprintMode), mnk::SprintMode::ALL.len());
         assert_eq!(count(Id::PromptStyle), mnk::PromptMode::ALL.len());
+        assert_eq!(count(Id::AimAssist), AimAssistMode::ALL.len());
     }
 }

@@ -425,6 +425,8 @@ pub(super) fn choice(text: &str) -> String {
         "ultra" => "极致".to_owned(),
         "auto" => "自动".to_owned(),
         "auto (1.5s)" => "自动 (1.5秒)".to_owned(),
+        "auto (M&K)" => "自动 (键鼠)".to_owned(),
+        "stock" => "原版".to_owned(),
         "keys" => "键鼠图标".to_owned(),
         "xbox" => "Xbox 图标".to_owned(),
         "playstation" => "PlayStation 图标".to_owned(),

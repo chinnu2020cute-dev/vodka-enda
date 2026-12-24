@@ -239,12 +239,15 @@ pub fn shutdown() {
 }
 
 pub(crate) fn note_input(input: LastInput) {
-    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+    let code = input.code();
+    if LAST_INPUT.swap(code, Ordering::AcqRel) != code {
+        crate::aim_assist::sync();
+    }
 }
 
 /// The kind of device the player used last; `None` until any input is seen.
 pub fn last_input() -> Option<LastInput> {
-    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+    LastInput::from_code(LAST_INPUT.load(Ordering::Acquire))
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed

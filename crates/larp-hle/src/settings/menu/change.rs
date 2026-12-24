@@ -76,6 +76,20 @@ fn previews(def: &Setting) -> bool {
 }
 
 pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> bool {
+    if let Item::Control(id) = item
+        && let Some((var, text)) = controls::env_override(id)
+    {
+        if matches!(action, Action::Press | Action::Step(_) | Action::Fraction(_) | Action::Reset) {
+            let text = if zh::enabled() {
+                format!("已被环境变量 {var}={text} 锁定，无法在此修改。")
+            } else {
+                format!("Fixed by {var}={text} in the environment: not changed here.")
+            };
+            s.menu.report(Err(text), "");
+            return true;
+        }
+        return false;
+    }
     if let Item::Control(_) = item
         && let Err(why) = controls::active()
     {
