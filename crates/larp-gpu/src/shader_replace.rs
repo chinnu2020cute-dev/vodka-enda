@@ -332,7 +332,7 @@ pub(crate) fn dispatch_x_divisor(hash: &str, stage: &str) -> u32 {
     let key = (hash, stage);
     dispatch_x_divisor_for(
         key,
-        active_key(key),
+        active_key(key) && built_in_supported(key),
         own_entry(built_in_used(), &key, guarded_enabled()).is_some(),
     )
 }
@@ -355,6 +355,13 @@ fn active_key(key: ReplacementKey) -> bool {
             larp_shader::emit::heap_view_slot(),
         );
     }
+    true
+}
+
+/// Whether the program's own replacement for `key` can be used here: the optimized ones
+/// have a switch and a card of their own. The folder's file of the same name does not go
+/// by this: it is used where the program's own is not.
+fn built_in_supported(key: ReplacementKey) -> bool {
     if STRAND_SIM_KEYS.contains(&key) {
         return strand_sim_supported(
             larp_shader::emit::host_is_amd(),
@@ -387,7 +394,7 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     if !active_key(key) {
         return None;
     }
-    preferred_with(built_in_used(), files(), &key, guarded_enabled())
+    preferred_with(built_in_used().filter(|_| built_in_supported(key)), files(), &key, guarded_enabled())
 }
 
 fn parse_built_in_views(declared: &str) -> Result<(Vec<View>, bool), String> {
@@ -482,14 +489,14 @@ fn identity_of_with(
     files: &HashMap<ReplacementKey, File>,
     guarded_on: bool,
 ) -> [u8; 32] {
-    identity_of_with_active(own, files, guarded_on, active_key)
+    identity_of_with_supported(own, files, guarded_on, built_in_supported)
 }
 
-fn identity_of_with_active(
+fn identity_of_with_supported(
     own: Option<&HashMap<ReplacementKey, File>>,
     files: &HashMap<ReplacementKey, File>,
     guarded_on: bool,
-    is_active: impl Fn(ReplacementKey) -> bool,
+    supported: impl Fn(ReplacementKey) -> bool,
 ) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     // A replacement for another adapter must not change even the file count.
@@ -497,15 +504,15 @@ fn identity_of_with_active(
         .keys()
         .chain(
             own.into_iter()
-                .flat_map(|own| own.keys().filter(|k| guarded_on || is_opt_built_in(**k))),
+                .flat_map(|own| own.keys().filter(|k| (guarded_on || is_opt_built_in(**k)) && supported(**k))),
         )
-        .filter(|k| is_active(**k))
+        .filter(|k| active_key(**k))
         .collect();
     keys.sort_unstable_by_key(|k| (k.0.0, k.1));
     keys.dedup();
     hash.update(&(keys.len() as u64).to_le_bytes());
     for key in keys {
-        let file = preferred_with(own, files, key, guarded_on).expect("a key of one of them");
+        let file = preferred_with(own.filter(|_| supported(*key)), files, key, guarded_on).expect("a key of one of them");
         hash.update(&key.0.0.to_le_bytes());
         hash.update(&(key.1.len() as u64).to_le_bytes());
         hash.update(key.1.as_bytes());
@@ -1442,10 +1449,10 @@ mod tests {
         let rdna = super::RDNA_OPT_KEYS[0];
         let folder = HashMap::new();
         let own = HashMap::from([(strand, dummy(1)), (rdna, dummy(2))]);
-        let both_on = super::identity_of_with_active(Some(&own), &folder, true, |_| true);
-        let no_strand = super::identity_of_with_active(Some(&own), &folder, true, |k| k != strand);
-        let no_rdna = super::identity_of_with_active(Some(&own), &folder, true, |k| k != rdna);
-        let both_off = super::identity_of_with_active(Some(&own), &folder, true, |_| false);
+        let both_on = super::identity_of_with_supported(Some(&own), &folder, true, |_| true);
+        let no_strand = super::identity_of_with_supported(Some(&own), &folder, true, |k| k != strand);
+        let no_rdna = super::identity_of_with_supported(Some(&own), &folder, true, |k| k != rdna);
+        let both_off = super::identity_of_with_supported(Some(&own), &folder, true, |_| false);
         assert_ne!(both_on, no_strand);
         assert_ne!(both_on, no_rdna);
         assert_ne!(no_strand, no_rdna);
@@ -1468,8 +1475,21 @@ mod tests {
 
         let expected = HashMap::from([(guarded, dummy(1)), (strand, dummy(12)), (rdna, dummy(13))]);
         assert_eq!(
-            super::identity_of_with(Some(&own), &folder, false),
+            super::identity_of_with_supported(Some(&own), &folder, false, |_| true),
             super::identity_of_with(None, &expected, false)
         );
+    }
+
+    /// Where the program's own optimized replacement cannot be used (another vendor's card, its
+    /// switch off), the folder's of the same name is, and the manifest's identity says so.
+    #[test]
+    fn unsupported_opt_built_ins_leave_the_folders_files_in_use() {
+        let folder: HashMap<_, _> =
+            super::RDNA_OPT_KEYS.into_iter().chain(super::STRAND_SIM_KEYS).map(|k| (k, dummy(1))).collect();
+        let own: HashMap<_, _> = folder.keys().map(|k| (*k, dummy(2))).collect();
+        assert!(folder.keys().all(|k| active_key(*k)));
+        let identity = |own, on: bool| super::identity_of_with_supported(own, &folder, true, |_| on);
+        assert_eq!(identity(Some(&own), false), identity(None, true));
+        assert_ne!(identity(Some(&own), true), identity(None, true));
     }
 }
