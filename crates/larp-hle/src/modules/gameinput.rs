@@ -476,6 +476,25 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// layer holds the title at its menu (`held_at_menu` drops the keys).
 fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (Option<PadState>, Vec<KeyState>) {
     use crate::settings as menu;
+    let held = menu_bits(pad, &keys);
+    let anything = !keys.is_empty() || pad.pressed();
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let taken = menu::input_with_keys(held, anything, &raw_vks);
+    keys.retain(|key| key.virtual_key != 0x76);
+    mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
+    let holding = larp_gpu::pipeline::holding_input();
+    larp_gpu::framewarp::set_menu_locked(taken || holding);
+    if taken {
+        (None, Vec::new())
+    } else {
+        ((!holding).then_some(pad), keys)
+    }
+}
+
+/// The menu's buttons held this poll. A Shift held with F10 (to sprint) is no
+/// part of it: F10 only opens and closes the menu.
+fn menu_bits(pad: PadState, keys: &[KeyState]) -> u32 {
+    use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Delete, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 12] = [
         (0x79, menu::TOGGLE),
@@ -513,17 +532,15 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (Option<PadState>, Vec<
             held |= action;
         }
     }
-    let anything = !keys.is_empty() || pad.pressed();
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let taken = menu::input_with_keys(held, anything, &raw_vks);
-    keys.retain(|key| key.virtual_key != 0x76);
-    mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
-    let holding = larp_gpu::pipeline::holding_input();
-    larp_gpu::framewarp::set_menu_locked(taken || holding);
-    if taken {
-        (None, Vec::new())
-    } else {
-        ((!holding).then_some(pad), keys)
+    held
+}
+
+#[cfg(test)]
+#[test]
+fn f10_with_shift_held_only_toggles_the_menu() {
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    for shift in [0x10, 0xA0, 0xA1] {
+        assert_eq!(menu_bits(PadState::default(), &[key(shift), key(0x79)]), crate::settings::TOGGLE);
     }
 }
 

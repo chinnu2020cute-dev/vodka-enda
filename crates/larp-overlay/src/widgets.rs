@@ -94,7 +94,7 @@ fn arrow(key: &str) -> Option<Point> {
     }
 }
 
-fn cap_width(key: &str) -> f32 {
+pub(crate) fn cap_width(key: &str) -> f32 {
     if let Some(d) = arrow(key) {
         if d.x == 0.0 { CAP_MIN } else { CAP_STYLE.size + CAP_PADDING * 2.0 }
     } else {
@@ -144,7 +144,12 @@ const SLAB_HIGHLIGHT: f32 = 0.24;
 
 /// A leaning accent slab, the mark of what is chosen.
 pub fn accent_slab(canvas: &mut Canvas, theme: &Theme, rect: Rect) {
-    canvas.slab(rect, SLAB_RADIUS, theme.accent.mix(WHITE, SLAB_HIGHLIGHT), theme.accent);
+    slab_of(canvas, rect, theme.accent);
+}
+
+/// The same slab in another colour (the danger red for Quit).
+pub fn slab_of(canvas: &mut Canvas, rect: Rect, colour: Rgb) {
+    canvas.slab(rect, SLAB_RADIUS, colour.mix(WHITE, SLAB_HIGHLIGHT), colour);
 }
 
 const STEP_ARROW: f32 = 34.0;

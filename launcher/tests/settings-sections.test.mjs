@@ -72,7 +72,7 @@ test('each editable launcher, title, path and binding setting has exactly one se
     // vodka-rdna: the hardware-gated tier cards and the custom environment variables.
     'graphicsPreset', 'customEnv', 'neuralModel', 'neuralReset',
     // The overlays' looks, from larp-hle's settings/panels.rs (settings.rs of the launcher).
-    'panel_position', 'menu_scale', 'overlay_opacity',
+    'panel_position', 'menu_scale', 'menu_quit', 'overlay_opacity',
     // Upstream rows this core does not define yet: they hide until it does.
     ...['panel_scale', 'perf_alerts'].filter(key => !definitions.some(def => def.key === key)),
   ]

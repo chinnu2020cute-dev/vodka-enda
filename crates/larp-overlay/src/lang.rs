@@ -118,6 +118,7 @@ pub fn zh(en: &str) -> Option<&'static str> {
         "Compiling pipelines" => "正在编译管线",
         // F10's own words.
         "Close" => "关闭",
+        "Quit" => "退出",
         "VRAM in use" => "显存占用",
         "Reset to default" => "恢复默认",
         _ => return None,

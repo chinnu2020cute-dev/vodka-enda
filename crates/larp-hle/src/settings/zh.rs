@@ -220,6 +220,7 @@ pub(super) fn setting(key: &str) -> Option<(&'static str, &'static str)> {
         ),
         "panel_position" => ("性能浮层位置", "F9 性能浮层显示在屏幕的哪个角落。"),
         "menu_scale" => ("设置菜单大小", "调整 F10 菜单及其文字的大小，菜单始终居中。"),
+        "menu_quit" => ("退出按钮", "在 F10 菜单顶部显示退出按钮，关闭游戏前会先确认。"),
         "overlay_opacity" => (
             "浮层不透明度",
             "数值越低，F9、F10 与提示背后透出的游戏画面越多；文字保持清晰。",
@@ -493,6 +494,9 @@ pub(super) fn ui(en: &str) -> Option<&'static str> {
         "Now, the picture resets once" => "立即生效 (画面重置一次)",
         "Now, saved to bindings.ini" => "立即生效，保存到 bindings.ini",
         "Applies" => "生效",
+        "Quit the game?" => "退出游戏？",
+        "Progress since your last save is lost." => "上次存档之后的进度将会丢失。",
+        "Quit" => "退出",
         "Default" => "默认",
         "Press again to reset" => "再按一次以重置",
         "Press a key" => "请按键",

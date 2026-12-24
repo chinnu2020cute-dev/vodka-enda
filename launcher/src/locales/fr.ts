@@ -2128,6 +2128,8 @@ export default {
   "Performance overlay position": "Performance overlay position",
   "Which corner of the screen shows F9.": "Which corner of the screen shows F9.",
   "Settings menu size": "Settings menu size",
+  "Quit button in the VODKA menu": "Quit button in the VODKA menu",
+  "Shows a Quit button at the top of the F10 menu that asks before it closes the game. On a controller, press RB past the last tab, or LB before the first, to reach it.": "Shows a Quit button at the top of the F10 menu that asks before it closes the game. On a controller, press RB past the last tab, or LB before the first, to reach it.",
   "Resizes the F10 menu and its text. The menu stays centered.": "Resizes the F10 menu and its text. The menu stays centered.",
   "Overlay opacity": "Overlay opacity",
   "Lower values show more of the game behind F9, F10 and notices. Text stays solid.": "Lower values show more of the game behind F9, F10 and notices. Text stays solid.",

@@ -206,6 +206,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   perf_alerts: { label: 'Performance alerts' },
   panel_position: { label: 'Performance overlay position', description: 'Which corner of the screen shows F9.' },
   menu_scale: { label: 'Settings menu size', description: 'Resizes the F10 menu and its text. The menu stays centered.' },
+  menu_quit: { label: 'Quit button in the VODKA menu', description: 'Shows a Quit button at the top of the F10 menu that asks before it closes the game. On a controller, press RB past the last tab, or LB before the first, to reach it.' },
   overlay_opacity: { label: 'Overlay opacity', description: 'Lower values show more of the game behind F9, F10 and notices. Text stays solid.' },
   hidePipelineBanner: {
     label: 'Shader progress bar',

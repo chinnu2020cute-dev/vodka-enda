@@ -4,7 +4,7 @@ use super::*;
 use catalog::Kind;
 use change::{Steps, default_value, effective};
 use larp_game::settings::{Target as OptionTarget, When};
-use larp_overlay::{KeyHint, settings::{Control, Info, Row, Setting}};
+use larp_overlay::{KeyHint, settings::{Control, Dialog, Info, Row, Setting}};
 
 pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
     let generation = overlay::advisor::generation();
@@ -71,6 +71,14 @@ pub(super) fn build(s: &mut State) -> SettingsView {
         status: s.menu.status.clone().or_else(|| item.and_then(|i| status(s, i))),
         hints: hints(s.menu.rebind.is_some()),
         hover: s.menu.hover,
+        quit_button: super::quit_button(),
+        quit_focused: s.menu.header && !s.menu.quitting,
+        dialog: s.menu.quitting.then(|| Dialog {
+            title: tr("Quit the game?").into(),
+            text: tr("Progress since your last save is lost.").into(),
+            confirm: tr("Quit").into(),
+            cancel: tr("Cancel").into(),
+        }),
         rows,
     };
     view.scroll = view.scroll.min(view.scroll_most());
@@ -243,5 +251,6 @@ pub(super) const WORDS: &[&str] = &[
     "Cancel", "Clear", "Hide", "Move", "Change", "Next tab", "Game", "Environment", "Next start",
     "Press again to reset", "Now", "Now, the picture resets once", "Now, saved to bindings.ini", "Applies",
     "Default", "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.", "File:",
-    "No hooks for this build: the title's settings are not changed.", "This run:",
+    "No hooks for this build: the title's settings are not changed.", "This run:", "Quit", "Quit the game?",
+    "Progress since your last save is lost.",
 ];

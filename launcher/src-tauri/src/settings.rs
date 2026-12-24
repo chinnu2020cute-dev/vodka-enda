@@ -35,7 +35,7 @@ macro_rules! percentages {
 
 /// The overlays' own looks the layer keeps in the same settings.ini
 /// (`crates/larp-hle/src/settings/panels.rs`, its `EXTRA`): the F9 panel's
-/// corner, the F10 menu's size and the overlays' opacity. Keep in step.
+/// corner, the F10 menu's size, its Quit button and the overlays' opacity. Keep in step.
 pub(crate) const OVERLAY_SETTINGS: &[title::Setting] = &[
     title::Setting {
         key: "panel_position",
@@ -84,6 +84,25 @@ pub(crate) const OVERLAY_SETTINGS: &[title::Setting] = &[
         when: title::When::Now,
         env: Some("LARP_OVERLAY_OPACITY"),
     },
+    title::Setting {
+        key: "menu_quit",
+        page: Page::Picture,
+        label: "Quit button in the VODKA menu",
+        about: "Shows a Quit button at the top of the F10 menu that asks before it closes the game. On a controller, press RB past the last tab, or LB before the first, to reach it.",
+        target: title::Target::PanelScale,
+        choices: &[
+            title::Choice {
+                text: "off",
+                value: 0.0,
+            },
+            title::Choice {
+                text: "on",
+                value: 1.0,
+            },
+        ],
+        when: title::When::Now,
+        env: Some("LARP_MENU_QUIT"),
+    },
 ];
 
 fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
@@ -99,6 +118,7 @@ fn default_detail(def: &title::Setting) -> Option<&'static str> {
         "panel_position" => Some("top-left"),
         "overlay_opacity" => Some("80%"),
         "menu_scale" => Some("100%"),
+        "menu_quit" => Some("on"),
         _ => def.target.layer_default(),
     }
 }

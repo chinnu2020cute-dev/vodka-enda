@@ -18,6 +18,7 @@ pub const SIZE: Size = Size::new(1060.0, 630.0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Labels {
     pub close: String,
+    pub quit: String,
     pub vram_in_use: String,
     pub reset: String,
 }
@@ -26,7 +27,10 @@ impl Default for Labels {
     /// In the overlays' language ([`crate::lang`]).
     fn default() -> Self {
         use crate::lang::tr;
-        Self { close: tr("Close").into(), vram_in_use: tr("VRAM in use").into(), reset: tr("Reset to default").into() }
+        Self {
+            close: tr("Close").into(), quit: tr("Quit").into(), vram_in_use: tr("VRAM in use").into(),
+            reset: tr("Reset to default").into(),
+        }
     }
 }
 
@@ -61,6 +65,24 @@ pub struct SettingsView {
     pub hints: Vec<KeyHint>,
     /// What the pointer is on, to light it.
     pub hover: Option<Target>,
+    /// The header shows the Quit button (the player may turn it off).
+    pub quit_button: bool,
+    /// The header's Quit button has a pad's focus: lit like the open tab,
+    /// and the open tab is not.
+    pub quit_focused: bool,
+    /// A question over the panel; while it is up only its answers take the pointer.
+    pub dialog: Option<Dialog>,
+}
+
+/// A yes-or-no question drawn in the middle of the panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dialog {
+    pub title: String,
+    pub text: String,
+    /// The answer that goes ahead ([`Target::Quit`], Enter).
+    pub confirm: String,
+    /// The answer that takes the question back ([`Target::Cancel`], Esc).
+    pub cancel: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +151,10 @@ pub struct Status {
 pub enum Target {
     Tab(usize),
     Close,
+    /// Quit the game (after a confirmation).
+    Quit,
+    /// The dialog's answer that takes its question back.
+    Cancel,
     /// A setting's row, beside its control.
     Row(usize),
     Previous(usize),

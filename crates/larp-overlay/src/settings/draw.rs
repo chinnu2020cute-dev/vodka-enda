@@ -1,6 +1,6 @@
 use super::layout::*;
-use super::{Control, Row, Setting, SettingsView, Target, SIZE};
-use crate::text::{baseline, fit, measure, Face, TextStyle};
+use super::{Control, Dialog, Row, Setting, SettingsView, Target, SIZE};
+use crate::text::{baseline, fit, measure, wrap, Face, TextStyle};
 use crate::widgets::{self, ButtonLook, Stepper};
 use crate::{Canvas, Picture, Point, Rect, Rgb, Theme, Vram};
 
@@ -16,8 +16,41 @@ pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32
         info(&mut canvas, theme, view);
     }
     footer(&mut canvas, theme, view);
+    if let Some(question) = &view.dialog {
+        dialog(&mut canvas, theme, view, question);
+    }
     canvas.outline(PANEL, 10.0, 1.0, theme.line);
     canvas.finish(10.0)
+}
+
+fn dialog(c: &mut Canvas, t: &Theme, view: &SettingsView, question: &Dialog) {
+    c.shade(PANEL, t.bg, 170);
+    c.rounded(DIALOG, 12.0, t.panel);
+    c.outline(DIALOG, 12.0, 1.0, t.line_strong);
+    let x = DIALOG.x + 24.0;
+    text(c, x, DIALOG.y + 38.0, &question.title, TextStyle::new(Face::Heading, 21.0), t.fg);
+    for (i, line) in wrap(&question.text, BODY, DIALOG.width - 48.0, 2).iter().enumerate() {
+        text(c, x, DIALOG.y + 72.0 + i as f32 * 20.0, line, BODY, t.muted);
+    }
+    let style = TextStyle::new(Face::SemiBold, 15.5);
+    for (rect, target, label, key) in [
+        (CONFIRM, Target::Quit, &question.confirm, "Enter"),
+        (CANCEL, Target::Cancel, &question.cancel, "Esc"),
+    ] {
+        let hover = view.hover == Some(target);
+        let fill = match (target == Target::Quit, hover) {
+            (true, false) => t.danger,
+            (true, true) => t.danger.mix(t.fg, 0.18),
+            (false, false) => t.surface,
+            (false, true) => t.hover,
+        };
+        c.rounded(rect, 8.0, fill);
+        let width = measure(label, style) + 8.0 + widgets::cap_width(key);
+        let y = rect.center().y;
+        let left = rect.center().x - width / 2.0;
+        let label_width = text(c, left, y, label, style, t.fg);
+        widgets::key_cap(c, t, Point::new(left + label_width + 8.0, y), key);
+    }
 }
 
 fn text(c: &mut Canvas, x: f32, y: f32, s: &str, style: TextStyle, colour: Rgb) -> f32 {
@@ -29,10 +62,13 @@ fn centred(c: &mut Canvas, rect: Rect, s: &str, style: TextStyle, colour: Rgb) {
     text(c, rect.center().x - measure(&s, style) / 2.0, rect.center().y, &s, style, colour);
 }
 
+/// Quit stands out in red in every theme; lit, it carries black text.
+const QUIT_RED: Rgb = Rgb::hex(0xef4444);
+
 fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     widgets::logo(c, t, Point::new(LOGO.x, LOGO.y), LOGO.width);
     for (i, rect) in tabs(view) {
-        let colour = if i == view.tab {
+        let colour = if i == view.tab && !view.quit_focused {
             widgets::accent_slab(c, t, slab(rect));
             t.on_accent
         } else if view.hover == Some(Target::Tab(i)) {
@@ -42,15 +78,36 @@ fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
         };
         centred(c, rect.inset(5.0), &view.tabs[i], TAB, colour);
     }
-    let hover = view.hover == Some(Target::Close);
-    if hover {
-        c.rounded(CLOSE, 7.0, t.surface);
+    let labels = super::labels();
+    for (rect, target, label, key) in [
+        (QUIT, Target::Quit, &labels.quit, None),
+        (CLOSE, Target::Close, &labels.close, Some("Esc")),
+    ] {
+        let quit = target == Target::Quit;
+        if quit && !view.quit_button {
+            continue;
+        }
+        let focused = quit && view.quit_focused;
+        let hover = view.hover == Some(target);
+        if focused {
+            widgets::slab_of(c, slab(rect), QUIT_RED);
+        } else if hover {
+            c.rounded(rect, 7.0, t.surface);
+        }
+        let style = TextStyle::new(Face::SemiBold, 15.0);
+        let y = rect.center().y;
+        let x = rect.x + 10.0;
+        let colour = match (focused, quit, hover) {
+            (true, ..) => Rgb::hex(0x000000),
+            (_, true, _) => QUIT_RED,
+            (_, _, true) => t.fg,
+            _ => t.muted,
+        };
+        let width = text(c, x, y, label, style, colour);
+        if let Some(key) = key {
+            widgets::key_cap(c, t, Point::new(x + width + 8.0, y), key);
+        }
     }
-    let style = TextStyle::new(Face::SemiBold, 15.0);
-    let y = CLOSE.center().y;
-    let x = CLOSE.x + 10.0;
-    let width = text(c, x, y, &super::labels().close, style, if hover { t.fg } else { t.muted });
-    widgets::key_cap(c, t, Point::new(x + width + 8.0, y), "Esc");
 }
 
 fn lead(c: &mut Canvas, t: &Theme, view: &SettingsView) {

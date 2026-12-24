@@ -2186,6 +2186,8 @@ export default {
   "Performance overlay position": "性能浮层位置",
   "Which corner of the screen shows F9.": "F9 性能浮层显示在屏幕的哪个角落。",
   "Settings menu size": "设置菜单大小",
+  "Quit button in the VODKA menu": "VODKA 菜单中的退出按钮",
+  "Shows a Quit button at the top of the F10 menu that asks before it closes the game. On a controller, press RB past the last tab, or LB before the first, to reach it.": "在 F10 菜单顶部显示退出按钮，关闭游戏前会先确认。使用手柄时，在最后一个标签页后按 RB，或在第一个标签页前按 LB，即可选中它。",
   "Resizes the F10 menu and its text. The menu stays centered.": "调整 F10 菜单及其文字的大小，菜单始终居中。",
   "Overlay opacity": "浮层不透明度",
   "Lower values show more of the game behind F9, F10 and notices. Text stays solid.": "数值越低，F9、F10 和提示后面的游戏画面越清楚。文字保持不透明。",

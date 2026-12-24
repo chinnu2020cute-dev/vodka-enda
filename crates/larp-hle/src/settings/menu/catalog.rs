@@ -86,7 +86,7 @@ const DISPLAY: &[Keys] = &[
         "gamma", "hdr", "hdr_peak_brightness", "hdr_brightness", "hdr_black_level", "hdr_paper_white",
     ]),
     keys("Camera", &["first_person", "first_person_fov"]),
-    keys("Overlays", &["panel_scale", "panel_position", "menu_scale", "overlay_opacity", "perf_alerts"]),
+    keys("Overlays", &["panel_scale", "panel_position", "menu_scale", "menu_quit", "overlay_opacity", "perf_alerts"]),
 ];
 
 const CONTROLLER: Keys = keys("Controller", &[
@@ -253,6 +253,7 @@ fn plain(key: &str) -> Option<(&'static str, &'static str)> {
         "panel_scale" => ("Performance overlay size", "Size of the F9 overlay. Large sizes shrink to fit your screen."),
         "panel_position" => ("Performance overlay position", "Choose which corner of the screen shows F9."),
         "menu_scale" => ("Settings menu size", "Resize the F10 menu and its text. The menu stays centered."),
+        "menu_quit" => ("Quit button", "Shows a Quit button at the top of this menu. It asks before it closes the game."),
         "overlay_opacity" => ("Overlay opacity",
             "Lower values show more of the game behind F9, F10 and notices. Text stays solid."),
         "perf_alerts" => ("Performance alerts",
@@ -563,7 +564,8 @@ mod tests {
         let tab_of = |key: &'static str| Tab::ALL.into_iter()
             .find(|&t| groups(t).iter().any(|g| g.items.contains(&Item::Option(key))));
         for key in ["hdr_peak_brightness", "hdr_brightness", "hdr_black_level", "hdr_paper_white", "first_person_fov",
-                    "first_person", "panel_scale", "panel_position", "menu_scale", "overlay_opacity", "perf_alerts"] {
+                    "first_person", "panel_scale", "panel_position", "menu_scale", "menu_quit", "overlay_opacity",
+                    "perf_alerts"] {
             if defined(key) {
                 assert_eq!(tab_of(key), Some(Tab::Display), "{key}");
             }

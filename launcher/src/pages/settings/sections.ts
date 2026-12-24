@@ -29,7 +29,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
     ['Controller', ['swap_face_buttons', 'dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsHaptics', 'dsLightbar', 'left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve']],
   ],
   game: [
-    ['General', ['gameLanguage', 'skipIntro']],
+    ['General', ['gameLanguage', 'skipIntro', 'menu_quit']],
     ['Camera', ['first_person', 'first_person_fov']],
     ['Fixes', ['weatherFix', 'rainFix', 'rain_fix']],
     ['Owned content', ['ultimateEdition', 'addOnPack']],

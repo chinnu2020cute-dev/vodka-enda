@@ -61,6 +61,7 @@ fn layer_default(def: &Setting) -> Option<&'static str> {
     match def.key {
         "panel_position" => Some("top-left"),
         "overlay_opacity" => Some("80%"),
+        "menu_quit" => Some("on"),
         _ => def.target.layer_default(),
     }
 }
@@ -447,6 +448,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "panel_position" => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
             "menu_scale" => panels::parse_percent_env(&text, 75, 115),
             "overlay_opacity" => panels::parse_percent_env(&text, 40, 100),
+            "menu_quit" => match text.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => Some(0.0),
+                "1" | "on" | "true" | "yes" => Some(1.0),
+                _ => None,
+            },
             _ => panels::parse_percent_env(&text, 75, 200),
         },
         Target::PerfAlerts => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),

@@ -4,6 +4,7 @@
 
 - **Ultrawide off with Auto resolution**: stop Auto from selecting an ultrawide output and enabling any-resolution patches despite the toggle being off. Ultrawide on still uses the monitor's resolution; explicit resolutions and 16:10 display support are unchanged. The launcher's output preview and VRAM estimate follow the same selection.
 - **`LARP_MESH_LINK`**: changing the switch no longer reuses pipelines recorded with its previous value; the next start checks them again.
+- **Quit button in the VODKA menu (#450)**: the VODKA (F10) settings menu has a red **Quit** button beside **Close**. It first opens a "Quit the game?" window in the middle of the menu: Enter (A on a controller) or the window's **Quit** button closes the game to the desktop the way the window's close button does, and Esc or **Cancel** closes the window and keeps the menu open. F10 (with or without Shift) only opens and closes the menu, so a Shift held to sprint never asks to quit. On a controller, press RB past the last tab, or LB back from the first (Tab on a keyboard), to reach the Quit button; it lights red in place of the tab, and A asks. LB and RB are pressed one at a time: they are the usual tab buttons, not a combination. To hide the button, turn off **Quit button in the VODKA menu** in the launcher's Settings > Game or **Quit button** in F10 > Display > Overlays, or set `LARP_MENU_QUIT=off`; LB and RB then wrap round the tabs again.
 
 ## 1.5.0-pre.2 — upstream VODKA 0.8.1 shader GPU passes, experimental XeSS 6x frame generation, launcher fixes
 
