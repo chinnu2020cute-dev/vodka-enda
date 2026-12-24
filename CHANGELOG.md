@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — fixes and AMD shader work from skuza/vodka 0.9.2
+
+Ports over 70 selected changes from skuza/vodka 0.9.0 to 0.9.2 (GPL-3.0), with their authors kept in the commits. Built and covered by the automated tests; not yet tried or measured in the game.
+
+**Shaders are translated again once.** The shader translator changed, so the first start after updating rebuilds the shader and pipeline caches: run **Prepare Shaders** in the launcher once, or expect a long first load.
+
+- **Large Radeon compute programs**: arithmetic that is repeated in sibling branches is done once. Its authors measured one screen probe pass at under 0.12 ms instead of 0.72 ms on an RX 7900 GRE. `LARP_PLACE_VALUES=0` turns it off.
+- **Picture**: asphalt no longer flashes with single dark pixels under headlights; distant windows no longer stay white or flash at night (`LARP_WINDOW_FENCE=0` turns it off); the object draw distance you chose is kept after a world load instead of going back to 100%; Rain fix keeps the rainy sky and the rain in step.
+- **Stability**: two known script crashes, one of them in the in-game console mission, are passed over where the game's own code has a way out (`LARP_SCRIPT_GUARD=0` turns it off; whether that mission can then be finished is not confirmed); readback copies wait for the shader writes before them; texture release goes on after a known assertion; refused heap ownership is rolled back.
+- **Memory and CPU**: idle texture read buffers are freed when the PC has under 2 GiB of memory left; shadow memory scans use AVX2; no lock for objects without private data; the controller is looked for less often while none is connected.
+- **Remove letterboxing (off by default)**: takes the black bars off cutscenes and the idle camera. In the launcher under Display, or `LARP_NO_LETTERBOX=1`. Game version 1.0.2.1 only. Found by DriveLab, ported by way of skuza/vodka.
+- **Launcher**: mod profiles, undone as a whole when a switch fails; total playtime, kept on this PC only, with a reset; a damaged settings file is backed up before it is replaced, and invalid values in it are repaired instead of blocking Play; save backups are never deleted; a warning for single-channel memory; clearer crash advice; Stop asks the game to close before ending it.
+- **Overlays and input**: a memory warning dismissed in F9 stays dismissed; F9 counts only frames that were really presented; scroll wheel presses are dropped when the direction reverses; HDR reports SDR to the game when HDR10 could not be turned on.
+
 ## 1.5.0-pre.3 — MVFG frame generation, raw reflections for Ray Reconstruction, shadow, texture and water fixes
 
 Ports MVFG frame generation, raw ray reflections (both experimental) and three picture fixes from larp-more-better v0.8.x (GPL-3.0). Not yet measured or tested in a full play session.
