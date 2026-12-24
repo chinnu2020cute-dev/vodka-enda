@@ -469,16 +469,19 @@ impl Config {
     /// own settings, and window restoration uses it before bootstrap takes the lock.
     pub fn read_saved(base: &Path) -> Result<Option<Self>> {
         let path = base.join("launcher-config.json");
-        match fs::read_to_string(&path) {
-            Ok(json) => {
-                // Windows editors may add a UTF-8 byte order mark on each save.
-                serde_json::from_str(json.trim_start_matches('\u{feff}'))
-                    .map(Some)
-                    .with_context(|| format!("Reading {}", path.display()))
-            }
+        match fs::read(&path) {
+            Ok(bytes) => Self::parse_saved(&bytes)
+                .map(Some)
+                .with_context(|| format!("Reading {}", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
         }
+    }
+
+    fn parse_saved(bytes: &[u8]) -> Result<Self> {
+        // Windows editors may add a UTF-8 byte order mark on each save.
+        let json = std::str::from_utf8(bytes)?;
+        Ok(serde_json::from_str(json.trim_start_matches('\u{feff}'))?)
     }
 
     pub fn load(base: &Path) -> Result<Self> {
@@ -508,58 +511,30 @@ impl Config {
             self.language = default_language();
             dirty = true;
         }
-        let migrated = self.migrate_profiles();
-        Ok(self.repair_saved() || migrated || dirty)
+        dirty |= self.repair_saved();
+        Ok(self.migrate_profiles() || dirty)
     }
 
-    /// Older configs and hand-edited files can hold values this build rejects.
-    /// Repair here what [`Self::migrate_launch`] does not, so one unknown value cannot block every save and the
-    /// Play button. Custom environment variables are the user's own text and
-    /// stay for them to correct.
+    /// Older configs, hand-edited files and inactive profiles can hold values
+    /// this build rejects. Repair here what [`Self::migrate_launch`] does not,
+    /// and before the profile migration, so one unknown value cannot turn a
+    /// default config into "Profile 1", break a profile switch, or block every
+    /// save and the Play button. Custom environment variables are the user's
+    /// own text and stay for them to correct.
     fn repair_saved(&mut self) -> bool {
-        let defaults = LaunchOptions::default();
-        let launch = &mut self.launch;
-        let mut dirty = false;
-        let mut repair = |bad: bool, fix: &mut dyn FnMut()| {
-            if bad {
-                fix();
-                dirty = true;
-            }
-        };
-        repair(!CONSOLES.contains(&launch.console.as_str()), &mut || {
-            launch.console = defaults.console.clone();
-        });
-        repair(!resolution_supported(&launch.resolution), &mut || {
-            launch.resolution = DEFAULT.into();
-        });
-        repair(!DLSS_PRESETS.contains(&launch.dlss_preset.as_str()), &mut || {
-            launch.dlss_preset = DEFAULT.into();
-        });
-        repair(!DLSS_INT8_MODES.contains(&launch.dlss_int8.as_str()), &mut || {
-            launch.dlss_int8 = defaults.dlss_int8.clone();
-        });
-        repair(!graphics_preset_supported(&launch.graphics_preset), &mut || {
-            launch.graphics_preset = String::new();
-        });
-        repair(launch.mip_bias.is_some_and(|value| !value.is_finite()), &mut || {
-            launch.mip_bias = None;
-        });
-        repair(!budget_mb_supported(launch.stream_budget), &mut || {
-            launch.stream_budget = None;
-        });
-        repair(!budget_mb_supported(launch.card_budget), &mut || {
-            launch.card_budget = None;
-        });
-        repair(!dstorage_supported(launch.dstorage_cache_gb), &mut || {
-            launch.dstorage_cache_gb = None;
-        });
-        let theme = &mut self.theme;
-        repair(!theme_preset_supported(&theme.preset), &mut || {
-            theme.preset = Theme::default().preset;
-        });
-        let colors = theme.colors.len();
-        theme.colors.retain(|key, value| valid_theme_color(key, value));
-        dirty || theme.colors.len() != colors
+        let mut dirty = repair_launch(&mut self.launch);
+        for profile in self.profiles.values_mut() {
+            dirty |= repair_launch(&mut profile.launch);
+        }
+        if !theme_preset_supported(&self.theme.preset) {
+            self.theme.preset = Theme::default().preset;
+            dirty = true;
+        }
+        let colors = self.theme.colors.len();
+        self.theme
+            .colors
+            .retain(|key, value| valid_theme_color(key, value));
+        dirty || self.theme.colors.len() != colors
     }
 
     pub(crate) fn migrate_launch(&mut self) -> bool {
@@ -609,7 +584,7 @@ impl Config {
         let saved = self;
         let mut bytes = serde_json::to_vec_pretty(saved)?;
         bytes.push(b'\n');
-        settings::atomic_write(&base.join("launcher-config.json"), &bytes)
+        write_config(&base.join("launcher-config.json"), &bytes, backup_unreadable)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -736,6 +711,45 @@ impl Config {
     }
 }
 
+fn repair_launch(launch: &mut LaunchOptions) -> bool {
+    let defaults = LaunchOptions::default();
+    let mut dirty = false;
+    let mut repair = |bad: bool, fix: &mut dyn FnMut()| {
+        if bad {
+            fix();
+            dirty = true;
+        }
+    };
+    repair(!CONSOLES.contains(&launch.console.as_str()), &mut || {
+        launch.console = defaults.console.clone();
+    });
+    repair(!resolution_supported(&launch.resolution), &mut || {
+        launch.resolution = DEFAULT.into();
+    });
+    repair(!DLSS_PRESETS.contains(&launch.dlss_preset.as_str()), &mut || {
+        launch.dlss_preset = DEFAULT.into();
+    });
+    repair(!DLSS_INT8_MODES.contains(&launch.dlss_int8.as_str()), &mut || {
+        launch.dlss_int8 = defaults.dlss_int8.clone();
+    });
+    repair(!graphics_preset_supported(&launch.graphics_preset), &mut || {
+        launch.graphics_preset = String::new();
+    });
+    repair(launch.mip_bias.is_some_and(|value| !value.is_finite()), &mut || {
+        launch.mip_bias = None;
+    });
+    repair(!budget_mb_supported(launch.stream_budget), &mut || {
+        launch.stream_budget = None;
+    });
+    repair(!budget_mb_supported(launch.card_budget), &mut || {
+        launch.card_budget = None;
+    });
+    repair(!dstorage_supported(launch.dstorage_cache_gb), &mut || {
+        launch.dstorage_cache_gb = None;
+    });
+    dirty
+}
+
 fn resolution_supported(value: &str) -> bool {
     value == DEFAULT
         || SETTINGS.iter().any(|def| {
@@ -767,6 +781,84 @@ fn budget_mb_supported(amount: Option<u64>) -> bool {
 
 fn dstorage_supported(amount: Option<u64>) -> bool {
     amount.is_none_or(|amount| amount <= MAX_CACHE_GB)
+}
+
+fn read_existing(path: &Path) -> Result<Option<Vec<u8>>> {
+    // A scanner can briefly hold the file open, as persist_staged already
+    // allows for on replace; give reads the same bounded retry so a save
+    // that used to succeed does not start failing on a transient lock.
+    let mut retries = 20;
+    loop {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 =>
+            {
+                retries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Opening {}", path.display()));
+            }
+        }
+    }
+}
+
+fn write_config(
+    path: &Path,
+    bytes: &[u8],
+    backup: impl FnOnce(&Path, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let existing = read_existing(path)?;
+    // Parseable settings with invalid values are repaired on load.
+    if let Some(original) = &existing && Config::parse_saved(original).is_err() {
+        backup(path, original)?;
+    }
+    let staged = settings::stage_write(path, bytes)?;
+    // An editor can change the file outside the launcher lock. Recheck
+    // before every replacement attempt, including retries after a lock.
+    settings::persist_staged(staged, path, || {
+        ensure!(
+            read_existing(path)? == existing,
+            "{} changed while saving; refusing to overwrite it",
+            path.display()
+        );
+        Ok(())
+    })
+}
+
+/// Bootstrap falls back to defaults on a parse error. Preserve the original
+/// bytes before the first save so the user can still repair the file.
+fn backup_unreadable(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    for index in 0u64.. {
+        let name = if index == 0 {
+            "launcher-config.json.bak".to_owned()
+        } else {
+            format!("launcher-config.json.bak.{index}")
+        };
+        let backup = path.with_file_name(name);
+        let context = || format!("Preserving unreadable {} as {}", path.display(), backup.display());
+        let mut file = match fs::File::create_new(&backup) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).with_context(context),
+        };
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&backup);
+            return Err(error).with_context(context);
+        }
+        eprintln!(
+            "Preserved unreadable {} as {}",
+            path.display(),
+            backup.display()
+        );
+        return Ok(());
+    }
+    unreachable!("a free backup name always exists")
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
@@ -1262,6 +1354,100 @@ mod tests {
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
         );
+    }
+
+    #[test]
+    fn save_preserves_an_unparseable_config_before_overwriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        let backup = dir.path().join("launcher-config.json.bak");
+        // One trailing comma makes every profile and path in here unreadable.
+        let corrupt = br#"{"activeProfile":"Profile 1","profiles":{"Profile 1":{}},}"#;
+        fs::write(&path, corrupt).unwrap();
+        assert!(Config::read_saved(dir.path()).is_err());
+
+        let mut config = Config::default();
+        config.save(dir.path()).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), corrupt);
+        assert_eq!(Config::read_saved(dir.path()).unwrap(), Some(config.clone()));
+
+        // The repaired file is parseable now: later saves add no backups
+        // and never touch the preserved copy.
+        config.language = "de".into();
+        config.save(dir.path()).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), corrupt);
+        assert!(!dir.path().join("launcher-config.json.bak.1").exists());
+
+        // Corrupting it again preserves the new bytes beside the old copy.
+        fs::write(&path, b"{").unwrap();
+        config.save(dir.path()).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), corrupt);
+        assert_eq!(
+            fs::read(dir.path().join("launcher-config.json.bak.1")).unwrap(),
+            b"{"
+        );
+    }
+
+    #[test]
+    fn save_preserves_invalid_utf8_config_bytes_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = [0xff, 0xfe, b'{', 0x80, b'}'];
+        fs::write(dir.path().join("launcher-config.json"), bytes).unwrap();
+        Config::default().save(dir.path()).unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("launcher-config.json.bak")).unwrap(),
+            bytes
+        );
+        assert!(Config::read_saved(dir.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn save_creates_no_backup_for_a_missing_or_parseable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("launcher-config.json.bak");
+        Config::default().save(dir.path()).unwrap();
+        assert!(!backup.exists());
+
+        // Parseable JSON with an invalid value is repaired on load, not
+        // backed up on every save.
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            concat!("\u{feff}\u{feff}", r#"{"launch":{"console":"bogus"}}"#),
+        )
+        .unwrap();
+        Config::default().save(dir.path()).unwrap();
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn failed_backup_leaves_unreadable_config_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(&path, b"{").unwrap();
+        let error = write_config(&path, b"{}", |_, bytes| {
+            // A regular file cannot serve as the backup directory.
+            backup_unreadable(&path.join("launcher-config.json"), bytes)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("Preserving unreadable"));
+        assert_eq!(fs::read(path).unwrap(), b"{");
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_a_config_changed_after_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(&path, b"{").unwrap();
+        let edited = br#"{"language":"de"}"#;
+        let error = write_config(&path, b"{}", |path, bytes| {
+            backup_unreadable(path, bytes)?;
+            fs::write(path, edited)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("changed while saving"));
+        assert_eq!(fs::read(path).unwrap(), edited);
+        assert_eq!(fs::read(dir.path().join("launcher-config.json.bak")).unwrap(), b"{");
     }
 
     #[cfg(windows)]
