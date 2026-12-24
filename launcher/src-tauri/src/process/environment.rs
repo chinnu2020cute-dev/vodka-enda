@@ -94,6 +94,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_GAME_LANGUAGE",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
+    "LARP_NO_LETTERBOX",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
@@ -570,6 +571,9 @@ fn build_for_adapter(
     }
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
+    }
+    if launch.no_letterbox {
+        child.env("LARP_NO_LETTERBOX", "1");
     }
     if !launch.allow_tearing {
         child.env("LARP_NO_TEARING", "1");
