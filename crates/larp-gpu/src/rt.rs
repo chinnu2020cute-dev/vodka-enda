@@ -4189,14 +4189,18 @@ fn apply_rehydrate_fast_build(top: bool, flags: u32) -> u32 {
     (flags & !fast_trace) | fast_build
 }
 
-/// Defer BLAS-only RT builds and copies onto thin command lists and coalesce
-/// consecutive BLAS waves (`LARP_RT_DEFER_COALESCE`, default on;
-/// `0`/`off`/`false`/`no` restores synchronous `Recorded::on` recording, global
-/// `title_scratch` barriers, and uncapped layer scratch).
+/// Opt-in: defer BLAS-only RT builds and copies onto thin command lists and coalesce
+/// consecutive BLAS waves when `LARP_RT_DEFER_COALESCE=1/on/true/yes` (default off:
+/// synchronous `Recorded::on` recording, global `title_scratch` barriers, and uncapped
+/// layer scratch).
+///
+/// Off by default because a brand-new deferred BLAS stays out of [`live`] until its own
+/// list is translated: a top level recorded meanwhile on another list leaves it out,
+/// though the title submits the lists in a valid order.
 fn parse_rt_defer_coalesce(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
@@ -5891,9 +5895,12 @@ mod build_batch_tests {
 
     #[test]
     fn rt_defer_coalesce_env_parsing() {
-        assert!(super::parse_rt_defer_coalesce(None));
+        assert!(!super::parse_rt_defer_coalesce(None));
+        assert!(!super::parse_rt_defer_coalesce(Some("")));
         assert!(super::parse_rt_defer_coalesce(Some("1")));
         assert!(super::parse_rt_defer_coalesce(Some("true")));
+        assert!(super::parse_rt_defer_coalesce(Some(" ON ")));
+        assert!(super::parse_rt_defer_coalesce(Some("yes")));
         assert!(!super::parse_rt_defer_coalesce(Some("0")));
         assert!(!super::parse_rt_defer_coalesce(Some("off")));
         assert!(!super::parse_rt_defer_coalesce(Some("FALSE")));
