@@ -10,6 +10,7 @@ import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback
 import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
+import { resetPlaytime } from './pages/settings-launcher-rows'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
 import { gameFileWarning, launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
@@ -226,6 +227,8 @@ function updateChrome(): void {
   const metaEl = el('topbar-meta')
   if (titleEl) titleEl.innerHTML = getPageTitleHtml()
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
+  const resetTime = el<HTMLButtonElement>('reset-playtime')
+  if (resetTime) resetTime.disabled = isBusyProcess() || state.updateInstalling
   const recheck = el<HTMLButtonElement>('setup-recheck')
   if (recheck) {
     recheck.hidden = state.tab !== 'System' || state.subTab === 'Runtimes'
@@ -903,6 +906,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'setup-apply-all':
       await runSetupAction(name, triggerBtn)
       updateSystemBadge()
+      break
+    case 'reset-playtime':
+      await resetPlaytime()
       break
     case 'show-saves':
       if (state.pathStates.dataDir.state !== 'ok') {
