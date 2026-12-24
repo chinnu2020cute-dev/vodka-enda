@@ -50,6 +50,12 @@ export const settingCopy: Record<string, SettingCopy> = {
     impact: { GPU: 2, VRAM: 2 },
     tag: 'Beta',
   },
+  raw_reflections: {
+    label: 'Raw ray reflections',
+    description:
+      'Experimental. Gives Ray Reconstruction the reflections as traced, not as denoised by the game. Restart the game after turning this or Ray Reconstruction on or off: raw reflections are noisy without it.',
+    tag: 'Beta',
+  },
   frame_generation: {
     label: 'Frame generation',
     description:
