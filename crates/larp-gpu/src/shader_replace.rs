@@ -208,6 +208,10 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// `CS_GenerateMaterialMasks`, the one program raw reflections change (`crate::rr::raw`) that
+/// VODKA's pack replaces too.
+const RAW_MATERIAL: ReplacementKey = (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute");
+
 // iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
 // RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
 // null slot and shared constant-buffer view from view_heap_layout.hlsli.
@@ -218,6 +222,10 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
 }
 
 fn active_key(key: ReplacementKey) -> bool {
+    // Raw reflections translate this program differently: a replacement would undo that.
+    if key == RAW_MATERIAL {
+        return !larp_shader::emit::rr_raw_on();
+    }
     if key == FACE_RIG {
         return face_rig_supported(
             larp_shader::emit::host_is_amd(),
@@ -1049,7 +1057,10 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{FACE_RIG, File, ReplacementHash, active_key, face_rig_supported, identity_of, key, preferred, retired};
+    use super::{
+        FACE_RIG, FOLDER, File, RAW_MATERIAL, ReplacementHash, active_key, face_rig_supported, file, identity_of, key,
+        preferred, retired,
+    };
     use std::collections::HashMap;
     use std::path::PathBuf;
 
@@ -1102,6 +1113,45 @@ mod tests {
         let without_face = identity_of(None, &files);
         files.insert(FACE_RIG, dummy(9));
         assert_eq!(identity_of(None, &files) != without_face, active_key(FACE_RIG));
+    }
+
+    /// Each case in a process of its own: raw reflections are on or off for a whole run.
+    #[test]
+    fn material_masks_are_left_out_only_where_raw_reflections_are_on() {
+        const CASE: &str = "LARP_TEST_RAW_MATERIAL";
+        let Ok(case) = std::env::var(CASE) else {
+            for case in ["off", "refused", "on"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "shader_replace::tests::material_masks_are_left_out_only_where_raw_reflections_are_on"])
+                    .env(CASE, case)
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && text.contains("1 passed"), "{case}: {text}");
+            }
+            return;
+        };
+        let other = (ReplacementHash(42), "compute");
+        let with = || HashMap::from([(RAW_MATERIAL, dummy(7)), (other, dummy(4))]);
+        assert!(FOLDER.set(Ok(with())).is_ok());
+        match case.as_str() {
+            "off" => {}
+            // Asked for, but this run could not have them: the replacement stays.
+            "refused" => {
+                crate::rr::raw::ask(Some(true));
+                crate::rr::raw::refuse("a test".to_owned());
+            }
+            // What `raw::arm` tells the translator.
+            "on" => larp_shader::emit::set_rr_raw(),
+            _ => panic!("{case}"),
+        }
+        let raw = case == "on";
+        let used = |hash| file(hash, "compute").map(|f| f.bytes[0]);
+        assert_eq!(used("f0c91b4d2578f5bf"), (!raw).then_some(7));
+        assert_eq!(used("000000000000002a"), Some(4));
+        // The warm manifest's identity says which of the two runs.
+        let without = HashMap::from([(other, dummy(4))]);
+        assert_eq!(identity_of(None, &with()) == identity_of(None, &without), raw);
     }
 
     #[test]
