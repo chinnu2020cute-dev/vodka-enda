@@ -3133,7 +3133,7 @@ pub use thin::translators_awaited;
 /// Demand boosts granted to translators since start (hitch reports).
 pub(crate) use thin::boosts as thin_boosts;
 /// Queue an external operation onto an open thin list in command order.
-pub(crate) use thin::defer_external_with;
+pub(crate) use thin::{can_defer_external, defer_external_with, defer_rt_record};
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).

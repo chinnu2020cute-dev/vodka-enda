@@ -15988,6 +15988,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             mip_early::line();
+            crate::rt::coalesce_line();
             crate::slotfree::line(frames);
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
