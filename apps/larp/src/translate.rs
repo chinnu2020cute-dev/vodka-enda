@@ -410,6 +410,25 @@ fn translate_programs(
     }
 }
 
+/// Says once per program why its shared values were not placed
+/// (`LARP_PLACE_VALUES`): a program may be made in more than one form.
+fn report_placement_skip() {
+    static REPORTED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if let Some((hash, reason)) = emit::take_placement_skip()
+        && REPORTED.lock().unwrap_or_else(|e| e.into_inner()).insert(hash)
+    {
+        match reason {
+            emit::PlacementSkip::LoopLimit => {
+                eprintln!("shader {hash:016x}: skipped value placement (more than 64 loops)");
+            }
+            emit::PlacementSkip::Pressure { before, after } => {
+                eprintln!("shader {hash:016x}: rolled back value placement (peak live scalars {before} -> {after})");
+            }
+        }
+    }
+}
+
 /// [`translate_programs`] of one program: whether it was emitted.
 fn translate_program(
     container: &Container,
@@ -485,7 +504,9 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                let result = emit::emit(container, p, &program, &s, &i, &r);
+                report_placement_skip();
+                match result {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
