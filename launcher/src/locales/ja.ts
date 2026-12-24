@@ -2149,7 +2149,7 @@ export default {
   "Default (as the rest)": "Default (as the rest)",
   "Default (1.0)": "Default (1.0)",
   "VODKA-RDNA releases": "VODKA-RDNA releases",
-  "VODKA-RDNA releases on GitHub (VGLALALA/vodka-rdna)": "VODKA-RDNA releases on GitHub (VGLALALA/vodka-rdna)",
+  "VODKA-RDNA releases on git.gtahub.st (VGLALALA/vodka-rdna)": "VODKA-RDNA releases on git.gtahub.st (VGLALALA/vodka-rdna)",
   "Releases": "Releases",
   "Release notes": "Release notes",
   "No release notes were provided.": "No release notes were provided.",
