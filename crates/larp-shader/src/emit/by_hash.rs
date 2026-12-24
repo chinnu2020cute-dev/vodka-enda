@@ -5,7 +5,7 @@
 //!
 //! Three kinds of rule, each with the key available where it is consulted:
 //!
-//! - Replaced code ([`CODE`], [`SUN_TILE_PACK`], [`WATER_TAPS`]): a stretch of the program's GFX10 code is
+//! - Replaced code ([`CODE`], [`SUN_TILE_PACK`], [`WATER_TAPS`], [`WIDE_TILES`]): a stretch of the program's GFX10 code is
 //!   swapped for other GFX10 code before decoding (a program may have several such stretches),
 //!   on a host of 32-lane waves or on every host as the rule says ([`replace_code`],
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
@@ -135,6 +135,63 @@ fn water_tap_rules(
         .filter(move |r| r.len == len && r.fnv == fnv && enabled())
 }
 
+// Lighting tiles are 16 pixels wide. An eight-bit column wraps at pixel 4096,
+// leaving the right edge unlit at 5120x2160. Upstream VODKA v0.9.x switched both
+// native programs and shader replacements to a 9-bit column format (bits 0..=8 x,
+// 9..=16 y, 17..=31 flags with bit 0 implicitly set). Both writers
+// (`b8f3f7979d6bbc50` and unreplaced `4e9b58cc637d9272`) and all 32 readers share
+// the same buffer, so this table applies on every host when wide shadow tiles
+// are active (detected by `shader_replace::open()` from the active shader pack).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileRole {
+    Writer,
+    Reader,
+}
+
+pub(crate) struct WideTile {
+    /// Used by the table audit. Translation applies both roles together.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub role: TileRole,
+    pub code: Code,
+}
+
+const WIDE_TILES: &[WideTile] = include!("by_hash/wide_tiles.rs");
+
+static WIDE_SHADOW_TILES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WIDE_SHADOW_TILES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets whether translated lighting-tile writers and readers use the 9-bit wide
+/// tile-list format introduced in upstream VODKA v0.9.x. Call once before any
+/// shader translation runs.
+pub fn set_wide_shadow_tiles(on: bool) {
+    WIDE_SHADOW_TILES.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the 9-bit wide shadow tile-list format is active.
+pub fn wide_shadow_tiles_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_WIDE_SHADOW_TILES.get() {
+        return v;
+    }
+    WIDE_SHADOW_TILES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn wide_tile_rules(
+    len: usize,
+    fnv: u64,
+    enabled: impl Fn() -> bool,
+) -> impl Iterator<Item = &'static Code> {
+    WIDE_TILES
+        .iter()
+        .map(|t| &t.code)
+        .filter(move |r| r.len == len && r.fnv == fnv && enabled())
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules for a program's GFX10 code as stored, on this host, in the table's
@@ -146,6 +203,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, sun_tile_pack)
         .chain(water_tap_rules(len, fnv, water_taps_enabled))
+        .chain(wide_tile_rules(len, fnv, wide_shadow_tiles_on))
 }
 
 fn code_rules_with(
@@ -1485,5 +1543,134 @@ mod cube_array_tests {
             assert_eq!(lowering_of(h).cube_array_sample, cube_arrays_on().then_some(offset));
         }
         assert_eq!(lowering_of(0).cube_array_sample, None);
+    }
+}
+
+#[cfg(test)]
+mod wide_tiles_tests {
+    use super::*;
+
+    fn with_wide_shadow_tiles(on: Option<bool>, f: impl FnOnce()) {
+        struct Guard(Option<bool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_WIDE_SHADOW_TILES.set(self.0);
+            }
+        }
+        let _guard = Guard(TEST_WIDE_SHADOW_TILES.replace(on));
+        f();
+    }
+
+    #[test]
+    fn the_wide_tiles_table_is_well_formed_and_clear_of_the_other_tables() {
+        let writers = WIDE_TILES.iter().filter(|t| t.role == TileRole::Writer).count();
+        assert_eq!((writers, WIDE_TILES.len() - writers), (2, 34));
+        let mut programs = std::collections::HashSet::new();
+        for (i, tile) in WIDE_TILES.iter().enumerate() {
+            let c = &tile.code;
+            programs.insert((c.len, c.fnv));
+            assert!(c.every_host);
+            assert!(c.from < c.to && c.to <= c.len);
+            assert_eq!(c.from % 4, 0);
+            assert_eq!(c.to - c.from, std::mem::size_of_val(c.words));
+
+            for other in CODE
+                .iter()
+                .chain(SUN_TILE_PACK)
+                .chain(WATER_TAPS)
+                .chain(WIDE_TILES[..i].iter().map(|t| &t.code))
+            {
+                if (c.len, c.fnv) == (other.len, other.fnv) {
+                    assert!(
+                        c.to <= other.from || other.to <= c.from,
+                        "program {:#x}:{:#x}: {:#x}..{:#x} overlaps {:#x}..{:#x}",
+                        c.len, c.fnv, c.from, c.to, other.from, other.to
+                    );
+                }
+            }
+        }
+        assert_eq!(programs.len(), 34);
+    }
+
+    #[test]
+    fn wide_tiles_toggle_applies_and_keys_only_when_enabled() {
+        let check_off = || {
+            for tile in WIDE_TILES {
+                let c = &tile.code;
+                let active = code_rules_for(c.len, c.fnv);
+                assert_eq!(active.filter(|r| r.from == c.from && r.words == c.words).count(), 0);
+                let mut key = Feed(blake3::Hasher::new());
+                assert!(!feed_code(&mut key, c.len, c.fnv));
+            }
+        };
+        let check_on = || {
+            for tile in WIDE_TILES {
+                let c = &tile.code;
+                let active = code_rules_for(c.len, c.fnv);
+                assert_eq!(active.filter(|r| r.from == c.from && r.words == c.words).count(), 1);
+                let mut key = Feed(blake3::Hasher::new());
+                assert!(feed_code(&mut key, c.len, c.fnv));
+                assert!(wide_tile_rules(c.len, c.fnv ^ 1, wide_shadow_tiles_on).next().is_none());
+                assert!(wide_tile_rules(c.len + 4, c.fnv, wide_shadow_tiles_on).next().is_none());
+            }
+        };
+        with_wide_shadow_tiles(Some(false), || {
+            super::super::lower::with_forced_wave32(check_off);
+            super::super::lower::with_lane_pairs(check_off);
+        });
+        with_wide_shadow_tiles(Some(true), || {
+            super::super::lower::with_forced_wave32(check_on);
+            super::super::lower::with_lane_pairs(check_on);
+        });
+    }
+
+    #[test]
+    fn the_widened_word_decodes_as_the_titles_below_256_and_whole_up_to_511() {
+        let old_word = |x: u32, y: u32, flags: u32| (y << 8) | x | (flags << 16);
+        let old_fields = |w: u32| (w & 0xFF, (w >> 8) & 0xFF, w >> 16);
+        let word = |x: u32, y: u32, flags: u32| x | (y << 9) | ((flags << 16) & 0xFFFE_0000);
+        let fields = |w: u32| (w & 0x1FF, (w >> 9) & 0xFF, (w >> 16) | 1);
+        let flags = [
+            0x0001, 0x0003, 0x0005, 0x0009, 0x0011, 0x0021, 0x0041, 0x0081, 0x0101, 0x0201,
+            0x0401, 0x0801, 0x1001, 0x2001, 0x4001, 0x8001, 0xFFFF, 0x2005, 0x7FFF, 0xAAAB,
+            0x5555, 0x0A41, 0x8E2D, 0x4C07,
+        ];
+        for y in 0..256 {
+            for x in 0..512 {
+                for &f in &flags {
+                    assert_eq!(fields(word(x, y, f)), (x, y, f), "({x}, {y}, {f:#x})");
+                    if x < 256 {
+                        assert_eq!(fields(word(x, y, f)), old_fields(old_word(x, y, f)));
+                    }
+                }
+            }
+        }
+        assert_eq!(old_fields(old_word(256 + 7, 4, 1)), (7, 5, 1));
+    }
+
+    #[test]
+    fn the_wide_tiles_patched_code_decodes() {
+        let mut programs: Vec<(usize, u64)> =
+            WIDE_TILES.iter().map(|t| (t.code.len, t.code.fnv)).collect();
+        programs.sort_unstable();
+        programs.dedup();
+        assert_eq!(programs.len(), 34);
+        for (len, fnv) in programs {
+            let mut code: Vec<u8> = std::iter::repeat_n(S_NOP.to_le_bytes(), len / 4)
+                .flatten()
+                .collect();
+            code[len - 4..len].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+            let rules: Vec<&Code> = WIDE_TILES
+                .iter()
+                .map(|t| &t.code)
+                .filter(|r| (r.len, r.fnv) == (len, fnv))
+                .collect();
+            for r in &rules {
+                assert!(r.to <= len - 4, "{len}:{fnv:#x} patch overwrites trailing s_endpgm");
+            }
+            apply_code_rules(&mut code, rules);
+            crate::gfx10::decode(&code)
+                .unwrap_or_else(|e| panic!("WIDE_TILES {len}:{fnv:#x}: {e:?}"));
+        }
     }
 }

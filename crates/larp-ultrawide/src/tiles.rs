@@ -5,7 +5,19 @@
 //! found by their instructions and rewritten as the title hands them to the device.
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+
+static WIDE_TILES_HANDLED: AtomicBool = AtomicBool::new(false);
+
+/// Disables the legacy bit-30 `>4096 px` tile hook when 9-bit wide shadow tiles
+/// are already handled by the active shader pack and translator.
+pub fn set_wide_tiles_handled(handled: bool) {
+    WIDE_TILES_HANDLED.store(handled, Release);
+}
+
+pub fn wide_tiles_handled() -> bool {
+    WIDE_TILES_HANDLED.load(Acquire)
+}
 
 use crate::sys::VirtualProtect;
 
@@ -299,7 +311,7 @@ unsafe extern "system" fn stream(this: usize, desc: *const [usize; 2], iid: usiz
 pub unsafe extern "system" fn create_device(adapter: usize, params: usize, iid: usize, out: *mut *const *const usize) -> i32 {
     let real: CreateDevice = unsafe { std::mem::transmute(*((GAME.load(Relaxed) + CREATE_DEVICE_IAT) as *const usize)) };
     let hr = unsafe { real(adapter, params, iid, out) };
-    if hr >= 0 && !out.is_null() && !unsafe { *out }.is_null() {
+    if hr >= 0 && !out.is_null() && !unsafe { *out }.is_null() && !wide_tiles_handled() {
         // object -> vtable
         let table = unsafe { **out } as *mut usize;
         let mine = [compute as *const () as usize, compute_x as *const () as usize, stream as *const () as usize];

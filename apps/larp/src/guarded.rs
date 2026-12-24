@@ -15,14 +15,29 @@ use larp_hle::modules::d3d12x::shader_replace;
 // GUARDED, STRAND_SIM, and RDNA_OPT: (`<hash>.<stage>`, the container, its `.views`), made by build.rs.
 include!(concat!(env!("OUT_DIR"), "/guarded.rs"));
 
-fn built_in_all() -> Vec<(&'static str, &'static [u8], &'static str)> {
-    GUARDED.iter().chain(STRAND_SIM.iter()).chain(RDNA_OPT.iter()).copied().collect()
+fn built_in_all_for(wide_shadow_tiles: bool) -> Vec<(&'static str, &'static [u8], &'static str)> {
+    GUARDED
+        .iter()
+        .map(|&entry| {
+            if wide_shadow_tiles && entry.0 == A1B20BC4_WIDE.0 {
+                A1B20BC4_WIDE
+            } else {
+                entry
+            }
+        })
+        .chain(STRAND_SIM.iter().copied())
+        .chain(RDNA_OPT.iter().copied())
+        .collect()
 }
 
-/// Opens the replacement shaders: these, and the folder's.
+/// Opens the replacement shaders: the folder first (to detect the shadow
+/// tile-list ABI), then the matching built-in shaders.
 pub fn open() -> anyhow::Result<()> {
-    shader_replace::built_in(&built_in_all());
-    shader_replace::open().map_err(anyhow::Error::msg)
+    shader_replace::open().map_err(anyhow::Error::msg)?;
+    let wide = larp_shader::emit::wide_shadow_tiles_on();
+    larp_ultrawide::set_wide_tiles_handled(wide);
+    shader_replace::built_in(&built_in_all_for(wide));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -34,9 +49,29 @@ mod tests {
         assert_eq!(GUARDED.len(), 13);
         assert_eq!(STRAND_SIM.len(), 4);
         assert_eq!(RDNA_OPT.len(), 11);
-        let all = built_in_all();
-        assert_eq!(all.len(), 28);
-        assert_eq!(shader_replace::built_in(&all), all.len());
+        let narrow = built_in_all_for(false);
+        let wide = built_in_all_for(true);
+        assert_eq!(narrow.len(), 28);
+        assert_eq!(wide.len(), 28);
+        assert_eq!(shader_replace::built_in(&wide), wide.len());
+
+        let has_const = |name: &str, dxil: &[u8], target: i32| {
+            let c = larp_shader::Container::parse(dxil).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(c.part(larp_shader::FourCC::PSV0).is_some(), "{name}: missing PSV0");
+            let p = larp_shader::DxilProgram::parse(
+                c.part(larp_shader::FourCC::DXIL).unwrap_or_else(|| panic!("{name}: missing DXIL")).data,
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            larp_shader::dxil::bitcode_has_i32_const(p.bitcode, target)
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+        };
+        for &(name, dxil, _) in &wide {
+            let _ = has_const(name, dxil, 8176);
+        }
+        let a1_narrow = narrow.iter().find(|e| e.0 == A1B20BC4_WIDE.0).unwrap().1;
+        let a1_wide = wide.iter().find(|e| e.0 == A1B20BC4_WIDE.0).unwrap().1;
+        assert!(!has_const("a1b20bc47e3c9597.narrow", a1_narrow, 8176));
+        assert!(has_const("a1b20bc47e3c9597.wide", a1_wide, 8176));
     }
 
     /// What only a committed triangle has (`CommittedRayT` is the ray's end without one).

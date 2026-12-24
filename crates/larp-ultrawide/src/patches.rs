@@ -462,6 +462,13 @@ const DEVICE_THUNK: usize = 0x5F3FD80;
 const DEVICE_SLOT: usize = 0x5F40FF0; // zero-filled .text tail, after MENU_CAVE
 
 fn lighting(o: &Options, native: bool, hook: u64) -> Vec<Patch> {
+    lighting_with(o, native, hook, tiles::wide_tiles_handled())
+}
+
+fn lighting_with(o: &Options, native: bool, hook: u64, wide_handled: bool) -> Vec<Patch> {
+    if wide_handled {
+        return vec![];
+    }
     let Some((rx, _)) = o.res else { return vec![] };
     if (if native { rx } else { rx * 2 / 3 }) <= 4096 { return vec![] }
     let jmp = |to: usize| [hex("ff25"), rel(to, DEVICE_THUNK + 6).to_vec()].concat();
@@ -1327,6 +1334,13 @@ mod tests {
         assert_eq!((n(4096, true), n(4097, true), n(5120, false), n(6144, false), n(7680, false)), (0, 2, 0, 0, 2));
         let p = super::lighting(&crate::options::Options { res: Some((5120, 1440)), ..Default::default() }, true, 1);
         assert_eq!(p[1].1, super::hex("ff25923e8500"), "the thunk as the game has it");
+    }
+
+    #[test]
+    fn lighting_is_skipped_when_wide_tiles_are_already_handled() {
+        let o = crate::options::Options { res: Some((5120, 1440)), ..Default::default() };
+        assert!(super::lighting_with(&o, true, 1, true).is_empty());
+        assert_eq!(super::lighting_with(&o, true, 1, false).len(), 2);
     }
 
     #[test]

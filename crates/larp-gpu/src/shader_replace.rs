@@ -210,6 +210,13 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// `CS_WriteRasterClassificationResults`, the producer of the 16 x 16
+/// directional-shadow tile list, and `CS_ShadowRenderTiledCascades`, one of its
+/// consumers. Used together to detect the 9-bit wide tile-list ABI introduced
+/// in upstream VODKA v0.9.x.
+const SHADOW_TILE_PRODUCER: ReplacementKey = (ReplacementHash(0xb8f3_f797_9d6b_bc50), "compute");
+const SHADOW_TILE_CASCADES: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
+
 /// `CS_GenerateMaterialMasks`, the one program raw reflections change (`crate::rr::raw`) that
 /// VODKA's pack replaces too.
 const RAW_MATERIAL: ReplacementKey = (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute");
@@ -405,8 +412,8 @@ fn parse_built_in_views(declared: &str) -> Result<(Vec<View>, bool), String> {
 }
 
 /// Takes the replacements the program brings itself: `<hash>.<stage>`, the
-/// container and its `.views` text. Called before [`open`]. How many are
-/// usable.
+/// container and its `.views` text. May be called after [`open`] so built-ins
+/// match the active shader pack's ABI. How many are usable.
 pub fn built_in(brought: &[(&str, &[u8], &str)]) -> usize {
     BUILT_IN
         .get_or_init(|| {
@@ -467,11 +474,92 @@ fn preferred<'a>(
     preferred_with(own, folder, key, true)
 }
 
+fn wide_shadow_tiles_override(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        "" => None,
+        _ => {
+            tracing::warn!(
+                value = trimmed,
+                "shader replacements: ignoring unrecognized LARP_WIDE_SHADOW_TILES value"
+            );
+            None
+        }
+    }
+}
+
+fn file_has_i32_const(file: &File, target: i32) -> Option<bool> {
+    let c = Container::parse(&file.bytes).ok()?;
+    let part = c.part(FourCC::DXIL)?;
+    let program = DxilProgram::parse(part.data).ok()?;
+    match larp_shader::dxil::bitcode_has_i32_const(program.bitcode, target) {
+        Ok(found) => Some(found),
+        Err(e) => {
+            tracing::warn!(
+                file = %file.path.display(),
+                target,
+                error = %e,
+                "shader replacements: failed to scan DXIL bitcode for shadow tile-list constant"
+            );
+            None
+        }
+    }
+}
+
+fn detect_wide_shadow_tiles(files: &HashMap<ReplacementKey, File>, env_override: Option<&str>) -> bool {
+    let producer_wide = files
+        .get(&SHADOW_TILE_PRODUCER)
+        .and_then(|f| file_has_i32_const(f, -131_072));
+    // `-O3` emits `and(x, 8176)` (0x1FF0); `-Od` emits `and(x, 511)` (0x1FF).
+    let cascades_wide = files.get(&SHADOW_TILE_CASCADES).and_then(|f| {
+        if file_has_i32_const(f, 8176)? {
+            Some(true)
+        } else {
+            file_has_i32_const(f, 511)
+        }
+    });
+    if let (Some(p), Some(c)) = (producer_wide, cascades_wide)
+        && p != c
+    {
+        tracing::warn!(
+            producer_wide = p,
+            cascades_wide = c,
+            "shader replacements: mixed 8-bit/9-bit shadow tile-list shaders detected (b8f3f7979d6bbc50 vs 191ecaed66eea3b1)"
+        );
+    }
+    if let Some(forced) = wide_shadow_tiles_override(env_override) {
+        tracing::info!(
+            wide_shadow_tiles = forced,
+            "shader replacements: shadow tile list packing overridden by LARP_WIDE_SHADOW_TILES"
+        );
+        return forced;
+    }
+    let wide = producer_wide.or(cascades_wide).unwrap_or(false);
+    tracing::info!(
+        wide_shadow_tiles = wide,
+        producer = ?producer_wide,
+        cascades = ?cascades_wide,
+        "shader replacements: shadow tile list packing detected"
+    );
+    wide
+}
+
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| {
+            folder().and_then(|dir| read(&dir)).inspect(|files| {
+                let env = std::env::var("LARP_WIDE_SHADOW_TILES").ok();
+                larp_shader::emit::set_wide_shadow_tiles(detect_wide_shadow_tiles(files, env.as_deref()));
+            })
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -1491,5 +1579,195 @@ mod tests {
         let identity = |own, on: bool| super::identity_of_with_supported(own, &folder, true, |_| on);
         assert_eq!(identity(Some(&own), false), identity(None, true));
         assert_ne!(identity(Some(&own), true), identity(None, true));
+    }
+
+    #[test]
+    fn wide_shadow_tiles_env_override_and_fallback() {
+        for raw in ["1", "on", "true", "yes", " TRUE "] {
+            assert_eq!(super::wide_shadow_tiles_override(Some(raw)), Some(true));
+        }
+        for raw in ["0", "off", "false", "no", " Off "] {
+            assert_eq!(super::wide_shadow_tiles_override(Some(raw)), Some(false));
+        }
+        for raw in [None, Some(""), Some("auto"), Some("2")] {
+            assert_eq!(super::wide_shadow_tiles_override(raw), None);
+        }
+        // Empty folder defaults to 8-bit unless overridden.
+        let empty = HashMap::new();
+        assert!(!super::detect_wide_shadow_tiles(&empty, None));
+        assert!(super::detect_wide_shadow_tiles(&empty, Some("1")));
+        assert!(!super::detect_wide_shadow_tiles(&empty, Some("0")));
+    }
+
+    fn container_with_i32_const(val: i32) -> Vec<u8> {
+        // Minimal LLVM 3.7 bitcode wrapped in a DXBC/DXIL container.
+        struct W {
+            b: Vec<u8>,
+            cur: u8,
+            used: u32,
+        }
+        impl W {
+            fn bits(&mut self, v: u64, n: u32) {
+                for i in 0..n {
+                    self.cur |= (((v >> i) & 1) as u8) << self.used;
+                    self.used += 1;
+                    if self.used == 8 {
+                        self.b.push(self.cur);
+                        self.cur = 0;
+                        self.used = 0;
+                    }
+                }
+            }
+            fn vbr(&mut self, mut v: u64, w: u32) {
+                let cont = 1u64 << (w - 1);
+                let mask = cont - 1;
+                loop {
+                    let p = v & mask;
+                    v >>= w - 1;
+                    if v == 0 {
+                        self.bits(p, w);
+                        break;
+                    }
+                    self.bits(p | cont, w);
+                }
+            }
+            fn align(&mut self) {
+                if self.used != 0 {
+                    self.b.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+                while !self.b.len().is_multiple_of(4) {
+                    self.b.push(0);
+                }
+            }
+            fn enter(&mut self, id: u32) -> usize {
+                self.bits(1, 2);
+                self.vbr(u64::from(id), 8);
+                self.vbr(2, 4);
+                self.align();
+                let pos = self.b.len();
+                self.b.extend_from_slice(&0u32.to_le_bytes());
+                pos
+            }
+            fn end(&mut self, pos: usize) {
+                self.bits(0, 2);
+                self.align();
+                let words = ((self.b.len() - (pos + 4)) / 4) as u32;
+                self.b[pos..pos + 4].copy_from_slice(&words.to_le_bytes());
+            }
+        }
+        let mut w = W { b: b"BC\xC0\xDE".to_vec(), cur: 0, used: 0 };
+        let m = w.enter(8);
+        let c = w.enter(11);
+        w.bits(3, 2);
+        w.vbr(4, 6);
+        w.vbr(1, 6);
+        let enc = if val < 0 { ((-i64::from(val) as u64) << 1) | 1 } else { (i64::from(val) as u64) << 1 };
+        w.vbr(enc, 6);
+        w.end(c);
+        w.end(m);
+        let bc = w.b;
+
+        let mut dxil = Vec::new();
+        dxil.extend_from_slice(&((5u32 << 16) | 0x66).to_le_bytes());
+        let part_size = 24 + bc.len();
+        dxil.extend_from_slice(&((part_size / 4) as u32).to_le_bytes());
+        dxil.extend_from_slice(b"DXIL");
+        dxil.extend_from_slice(&0x16u32.to_le_bytes());
+        dxil.extend_from_slice(&16u32.to_le_bytes());
+        dxil.extend_from_slice(&(bc.len() as u32).to_le_bytes());
+        dxil.extend_from_slice(&bc);
+
+        let total = 36 + 8 + dxil.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&36u32.to_le_bytes());
+        out.extend_from_slice(b"DXIL");
+        out.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+        out.extend_from_slice(&dxil);
+        out
+    }
+
+    #[test]
+    fn detects_wide_and_narrow_tile_lists_from_container_constants() {
+        let with_bytes = |bytes| File { bytes, ..dummy(0) };
+        let narrow = HashMap::from([
+            (super::SHADOW_TILE_PRODUCER, with_bytes(container_with_i32_const(255))),
+            (super::SHADOW_TILE_CASCADES, with_bytes(container_with_i32_const(4080))),
+        ]);
+        assert!(!super::detect_wide_shadow_tiles(&narrow, None));
+        assert!(super::detect_wide_shadow_tiles(&narrow, Some("1")));
+
+        let wide = HashMap::from([
+            (super::SHADOW_TILE_PRODUCER, with_bytes(container_with_i32_const(-131_072))),
+            (super::SHADOW_TILE_CASCADES, with_bytes(container_with_i32_const(8176))),
+        ]);
+        assert!(super::detect_wide_shadow_tiles(&wide, None));
+        assert!(!super::detect_wide_shadow_tiles(&wide, Some("0")));
+
+        // Cascades `-Od` form uses `511` instead of `8176`.
+        let wide_od = HashMap::from([
+            (super::SHADOW_TILE_CASCADES, with_bytes(container_with_i32_const(511))),
+        ]);
+        assert!(super::detect_wide_shadow_tiles(&wide_od, None));
+    }
+
+    fn container_with_raw_bitcode(bc: &[u8]) -> Vec<u8> {
+        let mut dxil = Vec::new();
+        dxil.extend_from_slice(&((5u32 << 16) | 0x66).to_le_bytes());
+        let part_size = 24 + bc.len();
+        dxil.extend_from_slice(&((part_size / 4) as u32).to_le_bytes());
+        dxil.extend_from_slice(b"DXIL");
+        dxil.extend_from_slice(&0x16u32.to_le_bytes());
+        dxil.extend_from_slice(&16u32.to_le_bytes());
+        dxil.extend_from_slice(&(bc.len() as u32).to_le_bytes());
+        dxil.extend_from_slice(bc);
+
+        let total = 36 + 8 + dxil.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&36u32.to_le_bytes());
+        out.extend_from_slice(b"DXIL");
+        out.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+        out.extend_from_slice(&dxil);
+        out
+    }
+
+    #[test]
+    fn mixed_packs_follow_producer_and_fall_back_on_malformed_producer() {
+        let with_bytes = |bytes| File { bytes, ..dummy(0) };
+
+        let producer_wide_cascades_narrow = HashMap::from([
+            (super::SHADOW_TILE_PRODUCER, with_bytes(container_with_i32_const(-131_072))),
+            (super::SHADOW_TILE_CASCADES, with_bytes(container_with_i32_const(4080))),
+        ]);
+        assert!(super::detect_wide_shadow_tiles(&producer_wide_cascades_narrow, None));
+
+        let producer_narrow_cascades_wide = HashMap::from([
+            (super::SHADOW_TILE_PRODUCER, with_bytes(container_with_i32_const(255))),
+            (super::SHADOW_TILE_CASCADES, with_bytes(container_with_i32_const(8176))),
+        ]);
+        assert!(!super::detect_wide_shadow_tiles(&producer_narrow_cascades_wide, None));
+
+        let malformed_producer_wide_cascades = HashMap::from([
+            (super::SHADOW_TILE_PRODUCER, with_bytes(container_with_raw_bitcode(b"NOPE"))),
+            (super::SHADOW_TILE_CASCADES, with_bytes(container_with_i32_const(8176))),
+        ]);
+        assert!(super::detect_wide_shadow_tiles(&malformed_producer_wide_cascades, None));
+
+        let malformed_producer_narrow_cascades = HashMap::from([
+            (super::SHADOW_TILE_PRODUCER, with_bytes(container_with_raw_bitcode(b"NOPE"))),
+            (super::SHADOW_TILE_CASCADES, with_bytes(container_with_i32_const(4080))),
+        ]);
+        assert!(!super::detect_wide_shadow_tiles(&malformed_producer_narrow_cascades, None));
     }
 }

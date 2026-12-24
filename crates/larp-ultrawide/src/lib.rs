@@ -17,6 +17,10 @@ mod sys;
 mod tiles;
 mod window;
 
+/// Disables the legacy bit-30 `>4096 px` tile hook when 9-bit wide shadow tiles
+/// are handled by the active shader pack and translator.
+pub use tiles::set_wide_tiles_handled;
+
 use std::path::PathBuf;
 
 use sys::{SetEnvironmentVariableW, wide};
