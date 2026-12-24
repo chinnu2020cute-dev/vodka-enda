@@ -14,7 +14,6 @@ use windows_sys::Win32::{
             ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetCurrentProcessId,
             GetProcessTimes,
         },
-
     },
 };
 
@@ -74,9 +73,7 @@ impl MetricSelection {
         let Some(selected) = selected else {
             return Self::default();
         };
-        let enabled = |name: &str| {
-            selected.split(',').any(|metric| metric.trim() == name)
-        };
+        let enabled = |name: &str| selected.split(',').any(|metric| metric.trim() == name);
         Self {
             cpu: enabled("cpu"),
             ram: enabled("ram"),
@@ -108,7 +105,7 @@ pub(crate) fn format_title(
     frame: FrameStats,
 ) -> String {
     if !show_stats {
-        return format!("{title} | VODKA-RDNA");
+        return format!("{title}  |  VODKA-RDNA");
     }
     if metrics.is_empty() {
         return title.to_owned();
@@ -213,14 +210,21 @@ impl Worker {
             tracing::warn!(%error, "Could not start window telemetry worker");
             return None;
         }
-        Some(Self { send, latest, cached: Readings::default(), disconnected: false })
+        Some(Self {
+            send,
+            latest,
+            cached: Readings::default(),
+            disconnected: false,
+        })
     }
 
     pub(crate) fn sample(&mut self, metrics: MetricSelection, luid: Option<String>) -> Readings {
         if self.disconnected {
             return Readings::default();
         }
-        if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = self.send.try_send((metrics, luid)) {
+        if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) =
+            self.send.try_send((metrics, luid))
+        {
             tracing::warn!("Window telemetry worker stopped");
             self.disconnected = true;
             return Readings::default();
@@ -509,11 +513,17 @@ mod tests {
                     entered_tx.send(()).unwrap();
                     release.recv().unwrap();
                 }
-                Readings { gpu_percent: Some(42.0), ..Readings::default() }
+                Readings {
+                    gpu_percent: Some(42.0),
+                    ..Readings::default()
+                }
             }
-        }).unwrap();
+        })
+        .unwrap();
         worker.sample(MetricSelection::default(), None);
-        entered_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
 
         let (returned_tx, returned_rx) = std::sync::mpsc::channel();
         let presenter = std::thread::spawn(move || {
@@ -527,7 +537,10 @@ mod tests {
         assert_eq!(initial.gpu_percent, None);
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while worker.sample(MetricSelection::default(), None).gpu_percent != Some(42.0) {
-            assert!(Instant::now() < deadline, "completed sample was not published");
+            assert!(
+                Instant::now() < deadline,
+                "completed sample was not published"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
@@ -567,9 +580,19 @@ mod tests {
             std::hint::black_box(spin.elapsed());
         }
         let second = sampler.sample(only_cpu, None, Some((1, 2)), Some((3, 4)));
-        let cpu = second.cpu_percent.expect("a second reading has an interval");
+        let cpu = second
+            .cpu_percent
+            .expect("a second reading has an interval");
         assert!((0.0..=100.0).contains(&cpu), "cpu {cpu}");
-        assert_eq!((second.ram, second.gpu_percent, second.vram, second.resolution), (None, None, None, None));
+        assert_eq!(
+            (
+                second.ram,
+                second.gpu_percent,
+                second.vram,
+                second.resolution
+            ),
+            (None, None, None, None)
+        );
     }
 
     #[test]
@@ -604,7 +627,10 @@ mod tests {
             format_title(
                 "GTA6-testing",
                 true,
-                MetricSelection { gpu: true, ..MetricSelection::default() },
+                MetricSelection {
+                    gpu: true,
+                    ..MetricSelection::default()
+                },
                 frame
             ),
             "GTA6-testing  |  VODKA-RDNA 60 FPS  |  16.7 ms/frame  |  1074 draws/frame  |  CPU 40%  |  RAM 25% (8.0/32.0)  |  GPU 92%  |  VRAM 50% (12.0/24.0)  |  2560x1440"
@@ -651,7 +677,10 @@ mod tests {
                 resolution: true,
             }
         );
-        assert_eq!(MetricSelection::from_metrics(None), MetricSelection::default());
+        assert_eq!(
+            MetricSelection::from_metrics(None),
+            MetricSelection::default()
+        );
         assert!(MetricSelection::from_metrics(Some("")).is_empty());
     }
 
@@ -691,7 +720,7 @@ mod tests {
 
         assert_eq!(
             format_title("Americas", false, MetricSelection::default(), frame),
-            "Americas | VODKA-RDNA"
+            "Americas  |  VODKA-RDNA"
         );
     }
 }
