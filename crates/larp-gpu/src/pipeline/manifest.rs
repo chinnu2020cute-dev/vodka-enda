@@ -155,6 +155,8 @@ const UPLOAD_RUNTIME_ONLY: &[&str] = &[
 /// Card memory policies (placed texture eviction, ray tracing and geometry
 /// slabs) never change shader input either.
 const VRAM_RUNTIME_ONLY: &[&str] = &[
+    // A barrier before the distant windows' indirect draws.
+    "LARP_WINDOW_FENCE",
     "LARP_PLACED_UNMAP_EVICT",
     "LARP_TEXTURE_AT_CACHE",
     "LARP_LAZY_DEPTH_PLANES",
