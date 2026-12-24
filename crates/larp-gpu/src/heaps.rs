@@ -452,6 +452,7 @@ fn refill(device: &ID3D12Device) {
     let ram = crate::host::available_physical_ram();
     let commit = crate::host::available_commit_headroom();
     let allowed = upload::can_add(memory, ram, commit, block);
+        crate::mips::trim_read_pool();
     if !allowed {
         pools()[i].flow.denied(crate::host::now_ms());
     } else if !PRESSURE.load(Ordering::Relaxed) && !crate::pipeline::startup_active() {
