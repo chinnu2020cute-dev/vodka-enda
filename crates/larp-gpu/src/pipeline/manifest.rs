@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 102] = [
+const RUNTIME_ONLY: [&str; 107] = [
     "LARP_WINDOW_STATS",
     "LARP_WINDOW_STATS_METRICS",
     // The wait after ray-tracing structure builds (`crate::rt`): recording only.
@@ -159,6 +159,11 @@ const RUNTIME_ONLY: [&str; 102] = [
     "LARP_HEAP_PARALLEL_FILL",
     "LARP_HEAP_WRITER_CV",
     "LARP_BATCHED_RETIRE",
+    "LARP_ALLOC_ASYNC_RESET",
+    "LARP_ALLOC_PREWARM",
+    "LARP_COPY_BATCH",
+    "LARP_PENDING_CLOSE",
+    "LARP_LATE_MOST",
 ];
 /// Startup allocation and retention policies never change shader input.
 const UPLOAD_RUNTIME_ONLY: &[&str] = &[
