@@ -109,6 +109,9 @@ body:
     attributes:
       label: Logs (required)
       description: |
+        **Before attaching logs, review a copy and redact usernames, personal paths and other identifying details.**
+        Keep the error messages and timestamps. Do not attach saves, game files, caches or unredacted crash dumps.
+
         **Drag and drop the files into this box** (zip them if a file is refused):
         - `launcher.log`: launcher → **Console → Open Logs Folder**
         - `crashes.log` (if it crashed): `<your data folder>\7952987A\crashes.log` (data folder is in Settings → Game & Paths)

@@ -498,10 +498,9 @@ const REMAPPERS: &[(&str, &str)] = &[
     ("joytokey.exe", "JoyToKey"),
     ("antimicrox.exe", "AntiMicroX"),
 ];
-const OVERLAYS: &[(&str, &str)] = &[
-    ("rtss.exe", "RivaTuner Statistics Server"),
-    ("msiafterburner.exe", "MSI Afterburner"),
-];
+/// MSI Afterburner draws its on-screen display through RivaTuner Statistics
+/// Server, so Afterburner alone (overclocking, fan curves) hooks nothing.
+const OVERLAYS: &[(&str, &str)] = &[("rtss.exe", "RivaTuner Statistics Server")];
 
 pub(crate) fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = list
@@ -677,6 +676,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
+    checks.extend(crate::pcsetup::check_memory_channels(crate::memory::detect()));
     checks
 }
 

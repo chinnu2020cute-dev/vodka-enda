@@ -7,6 +7,7 @@ export interface Crash {
   exitCode: number | null
   faultingModule: string | null
   likelyCause: string
+  removalReason?: string
   nextSteps: string[]
   confidence: 'likely' | 'unknown'
 }

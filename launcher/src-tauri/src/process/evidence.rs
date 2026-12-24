@@ -38,6 +38,20 @@ pub(super) fn archive_breakpoint(header: &str) -> bool {
         .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The title's own crash reporter stops at this breakpoint, on its own
+/// thread, after another unhandled exception of the same process (#4901,
+/// #5072). That earlier exception is the fault; this one only follows it.
+/// Accepts the header with or without the loader's `larp: ` prefix.
+pub(super) fn crash_reporter_breakpoint(header: &str) -> bool {
+    let header = header.trim();
+    header
+        .strip_prefix("larp: ")
+        .unwrap_or(header)
+        .strip_prefix("unhandled exception 0x80000003 at larp-image-")
+        .and_then(|site| site.strip_suffix(".dll+0x22106e0"))
+        .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Only the loader's trapping policy emits this header (YCX81, #1327).
 pub(super) fn trapped_import(line: &str) -> Option<&str> {
     let import = line
@@ -101,8 +115,12 @@ impl ArchiveFailure {
 pub(super) struct Diagnostics {
     /// The most recent Rust panic. Earlier panics may have been caught.
     pub(super) panic: Option<String>,
+    panic_thread: Option<(u64, u8)>,
+    before_abort: Option<String>,
     /// The latest runtime fault header and any following title output.
     pub(super) fault: Vec<String>,
+    // Only the immediately following stderr line may complete the HRESULT.
+    pending_removal: bool,
     pub(super) terminal: Option<StartupError>,
     pub(super) image_error: Option<crash::ImageError>,
     pub(super) terminal_backtrace: bool,
@@ -114,6 +132,40 @@ pub(super) struct Diagnostics {
 }
 
 impl Diagnostics {
+    // Rust can print a second panic from core when the first crosses an
+    // ABI boundary. Only join adjacent reports on the same numbered thread.
+    fn observe_panic(&mut self, line: &Line, lower: &str) {
+        if let Some(origin) = self.before_abort.take()
+            && lower.trim() == "panic in a function that cannot unwind"
+        {
+            self.panic = Some(origin);
+            self.panic_thread = None;
+            return;
+        }
+        let Some(at) = lower.find("panicked at ") else {
+            // Allow the panic message, Rust's backtrace hint and a blank line.
+            self.panic_thread = self
+                .panic_thread
+                .and_then(|(id, left)| left.checked_sub(1).map(|remaining| (id, remaining)));
+            return;
+        };
+        let thread = lower[..at]
+            .strip_prefix("thread '")
+            .and_then(|s| s.strip_suffix(") "))
+            .and_then(|s| s.rsplit_once("' ("))
+            .and_then(|(_, id)| id.parse::<u64>().ok());
+        let previous = self.panic.replace(line.text[at..].trim().to_owned());
+        if let (Some(id), Some((last, _))) = (thread, self.panic_thread)
+            && id == last
+            && lower[at..]
+                .replace('\\', "/")
+                .contains("/library/core/src/panicking.rs:")
+        {
+            self.before_abort = previous;
+        }
+        self.panic_thread = thread.map(|id| (id, 3));
+    }
+
     pub(super) fn observe(&mut self, kind: Kind, line: &Line, lower: &str) {
         if kind == Kind::Shaders {
             self.preparation.observe(line);
@@ -124,13 +176,20 @@ impl Diagnostics {
         if line.source != "stderr" {
             return;
         }
-        if let Some(at) = lower.find("panicked at ") {
-            self.panic = Some(line.text[at..].trim().to_owned());
-        }
+        self.observe_panic(line, lower);
         let trimmed = lower.trim();
         let import_trap = kind == Kind::Play && trapped_import(&line.text).is_some();
         let gpu_failure = trimmed.starts_with("larp: host gpu failure:");
-        if import_trap
+        let continuation = std::mem::replace(&mut self.pending_removal, gpu_failure);
+        // Keep the exception the title's crash reporter followed, not its
+        // own breakpoint. The archive pair is still consumed once.
+        let follows_fault = crash_reporter_breakpoint(trimmed)
+            && self.fault.first().is_some_and(|header| {
+                header.starts_with("unhandled exception ") && !crash_reporter_breakpoint(header)
+            });
+        if follows_fault {
+            self.archive_failures = Default::default();
+        } else if import_trap
             || trimmed.starts_with("larp: unhandled exception ")
             || gpu_failure
             || trimmed.starts_with("larp: windows commit limit reached")
@@ -172,6 +231,11 @@ impl Diagnostics {
             } else {
                 line.text.trim().trim_start_matches("larp: ").to_owned()
             });
+        } else if continuation
+            && let Some(header) = self.fault.first()
+            && removal_continuation(header, &line.text).is_some()
+        {
+            self.fault.push(line.text.clone());
         } else if !self.fault.is_empty()
             && self.fault.len() < 9
             && trimmed.starts_with("title said:")

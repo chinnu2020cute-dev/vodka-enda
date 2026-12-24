@@ -446,6 +446,9 @@ impl Runner {
             for line in crate::diagnostics::startup_gpu_lines(&hardware) {
                 output.note(line);
             }
+            for line in crate::diagnostics::startup_memory_lines(&hardware) {
+                output.note(line);
+            }
             let result = runner.run(&ctx, first, &config, &root, nvidia, &mut output);
             let mut safe_next = false;
             if !runner.active.lock().unwrap().cancelled
