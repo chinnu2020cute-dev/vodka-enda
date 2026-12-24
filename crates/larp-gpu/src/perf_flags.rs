@@ -100,7 +100,7 @@ pub(crate) fn trim_list_buffers() -> bool {
     env_bool(&ON, "LARP_TRIM_LIST_BUFFERS", "idle list buffers trimmed under card pressure")
 }
 
-/// The streamed textures' heaps' growth check (`crate::cardmem::may_grow`)
+/// The streamed textures' heaps' growth check (`crate::cardmem::grow_room`)
 /// also counts the copies admitted since the last memory sample
 /// (`LARP_GROW_COUNTS_COPIES`, default on). Off: only the heaps' own growth.
 #[inline]

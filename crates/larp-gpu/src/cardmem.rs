@@ -278,10 +278,12 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
 /// with refusals at the pool's budget or the card's use past its target;
 /// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
-/// under nine tenths of its budget, the card under its target), the calm
-/// asked for doubling each time a lowering is undone soon after
-/// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
-/// stays at level 0: nothing changes there.
+/// under nine tenths of its budget when held by sustained pool refusals, and
+/// the card under its target), the calm asked for doubling each time a
+/// lowering is undone soon after ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`]
+/// doublings. Clean lowerings decay `bounces` on reaching level 0 or after
+/// two consecutive calm lowerings without an intervening raise. A card with
+/// room stays at level 0: nothing changes there.
 /// (LarpCity PR #5691.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
@@ -293,6 +295,14 @@ pub(crate) struct Pressure {
     bounces: u32,
     /// Frames since the last lowering (saturating).
     since_lower: u32,
+    /// Consecutive frames with `s.refused > 0`.
+    refused_hot: u32,
+    /// Whether the active level was raised/sustained by sustained pool
+    /// refusals (so a full-but-accepting LRU pool holds until refusals stop
+    /// and use eases).
+    pool_pressed: bool,
+    /// Consecutive calm lowerings without an intervening raise.
+    clean_lowers: u32,
 }
 
 /// One frame's figures for [`Pressure::step`].
@@ -316,7 +326,7 @@ const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
-const MOST_BOUNCES: u32 = 3;
+const MOST_BOUNCES: u32 = 2;
 
 impl Default for Pressure {
     fn default() -> Self {
@@ -326,7 +336,16 @@ impl Default for Pressure {
 
 impl Pressure {
     /// At level 0, with no lowering behind it.
-    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+    const NEW: Pressure = Pressure {
+        level: 0,
+        hot: 0,
+        calm: 0,
+        bounces: 0,
+        since_lower: u32::MAX,
+        refused_hot: 0,
+        pool_pressed: false,
+        clean_lowers: 0,
+    };
 
     /// A texture waited past a heartbeat for the driver to page it in
     /// (`crate::residency`): the card is past its budget now, whatever its
@@ -341,6 +360,10 @@ impl Pressure {
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        self.refused_hot = if s.refused > 0 { self.refused_hot.saturating_add(1) } else { 0 };
+        if self.level == 0 || (s.refused == 0 && s.pool_milli < 900) {
+            self.pool_pressed = false;
+        }
         // The card past its target (but under the OS budget) raises only to
         // CARD_OVER_MOST and holds there so near textures stay sharp. Once
         // VRAM use actually exceeds the OS budget (`card_over_budget`), paging
@@ -354,17 +377,27 @@ impl Pressure {
             self.hot += 1;
             if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
                 self.hot = 0;
+                self.clean_lowers = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
                 self.level += 1;
+                if self.refused_hot >= RAISE_FRAMES {
+                    self.pool_pressed = true;
+                }
                 return Some(self.level);
+            }
+            if self.level > 0 && self.refused_hot >= RAISE_FRAMES {
+                self.pool_pressed = true;
             }
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || ((s.card_over || s.card_over_budget) && self.level <= card_cap) {
-            // Full but taking what it asks: hold.
+        if (self.pool_pressed && s.pool_milli >= 900)
+            || ((s.card_over || s.card_over_budget) && self.level <= card_cap)
+        {
+            // Pool-refusal pressure with a full-but-accepting pool, or card
+            // still over its target/budget: hold.
             self.calm = 0;
             return None;
         }
@@ -373,7 +406,12 @@ impl Pressure {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
+            self.clean_lowers = self.clean_lowers.saturating_add(1);
             if self.level == 0 {
+                self.pool_pressed = false;
+                self.bounces = self.bounces.saturating_sub(1);
+                self.clean_lowers = 0;
+            } else if self.clean_lowers >= 2 {
                 self.bounces = self.bounces.saturating_sub(1);
             }
             return Some(self.level);
@@ -550,17 +588,25 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Include both heap growth and copies admitted since the last usage
-/// sample. Without a sample, allow the texture heaps to grow.
-pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look, placed) = look() else { return true };
+/// Remaining headroom under the card target after accounting for both heap
+/// growth and copies admitted since the last usage sample. Without a sample,
+/// returns `u64::MAX` so texture heaps may grow.
+pub(crate) fn grow_room() -> u64 {
+    let (Some(f), at_look, placed) = look() else { return u64::MAX };
     let placed = if crate::perf_flags::grow_counts_copies() { placed } else { 0 };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    growth_fits(f, placed, grown, bytes)
+    growth_room(f, placed, grown)
 }
 
+fn growth_room(f: Figures, placed: u64, grown: u64) -> u64 {
+    u128::from(f.target())
+        .saturating_sub(u128::from(f.used) + u128::from(placed) + u128::from(grown))
+        .min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(test)]
 fn growth_fits(f: Figures, placed: u64, grown: u64, bytes: u64) -> bool {
-    u128::from(f.used) + u128::from(placed) + u128::from(grown) + u128::from(bytes) <= u128::from(f.target())
+    growth_room(f, placed, grown) >= bytes
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -683,7 +729,7 @@ pub(crate) fn tight_budget() -> bool {
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+pub(crate) const SHARE_UNDER: u64 = 10 << 30;
 
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): cards up to 16 GB. On an RX 9070 XT sharing held 650 MB
@@ -974,5 +1020,93 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn card_pressure_recovers_even_when_lru_pool_is_full() {
+        let mut p = Pressure::default();
+        let card_over_full_pool =
+            Sample { refused: 0, pool_milli: 960, card_over: true, card_over_budget: false };
+        let under_target_full_pool =
+            Sample { refused: 0, pool_milli: 960, card_over: false, card_over_budget: false };
+        assert_eq!(run(&mut p, card_over_full_pool, RAISE_FRAMES * CARD_OVER_MOST), [1, 2]);
+        let recovered = run(&mut p, under_target_full_pool, LOWER_FRAMES * CARD_OVER_MOST);
+        assert_eq!(recovered, [1, 0]);
+        assert_eq!(p.level, 0);
+    }
+
+    #[test]
+    fn bounces_decay_during_sustained_multi_level_calm() {
+        let mut p = Pressure::default();
+        run(&mut p, PRESSED, RAISE_FRAMES * 3);
+        assert_eq!(p.level, 3);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [2]);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [3]);
+        assert_eq!(p.bounces, 1);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [2]);
+        assert_eq!(p.bounces, 1);
+        // Second clean lowering decays `bounces` even before reaching level 0.
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [1]);
+        assert_eq!(p.bounces, 0);
+    }
+
+    #[test]
+    fn brief_refusal_blip_at_level_zero_does_not_lock_card_recovery() {
+        let mut p = Pressure::default();
+        let blip = Sample { refused: 1, pool_milli: 960, card_over: false, card_over_budget: false };
+        let card_over_full =
+            Sample { refused: 0, pool_milli: 960, card_over: true, card_over_budget: false };
+        let under_target_full =
+            Sample { refused: 0, pool_milli: 960, card_over: false, card_over_budget: false };
+        assert!(run(&mut p, blip, RAISE_FRAMES - 1).is_empty());
+        assert_eq!(p.level, 0);
+        assert!(!p.pool_pressed);
+        assert_eq!(run(&mut p, card_over_full, RAISE_FRAMES * CARD_OVER_MOST), [1, 2]);
+        assert_eq!(run(&mut p, under_target_full, LOWER_FRAMES * CARD_OVER_MOST), [1, 0]);
+        assert_eq!(p.level, 0);
+    }
+
+    #[test]
+    fn brief_refusal_blip_during_recovery_does_not_lock_full_pool() {
+        let mut p = Pressure::default();
+        let card_over_full =
+            Sample { refused: 0, pool_milli: 960, card_over: true, card_over_budget: false };
+        let blip = Sample { refused: 1, pool_milli: 960, card_over: false, card_over_budget: false };
+        let under_target_full =
+            Sample { refused: 0, pool_milli: 960, card_over: false, card_over_budget: false };
+        assert_eq!(run(&mut p, card_over_full, RAISE_FRAMES * CARD_OVER_MOST), [1, 2]);
+        assert!(run(&mut p, blip, RAISE_FRAMES - 1).is_empty());
+        assert!(!p.pool_pressed);
+        assert_eq!(run(&mut p, under_target_full, LOWER_FRAMES * CARD_OVER_MOST), [1, 0]);
+        assert_eq!(p.level, 0);
+    }
+
+    #[test]
+    fn sustained_pool_refusals_still_hold_full_pool_until_pool_eases() {
+        let mut p = Pressure::default();
+        let sustained =
+            Sample { refused: 1, pool_milli: 960, card_over: false, card_over_budget: false };
+        let full_accepting =
+            Sample { refused: 0, pool_milli: 960, card_over: false, card_over_budget: false };
+        let eased =
+            Sample { refused: 0, pool_milli: 800, card_over: false, card_over_budget: false };
+        assert_eq!(run(&mut p, sustained, RAISE_FRAMES), [1]);
+        assert!(p.pool_pressed);
+        assert!(run(&mut p, full_accepting, LOWER_FRAMES * 2).is_empty());
+        assert_eq!(p.level, 1);
+        assert_eq!(run(&mut p, eased, LOWER_FRAMES), [0]);
+        assert!(!p.pool_pressed);
+    }
+
+    #[test]
+    fn growth_room_computes_exact_remaining_headroom() {
+        let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 6 * GIB };
+        let target = f.target();
+        let placed = 64 << 20;
+        let grown = 128 << 20;
+        assert_eq!(growth_room(f, placed, grown), target - f.used - placed - grown);
+        assert_eq!(growth_room(f, target - f.used, 0), 0);
+        assert_eq!(growth_room(f, target, 1), 0);
+        assert_eq!(growth_room(f, u64::MAX, u64::MAX), 0);
     }
 }
