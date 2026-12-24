@@ -1012,7 +1012,7 @@ function mountShell(): void {
         </nav>
         <div class="grow" data-tauri-drag-region></div>
         <div class="rail-links">
-          <button type="button" class="rail-link releases" data-action="open-link" data-link="releases" aria-label="${tx('VODKA-RDNA releases')}" title="${tx('VODKA-RDNA releases on GitHub (VGLALALA/vodka-rdna)')}">
+          <button type="button" class="rail-link releases" data-action="open-link" data-link="releases" aria-label="${tx('VODKA-RDNA releases')}" title="${tx('VODKA-RDNA releases on git.gtahub.st (VGLALALA/vodka-rdna)')}">
             <span class="rail-link-icon">${icons.download}</span>
             <span class="rail-link-text"><strong>${tx('Releases')}</strong><small>VGLALALA/vodka-rdna</small></span>
           </button>

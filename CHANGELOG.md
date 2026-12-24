@@ -28,6 +28,7 @@ Ports MVFG frame generation, raw ray reflections (both experimental) and three p
 - **Ring-shaped shadows around car headlights**: the depth bias of shadows drawn to the title's 16-bit depth is scaled to the 24-bit depth the PC uses. `LARP_D16_BIAS=0` turns it off. Ported from Beer by way of larp-more-better v0.8.1 (GPL-3.0).
 - **Ultrawide off with Auto resolution**: stop Auto from selecting an ultrawide output and enabling any-resolution patches despite the toggle being off. Ultrawide on still uses the monitor's resolution; explicit resolutions and 16:10 display support are unchanged. The launcher's output preview and VRAM estimate follow the same selection.
 - **`LARP_MESH_LINK`**: changing the switch no longer reuses pipelines recorded with its previous value; the next start checks them again.
+- **Dark smears beside wires and poles**: a shader multiply shortcut from the 0.8.1 translator port (`CLASS_CONE_MUL`) could turn `+0` into `-0`, reported by VDL-FSR 0.6.1 as dark smears on an RX 9070. It is now off by default; adding 16384 to an `LARP_SHADER_OPT` mask turns it back on. Shaders are translated again once on RX 9000 and non-AMD cards; RX 6000 and RX 7000 already ran without it.
 
 ## 1.5.0-pre.2 — upstream VODKA 0.8.1 shader GPU passes, experimental XeSS 6x frame generation, launcher fixes
 

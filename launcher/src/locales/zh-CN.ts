@@ -2160,7 +2160,7 @@ export default {
   "The folder with MicrosoftGame.config and the game executable it names.": "包含 MicrosoftGame.config 及其指定的游戏可执行文件的文件夹。",
   "Threads that compile pipelines while you play and prepare shaders. Auto sizes them by your CPU.": "游戏中和准备着色器时编译管线的线程数。自动：按你的 CPU 决定。",
   "VODKA-RDNA releases": "VODKA-RDNA 发布版本",
-  "VODKA-RDNA releases on GitHub (VGLALALA/vodka-rdna)": "GitHub 上的 VODKA-RDNA 发布版本（VGLALALA/vodka-rdna）",
+  "VODKA-RDNA releases on git.gtahub.st (VGLALALA/vodka-rdna)": "git.gtahub.st 上的 VODKA-RDNA 发布版本（VGLALALA/vodka-rdna）",
   "Which AMD FSR runs: FSR 4 or FSR 3.1. Auto uses FSR 4 on RX 9000 cards and FSR 3.1 on older cards.": "使用哪个 AMD FSR：FSR 4 或 FSR 3.1。自动：RX 9000 显卡使用 FSR 4，较旧显卡使用 FSR 3.1。",
   "Zen 5 build": "Zen 5 版本",
   "Zip logs": "打包日志",
