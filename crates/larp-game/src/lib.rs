@@ -55,7 +55,8 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             name: "reflections: blur count 0",
             rva: 0x1ee_d726,
             expect: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00],
-            write: &[0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00],
+            // `mov ecx, 0 ; nop`: `xor` would change flags a later `jne` reads (`larp_hle::rr_raw`).
+            write: &[0xb9, 0x00, 0x00, 0x00, 0x00, 0x90],
         },
     ],
     denoiser_histories: &[
