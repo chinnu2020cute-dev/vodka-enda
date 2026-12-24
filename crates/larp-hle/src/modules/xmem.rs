@@ -32,6 +32,8 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod large_pages;
+
 const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
@@ -396,6 +398,14 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
     // reservation below 2^40 if one does.
+    // A block here is only ever freed whole (`XMemFreeDefault`), which large
+    // pages need; `XMemVirtualAlloc`'s are watched and committed in parts.
+    if size >= large_pages::PAGE
+        && layout.align() <= large_pages::PAGE
+        && let Some(slab) = large_pages::take(size)
+    {
+        return slab;
+    }
     // SAFETY: the layout has a non-zero size.
     let block = unsafe { alloc(layout) };
     if block.is_null() {
@@ -422,6 +432,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
             VirtualFree(address, 0, MEM_RELEASE);
+            return;
+        }
+        if large_pages::give_back(address) {
             return;
         }
         let user = address.cast::<u8>();

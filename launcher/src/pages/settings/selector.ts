@@ -235,11 +235,13 @@ function frameGeneratorNotes(key: string): { info: string[]; warn: string[] } {
   const fg = settingValue('frame_generation')
   if (fg === 'default' || fg === 'off') return { info, warn }
   const gen = settingValue('frame_generator')
-  const nonDlss = gen === 'fsr' || gen === 'xess' || (!isNvidiaGpu() && gen === 'default')
+  const nonDlss = ['fsr', 'xess', 'mvfg'].includes(gen) || (!isNvidiaGpu() && gen === 'default')
   if (gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')) {
     info.push(t('FSR Frame Generation supports 2× only.'))
   } else if (gen === 'xess') {
     info.push(t('Intel XeSS generates 2×–4×; while it runs, F10 switches 2×, 3×, 4× or Off at once.'))
+  } else if (gen === 'mvfg') {
+    info.push(t('MVFG (experimental) generates 2×–6× on any GPU without extra files. Restart the game after choosing it.'))
   } else {
     const provider = selectedFrameGenProvider()
     if (provider === 'unlocker' && settingCopy.useMfgUnlocker?.description) {

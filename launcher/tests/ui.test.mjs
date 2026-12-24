@@ -34,6 +34,7 @@ test('Play, shader preparation and driver profile require only their own validat
 test('binary switches preserve the exact Off writes and never absorb an Auto position', () => {
   assert.equal(titleSwitchOff.hdr, 'default')
   assert.equal(titleSwitchOff.ray_reconstruction, 'off')
+  assert.equal(titleSwitchOff.raw_reflections, 'off')
   assert.equal(titleSwitchOff.motion_blur, undefined)
   assert.equal(isBinarySwitchDef({ choices: ['off', 'on'] }), true)
   assert.equal(isBinarySwitchDef({ choices: ['off', 'on', 'boost'] }), false)

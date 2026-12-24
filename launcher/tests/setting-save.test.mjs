@@ -419,6 +419,48 @@ test('Frame Warp is an NVIDIA switch that can always be turned off', () => {
   }
 })
 
+test('raw reflections name the first thing missing: an RTX card, DLSS, then Ray Reconstruction', () => {
+  const card = 'DLSS needs an RTX card. FSR works on most GPUs.'
+  const dlss = 'Only when Upscaler is set to DLSS or Auto.'
+  const reconstruction = 'Turn on Ray Reconstruction first.'
+  for (const [gpu, upscaler, ray_reconstruction, hint] of [
+    [amd, 'default', 'on', card], [amd, 'fsr', 'default', card],
+    [intel, 'default', 'on', card], [intel, 'xess', 'off', card],
+    [nvidia, 'fsr', 'on', dlss], [nvidia, 'xess', 'on', dlss], [nvidia, 'off', 'default', dlss],
+    [nvidia, 'default', 'default', reconstruction], [nvidia, 'dlss', 'off', reconstruction],
+    [nvidia, 'default', 'on', undefined], [nvidia, 'dlss', 'on', undefined],
+  ]) {
+    for (const saved of ['default', 'off', 'on']) {
+      const app = launcher(gpu, { upscaler, ray_reconstruction, raw_reflections: saved })
+      app.config = { launch: {} }
+      app.t = (text, name) => text.replace('{0}', name)
+      const dim = app.getFieldDimState('raw_reflections')
+      const at = [gpu.vendorId, upscaler, ray_reconstruction, saved].join(' ')
+      assert.equal(dim.disabled, hint !== undefined, at)
+      assert.equal(dim.offHint, hint, at)
+      assert.equal(app.settingValue('raw_reflections'), saved, at)
+    }
+  }
+})
+
+test('raw reflections are off until asked for and stay saved while something they need is off', () => {
+  const app = launcher(nvidia, { ray_reconstruction: 'on' })
+  app.config = { launch: {} }
+  assert.equal(app.settingValue('raw_reflections'), 'default')
+  app.saveTitleSetting('raw_reflections', 'on')
+  assert.deepEqual(app.batch, { raw_reflections: 'on' })
+  for (const [key, off, on] of [['ray_reconstruction', 'off', 'on'], ['upscaler', 'fsr', 'dlss']]) {
+    app.saveTitleSetting(key, off)
+    assert.deepEqual(app.batch, { [key]: off })
+    assert.equal(app.getFieldDimState('raw_reflections').disabled, true, key)
+    assert.equal(app.settingValue('raw_reflections'), 'on', key)
+    app.saveTitleSetting(key, on)
+    assert.equal(app.getFieldDimState('raw_reflections').disabled, false, key)
+  }
+  app.saveTitleSetting('raw_reflections', titleSwitchOff.raw_reflections)
+  assert.deepEqual(app.batch, { raw_reflections: 'off' })
+})
+
 test('the FPS cap control offers exactly the runtime frame_rate choices', async () => {
   const { readFileSync } = await import('node:fs')
   const rust = readFileSync(new URL('../../crates/larp-game/src/settings.rs', import.meta.url), 'utf8')
