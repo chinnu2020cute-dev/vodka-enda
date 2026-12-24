@@ -863,6 +863,45 @@ fn can_coalesce_span(
     }
 }
 
+/// A post-cut fallback can append to the current snapshot batch. Never
+/// bridge a gap. Bound the group to one upload span even for tiny writes.
+fn can_append_small(pending: &[SmallWrite], at: u64, bytes: usize) -> bool {
+    pending.len() < MAX_SPAN_BYTES as usize / SMALL_MAX
+        && bytes <= SMALL_MAX
+        && pending.last().is_some_and(|w| w.at + u64::from(w.len) == at)
+}
+
+#[cfg(test)]
+mod post_cut_tests {
+    use super::{MAX_SPAN_BYTES, SMALL_MAX, SmallWrite, can_append_small};
+
+    #[test]
+    fn only_adjacent_small_writes_fit_the_batch() {
+        let w = SmallWrite { at: 16, scratch_off: 0, len: 64 };
+        assert!(!can_append_small(&[], 80, 1));
+        assert!(can_append_small(&[w], 80, SMALL_MAX));
+        assert!(!can_append_small(&[w], 79, 1));
+        assert!(!can_append_small(&[w], 81, 1));
+        assert!(!can_append_small(&[w], 80, SMALL_MAX + 1));
+    }
+
+    #[test]
+    fn one_span_bounds_a_run_of_consecutive_writes() {
+        let mut pending = Vec::new();
+        let mut groups = 0;
+        for i in 0..128 {
+            let at = i * 64;
+            if !can_append_small(&pending, at, 64) {
+                groups += 1;
+                pending.clear();
+            }
+            pending.push(SmallWrite { at, scratch_off: at as u32, len: 64 });
+        }
+        assert_eq!(groups, 2);
+        assert!(pending.len() * SMALL_MAX <= MAX_SPAN_BYTES as usize);
+    }
+}
+
 impl Feed {
     fn reset_pending_bounds(&mut self) {
         self.pending_min_at = u64::MAX;
@@ -1122,6 +1161,14 @@ impl Feed {
         later: &mut Vec<(usize, *mut u8, usize)>,
     ) -> Result<bool, Want> {
         if self.direct == 0 {
+            return Ok(false);
+        }
+        // The caller still snapshots the bytes now. Only defer staging
+        // while the cut itself rules out a direct write. Once execution
+        // resumes, flush all older snapshots before consulting the marks.
+        if can_append_small(&self.pending_small, (from - start) as u64, to - from)
+            && direct::defer_post_cut(to - from)
+        {
             return Ok(false);
         }
         // Buffered small writes hold older bytes: queue them first (marked
