@@ -2254,7 +2254,7 @@ export default {
   "Neural Rendering skin structure": "Neural Rendering skin structure",
   "Reflex 2 Frame Warp (Experimental)": "Reflex 2 Frame Warp (Experimental)",
   "AMD neural rendering library (vodka_nr.dll in the nr folder) from VODKA-RDNA's release, with the model extractor. The model comes from your own nvngx_dlssnr.dll.": "AMD neural rendering library (vodka_nr.dll in the nr folder) from VODKA-RDNA's release, with the model extractor. The model comes from your own nvngx_dlssnr.dll.",
-  "Latest fixed shaders pulled automatically from OG VODKA releases on GitHub (skuza-oss/vodka) on launch.": "Latest fixed shaders pulled automatically from OG VODKA releases on GitHub (skuza-oss/vodka) on launch.",
+  "Latest fixed shaders pulled automatically from OG VODKA releases on git.gtahub.st (skuza-oss/vodka) on launch.": "Latest fixed shaders pulled automatically from OG VODKA releases on git.gtahub.st (skuza-oss/vodka) on launch.",
   "XeSS upscaling and frame generation (2×–4×; 3×/4× on NVIDIA and AMD by an in-memory unlock of this version).": "XeSS upscaling and frame generation (2×–4×; 3×/4× on NVIDIA and AMD by an in-memory unlock of this version).",
   "VODKA's replacement shaders are not installed. Install them under System → Runtimes (they download from VODKA's own release).": "VODKA's replacement shaders are not installed. Install them under System → Runtimes (they download from VODKA's own release).",
   "Checking latest OG VODKA shaders…": "Checking latest OG VODKA shaders…",

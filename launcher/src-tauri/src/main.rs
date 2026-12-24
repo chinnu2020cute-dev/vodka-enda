@@ -875,7 +875,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("report-issue", diagnostics::ISSUE_URL),
     (
         "vodka-releases",
-        "https://github.com/skuza-oss/vodka/releases",
+        "https://git.gtahub.st/github/skuza-oss--vodka/releases",
     ),
     (
         "nvidia-driver",

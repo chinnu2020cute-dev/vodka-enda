@@ -2242,7 +2242,7 @@ export default {
   "Neural Rendering skin structure": "神经渲染皮肤结构",
   "Reflex 2 Frame Warp (Experimental)": "Reflex 2 帧扭曲（实验性）",
   "AMD neural rendering library (vodka_nr.dll in the nr folder) from VODKA-RDNA's release, with the model extractor. The model comes from your own nvngx_dlssnr.dll.": "来自 VODKA-RDNA 发布版本的 AMD 神经渲染库（nr 文件夹中的 vodka_nr.dll）和模型提取工具。模型来自你自己的 nvngx_dlssnr.dll。",
-  "Latest fixed shaders pulled automatically from OG VODKA releases on GitHub (skuza-oss/vodka) on launch.": "启动时自动从 GitHub 上原版 VODKA 的发布（skuza-oss/vodka）获取最新的修复着色器。",
+  "Latest fixed shaders pulled automatically from OG VODKA releases on git.gtahub.st (skuza-oss/vodka) on launch.": "启动时自动从 git.gtahub.st 上原版 VODKA 的发布（skuza-oss/vodka）获取最新的修复着色器。",
   "XeSS upscaling and frame generation (2×–4×; 3×/4× on NVIDIA and AMD by an in-memory unlock of this version).": "XeSS 超分辨率和帧生成（2×–4×；在 NVIDIA 和 AMD 上通过对此版本的内存解锁实现 3×/4×）。",
   "VODKA's replacement shaders are not installed. Install them under System → Runtimes (they download from VODKA's own release).": "VODKA 的替换着色器尚未安装。请在“系统 → 运行库”中安装（从 VODKA 自己的发布版本下载）。",
   "Checking latest OG VODKA shaders…": "正在检查最新的原版 VODKA 着色器…",

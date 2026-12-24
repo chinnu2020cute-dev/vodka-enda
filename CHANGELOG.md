@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Replacement shaders come from git.gtahub.st.** The launcher and `get-runtimes.ps1` take them from its copy of skuza-oss/vodka and no longer ask GitHub. The other runtimes still come from their publishers.
+
 ## 1.5.0-pre.4 — faster AMD shaders and less CPU work on the GPU path, mod profiles, playtime, updates from git.gtahub.st
 
 Everything merged after 1.5.0-pre.3: fifteen pull requests, most of them CPU and GPU work in the graphics layer, and over 70 changes ported from skuza/vodka 0.9.0 to 0.9.2 (GPL-3.0), with their authors kept in the commits. Covered by the automated tests; not yet measured or played through in the game. If something looks or runs worse than in pre.3, the switches below turn the new parts off one at a time.

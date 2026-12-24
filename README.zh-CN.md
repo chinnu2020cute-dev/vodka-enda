@@ -31,7 +31,7 @@
 
    游戏文件夹就是包含 `MicrosoftGame.config` 及其所指 exe 的那个文件夹。路径会被记住，以后只需运行 `.\play.ps1`。
 4. **第一次启动**
-   - 脚本会从 [VODKA 自己的 v0.6.1 发布](https://github.com/skuza-oss/vodka/releases/tag/v0.6.1) 下载 VODKA 的替换着色器，并从微软和 AMD 官方下载 Direct3D 12 运行时和 AMD FidelityFX（`get-runtimes.ps1`，每个文件都会核对固定的 SHA-256；启动器的“运行库”页面也一样）。本仓库和它的发布包里不含着色器包：13 个带 RDNA 4 修复的保护着色器、1 个 Wine 面部绑定着色器以及 15 个 RDNA 优化替换着色器编进了 `vodka.exe`，在 AMD 显卡上代替下载的版本（`LARP_GUARDED_SHADERS=0` 关闭 13 个保护着色器，`LARP_RDNA_OPT=0` 关闭 11 个 RDNA 优化着色器，`LARP_SMH_OPT=0` 关闭 4 个发丝模拟着色器）。
+   - 脚本会从 [git.gtahub.st 上 VODKA 的最新发布](https://git.gtahub.st/github/skuza-oss--vodka/releases) 下载 VODKA 的替换着色器，并从微软和 AMD 官方下载 Direct3D 12 运行时和 AMD FidelityFX（`get-runtimes.ps1`，每个文件都会核对固定的 SHA-256；启动器的“运行库”页面也一样）。本仓库和它的发布包里不含着色器包：13 个带 RDNA 4 修复的保护着色器、1 个 Wine 面部绑定着色器以及 15 个 RDNA 优化替换着色器编进了 `vodka.exe`，在 AMD 显卡上代替下载的版本（`LARP_GUARDED_SHADERS=0` 关闭 13 个保护着色器，`LARP_RDNA_OPT=0` 关闭 11 个 RDNA 优化着色器，`LARP_SMH_OPT=0` 关闭 4 个发丝模拟着色器）。
    - 然后游戏窗口打开，在开始界面编译着色器和管线。在 Ryzen 7 9800X3D 上大约 10 分钟，最长可能 25 分钟。在开始界面按 A（或回车）；编译完成后游戏会继续。
    - 如果第一次启动时游戏自己关闭了，再运行一次 `play.ps1`。已经编译好的内容会保留，之后启动不到一分钟。
 
