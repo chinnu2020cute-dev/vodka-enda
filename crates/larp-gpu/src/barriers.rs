@@ -1528,6 +1528,10 @@ fn record_buffer_barriers(list: &HostList, barriers: &[Buffer]) {
         return;
     }
     list.note_gpu_barrier_work();
+    record_buffers_on(&list.list7, barriers);
+}
+
+fn record_buffers_on(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -1535,7 +1539,7 @@ fn record_buffer_barriers(list: &HostList, barriers: &[Buffer]) {
     };
     // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
     // `barriers` outlives the call, and the buffers are borrowed from the caller.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { list.Barrier(&[group]) };
 }
 
 /// [`card_copy_barriers_before`], recorded into `list`.
@@ -1773,16 +1777,6 @@ impl Batch {
     }
 }
 
-/// A title call `(count, groups)` on `list`: read, and recorded as one
-/// `Barrier` call of its buffer entries as global barriers (those
-/// ordering execute-indirect widened for the clamp's read,
-/// [`Read::widen`]) and its texture entries as texture barriers (nothing
-/// when no entry is left), with the copies of depth textures' twins ahead
-/// of and behind it ([`Read::twins`]). The list is told what the entries
-/// say of each texture (`HostList::stated`). Whether an entry orders
-/// execute-indirect after it.
-pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
-    thread_local! {
 /// Records `copies`, which read each buffer of `sources` on `list` (any list
 /// of a submission's end), behind everything that may have written them, and
 /// lets later work follow the reads. A legacy UAV barrier orders no copy
@@ -1796,13 +1790,27 @@ pub(crate) fn around_buffer_reads<'a>(
         .cast()
         .unwrap_or_else(|e| crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")));
     let barriers = |phase| -> Vec<Buffer> {
-        sources.clone().map(|source| copy_buffer_barrier(phase, source.as_raw(), ACCESS_COPY_SOURCE)).collect()
+        let (sync, access) = match phase {
+            Wait::CopyAfter => ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON]),
+            _ => ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE]),
+        };
+        sources.clone().map(|source| card_buffer(sync, access, source.as_raw())).collect()
     };
     record_buffers_on(&list7, &barriers(Wait::CopyBefore));
     copies();
     record_buffers_on(&list7, &barriers(Wait::CopyAfter));
 }
 
+/// A title call `(count, groups)` on `list`: read, and recorded as one
+/// `Barrier` call of its buffer entries as global barriers (those
+/// ordering execute-indirect widened for the clamp's read,
+/// [`Read::widen`]) and its texture entries as texture barriers (nothing
+/// when no entry is left), with the copies of depth textures' twins ahead
+/// of and behind it ([`Read::twins`]). The list is told what the entries
+/// say of each texture (`HostList::stated`). Whether an entry orders
+/// execute-indirect after it.
+pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {

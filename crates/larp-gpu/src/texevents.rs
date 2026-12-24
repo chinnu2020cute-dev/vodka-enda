@@ -5720,9 +5720,23 @@ mod arena_tests {
     fn failed_arena_creation_rechecks_space_and_permission_once() {
         use super::{Made, PLACEMENT, Want, make_upload, upload_then_with, with_queue};
 
-        if crate::descriptor::stage::run_isolated(
-            "texevents::arena_tests::failed_arena_creation_rechecks_space_and_permission_once",
-        ) {
+        // The queue is a process global: run in a process of its own.
+        const CHILD: &str = "TEST_LARP_FAILED_ARENA";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "texevents::arena_tests::failed_arena_creation_rechecks_space_and_permission_once",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("isolated GPU test subprocess started");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{said} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             return;
         }
         let len = PLACEMENT + 1;

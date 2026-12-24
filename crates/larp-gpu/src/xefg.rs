@@ -800,7 +800,7 @@ pub(crate) fn after_present() {
         (api.last_status)(r.fg, &mut status)
     };
     r.id = r.id.wrapping_add(1);
-    let first_generated = record_present(&SHOWN_EACH, &GENERATED, r.enabled, status_code, &status);
+    let first_generated = record_present(&SHOWN_EACH, &GENERATED, r.enabled, answered, &status);
     if answered != SUCCESS {
         // No answer: the zeroed status would read as nothing shown and a
         // successful generation. Neither is known, so neither is counted.
@@ -834,7 +834,7 @@ pub(crate) fn files_present() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{files_present_from, live_multiplier};
+    use super::{AtomicU32, AtomicU64, PresentStatus, Relaxed, SUCCESS, files_present_from, live_multiplier, record_present};
 
     #[test]
     fn last_multiplier_clears_on_plain_disabled_and_failed_presents_then_recovers() {

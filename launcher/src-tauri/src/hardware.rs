@@ -267,7 +267,6 @@ pub fn detect_amd_driver(gpu_name: Option<&str>) -> Option<String> {
 
     query_reg_output(&[
         "query",
-                memory_modules: vec![],
         r"HKLM\SOFTWARE\AMD\CN",
         "/v",
         "RadeonSoftwareVersion",
@@ -517,6 +516,7 @@ mod tests {
                 driver: None,
                 driver_version: None,
                 additional_adapters: vec![],
+                memory_modules: vec![],
                 rdna: Default::default(),
             };
             let json = serde_json::to_value(hardware).unwrap();

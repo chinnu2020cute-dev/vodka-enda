@@ -171,6 +171,7 @@ fn empty_hardware() -> Hardware {
         driver: None,
         driver_version: None,
         additional_adapters: vec![],
+        memory_modules: Vec::new(),
         rdna: Default::default(),
     }
 }
@@ -200,7 +201,6 @@ fn linux_facts_skip_connectors_and_exclude_unrelated_device_fields() {
     assert_eq!(
         hw.driver.unwrap(),
         "card0 kernel test 1.2.3, card1 kernel test 1.2.3"
-        memory_modules: Vec::new(),
     );
 }
 

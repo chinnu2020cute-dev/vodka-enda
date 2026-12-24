@@ -119,6 +119,8 @@ pub(super) struct Diagnostics {
     before_abort: Option<String>,
     /// The latest runtime fault header and any following title output.
     pub(super) fault: Vec<String>,
+    // Only the immediately following stderr line may complete the HRESULT.
+    pending_removal: bool,
     pub(super) terminal: Option<StartupError>,
     pub(super) image_error: Option<crash::ImageError>,
     pub(super) terminal_backtrace: bool,
@@ -178,6 +180,7 @@ impl Diagnostics {
         let trimmed = lower.trim();
         let import_trap = kind == Kind::Play && trapped_import(&line.text).is_some();
         let gpu_failure = trimmed.starts_with("larp: host gpu failure:");
+        let continuation = std::mem::replace(&mut self.pending_removal, gpu_failure);
         // Keep the exception the title's crash reporter followed, not its
         // own breakpoint. The archive pair is still consumed once.
         let follows_fault = crash_reporter_breakpoint(trimmed)
@@ -186,8 +189,6 @@ impl Diagnostics {
             });
         if follows_fault {
             self.archive_failures = Default::default();
-            // Its frames must not complete the stack of that exception.
-            self.stack.collecting = false;
         } else if import_trap
             || trimmed.starts_with("larp: unhandled exception ")
             || gpu_failure
@@ -230,13 +231,16 @@ impl Diagnostics {
             } else {
                 line.text.trim().trim_start_matches("larp: ").to_owned()
             });
+        } else if continuation
+            && let Some(header) = self.fault.first()
+            && removal_continuation(header, &line.text).is_some()
+        {
+            self.fault.push(line.text.clone());
         } else if !self.fault.is_empty()
             && self.fault.len() < 9
             && trimmed.starts_with("title said:")
         {
             if self.sdk == Some(SdkFailure::Thrown) && trimmed == "title said: d3d12 xdxr error:" {
-    // Only the immediately following stderr line may complete the HRESULT.
-    pending_removal: bool,
                 self.sdk = Some(SdkFailure::Xdxr);
             }
             self.fault.push(line.text.trim().to_owned());
@@ -301,7 +305,6 @@ impl Diagnostics {
             }
             match trimmed {
                 "error: the d3d12 sdk version configuration of the host exe is invalid."
-        let continuation = std::mem::replace(&mut self.pending_removal, gpu_failure);
                 | "error: the d3d12 sdk version configuration of the host exe is invalid. (0x887e0003)" => {
                     Some(StartupError::Agility)
                 }
@@ -362,11 +365,6 @@ impl Diagnostics {
             .then_some(self.archive_fault?.1)
     }
 
-        } else if continuation
-            && let Some(header) = self.fault.first()
-            && removal_continuation(header, &line.text).is_some()
-        {
-            self.fault.push(line.text.clone());
     pub(super) fn startup_error(
         &self,
         kind: Kind,

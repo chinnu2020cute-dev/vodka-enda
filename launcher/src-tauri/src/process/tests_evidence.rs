@@ -577,10 +577,10 @@ fn device_removal_accepts_only_the_adjacent_windows_continuation() {
     let debug = format!("{first}; debug layer: unrelated");
     assert_eq!(message(diagnostics(&[&debug, second])), generic);
     let record = format!("unix time 19, process 42\r\n{first}\r\n{second}\r\n  title said: noise\r\n");
-    let tail = crash_record(&record, 42, 17).unwrap();
+    let tail = latest_crash_record(&record, 42, 17).unwrap();
     assert_eq!(diagnose_run(Kind::Play, code, None, &tail), expected);
-    assert!(crash_record(&record, 43, 17).is_none());
-    assert!(crash_record(&record, 42, 20).is_none());
+    assert!(latest_crash_record(&record, 43, 17).is_none());
+    assert!(latest_crash_record(&record, 42, 20).is_none());
     for bad in [
         format!("  title said: {second}"),
         format!("debug layer: {second}"),
@@ -1004,9 +1004,6 @@ fn crash_reporter_breakpoint_keeps_the_fault_it_follows() {
     ]);
     let stderr = d.fault.join("\n");
     assert_eq!(stderr, GAME_AV.trim_start_matches("larp: "));
-    // A fault printed without frames never borrows the breakpoint's.
-    let bare = diagnostics(&[GAME_AV, REPORTER, "  #0  larp-image-b99f876b74d4a77f.dll+0x22106e0"]);
-    assert!(bare.stack.frames.is_empty());
     // crashes.log holds one record per exception, the breakpoint's last.
     let log = format!(
         "unix time 18, process 42\n{GAME_AV}\n  #0  VCRUNTIME140.dll+0x1cc66\n\

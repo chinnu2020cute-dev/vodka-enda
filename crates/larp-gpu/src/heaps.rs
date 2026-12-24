@@ -54,7 +54,7 @@ mod upload;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -451,7 +451,6 @@ fn refill(device: &ID3D12Device) {
     let ram = crate::host::available_physical_ram();
     let commit = crate::host::available_commit_headroom();
     let allowed = upload::can_add(memory, ram, commit, block);
-        crate::mips::trim_read_pool();
     if !allowed {
         pools()[i].flow.denied(crate::host::now_ms());
     } else if !PRESSURE.load(Ordering::Relaxed) && !crate::pipeline::startup_active() {
@@ -502,9 +501,27 @@ fn cold_spare(
         .map(|(i, _)| i)
 }
 
+/// Whether the PC is short of memory: under 2 GiB of free RAM or commit, until
+/// both are back at 3 GiB. Sampled once a second ([`second`]).
+fn ram_short() -> bool {
+    static SHORT: AtomicBool = AtomicBool::new(false);
+    let free = crate::host::available_physical_ram().zip(crate::host::available_commit_headroom());
+    let short = ram_short_after(SHORT.load(Ordering::Relaxed), free);
+    SHORT.store(short, Ordering::Relaxed);
+    short
+}
+
+fn ram_short_after(previous: bool, free: Option<(u64, u64)>) -> bool {
+    let Some((physical, commit)) = free else { return previous };
+    commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
+}
+
 /// Trim one cold spare per tick, or all empty uploads under memory pressure.
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
+    if ram_short() {
+        crate::mips::trim_read_pool();
+    }
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }
@@ -1114,6 +1131,20 @@ mod tests {
     }
 
     #[test]
+    fn short_memory_needs_both_headrooms_to_recover() {
+        let gib = 1 << 30;
+        for sample in [(gib, 8 * gib), (8 * gib, gib)] {
+            assert!(ram_short_after(false, Some(sample)));
+        }
+        assert!(!ram_short_after(false, Some((2 * gib, 2 * gib))));
+        assert!(ram_short_after(true, Some((3 * gib, 3 * gib - 1))));
+        assert!(!ram_short_after(true, Some((3 * gib, 3 * gib))));
+        for previous in [true, false] {
+            assert_eq!(ram_short_after(previous, None), previous);
+        }
+    }
+
+    #[test]
     #[ignore = "requires a D3D12 device and a fresh process for the global heap pool"]
     fn private_data_failure_rolls_back_card_and_upload_buffers() {
         use crate::hostmem;
@@ -1154,7 +1185,7 @@ mod tests {
             assert_eq!(RETURNED_AT_DESTRUCTION.load(Ordering::Relaxed), returned);
             assert_eq!(&counts()[..3], &[placed + 1, returned + 1, 0]);
             assert_eq!(charged(), before);
-            assert!(pool(kind).heaps[0].as_ref().unwrap().empty());
+            assert!(pools()[kind as usize].heaps[0].as_ref().unwrap().empty());
             let retry = buffer(&device, kind, purpose, STEP, state, D3D12_RESOURCE_FLAG_NONE).unwrap();
             // SAFETY: the retry is a live buffer on the same heap.
             assert_eq!(unsafe { retry.GetGPUVirtualAddress() }, address);

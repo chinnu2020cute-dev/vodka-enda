@@ -2723,6 +2723,23 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    fn loaded(bytes: &[u8]) -> u64 {
+        // This synthetic description deliberately has no host layout.
+        let handle = layer::hand_out_loaded(&layer::Loaded {
+            texture: 0,
+            desc: [0; 14],
+            memory: bytes.as_ptr() as usize,
+            size: bytes.len() as u64,
+        });
+        layer::field_names(handle, true);
+        handle
+    }
+
     #[test]
     fn release_flag40_keeps_borrowed_memory_and_releases_the_object() {
         for (flags, memory, object) in [(0, 123, 9), (0x40, 0, 7), (0x40, 123, 0), (0x40, 456, 9)] {
@@ -2746,7 +2763,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
 
     #[test]
     fn release_flag40_drops_the_loaded_field_reference_after_parts() {
-        let handle = loaded(&[1; 32], 32);
+        let handle = loaded(&[1; 32]);
         let mut tex = Block::<0x50>::new();
         tex.0[0x44] = 0x40;
         tex.u64(0x18, handle);
@@ -2757,4 +2774,4 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         assert!(!layer::is_loaded(handle));
         assert_eq!(tex.get64(0x18), handle);
     }
-
+}

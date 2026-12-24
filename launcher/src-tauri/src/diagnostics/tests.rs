@@ -350,7 +350,7 @@ fn copied_report_masks_network_addresses_without_rewriting_history() {
         source: "stderr",
         text: "connect [2001:db8::7]:443 via ::ffff:192.0.2.8 failed".into(),
     };
-    history.record(0, &[LogEvent::new(&line, Kind::Play, false)], None);
+    history.record(0, &[LogEvent::new(&line, Kind::Play, false)]);
     let original = history.lines.clone();
     let text = report(
         &Config::default(),

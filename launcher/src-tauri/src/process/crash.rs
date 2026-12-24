@@ -602,7 +602,7 @@ mod tests {
         );
         let record = super::super::latest_crash_record(&log, 42, 17).unwrap();
         let code = Some(BREAKPOINT as i32);
-        let from_file = classify(code, &Diagnostics::default(), record, &Default::default(), None, None);
+        let from_file = classify(code, &Diagnostics::default(), record, None, None);
         for crash in [card(BREAKPOINT, &[av, reporter], None), from_file] {
             assert_eq!(crash.id, "access");
             assert_eq!(crash.exit_code, Some(BREAKPOINT));

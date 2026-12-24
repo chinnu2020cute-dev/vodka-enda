@@ -72,14 +72,6 @@ test('Game Default labels only the upscaler and preserves the saved off value', 
   assert.equal(renderDimensions('series-s', 'default', 'native', button('upscaler').value, true), '')
 })
 
-test('DLSS sharpener keeps RCAS as default and selects NIS in every language', async () => {
-  const key = 'upscaler_sharpener'
-  const options = segmentedTitleControls[key]
-  assert.deepEqual(options.map(o => [o.value, o.label]), [['default', 'RCAS'], ['cas', 'CAS'], ['nis', 'NIS']])
-  for (const code of languages) {
-    await setLanguage(code, null)
-    const hint = t(friendlyDescriptions[key])
-    assert.notEqual(hint, friendlyDescriptions[key], code)
 test('memory channel messages are translated in every locale', async () => {
   const title = 'Memory channels'
   const multi = 'Memory channels: {0} modules in {1} channels.'
@@ -102,6 +94,14 @@ test('memory channel messages are translated in every locale', async () => {
   await setLanguage('en', null)
 })
 
+test('DLSS sharpener keeps RCAS as default and selects NIS in every language', async () => {
+  const key = 'upscaler_sharpener'
+  const options = segmentedTitleControls[key]
+  assert.deepEqual(options.map(o => [o.value, o.label]), [['default', 'RCAS'], ['cas', 'CAS'], ['nis', 'NIS']])
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const hint = t(friendlyDescriptions[key])
+    assert.notEqual(hint, friendlyDescriptions[key], code)
     for (const { label } of options) assert.ok(hint.includes(label), code)
     for (const current of ['default', 'rcas', 'cas', 'nis']) {
       const html = renderChoices('setting', key, 'Sharpener', current, options)

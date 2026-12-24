@@ -424,6 +424,18 @@ fn raise_for_audio() {
         }
     });
     tracing::info!(critical, mmcss, "XMA decoder thread priority");
+    if let Some(hint) = mmcss_failure_hint(true, mmcss) {
+        tracing::warn!("XMA decoder thread priority: {hint}");
+    }
+}
+
+/// A failed Pro Audio registration can cause crackling on busy hosts (#365).
+fn mmcss_failure_hint(requested: bool, registered: bool) -> Option<&'static str> {
+    (requested && !registered).then_some(concat!(
+        "MMCSS registration failed; audio may crackle on CPU-bound systems. ",
+        "On Windows, check the Multimedia Class Scheduler service (Get-Service MMCSS) ",
+        "and repair it if stopped/broken.",
+    ))
 }
 
 type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
@@ -486,15 +498,6 @@ impl Voice {
             dry_since: None,
             trace: Trace {
                 since: Instant::now(),
-/// A failed Pro Audio registration can cause crackling on busy hosts (#365).
-fn mmcss_failure_hint(requested: bool, registered: bool) -> Option<&'static str> {
-    (requested && !registered).then_some(concat!(
-        "MMCSS registration failed; audio may crackle on CPU-bound systems. ",
-        "On Windows, check the Multimedia Class Scheduler service (Get-Service MMCSS) ",
-        "and repair it if stopped/broken.",
-    ))
-}
-
                 produced: 0,
                 frames: 0,
                 bad_frames: 0,
@@ -1294,9 +1297,6 @@ extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
     if !out.is_null() {
         // SAFETY: the title passes room for one message.
         unsafe { out.write_unaligned(message) };
-                    if let Some(hint) = mmcss_failure_hint(enabled, _audio.is_some()) {
-                        tracing::warn!("XMA decoder thread priority: {hint}");
-                    }
     }
     true
 }
@@ -1424,6 +1424,13 @@ mod tests {
     }
 
     #[test]
+    fn mmcss_failure_hint_only_when_registration_failed() {
+        assert!(mmcss_failure_hint(true, false).is_some_and(|hint| hint.contains("Get-Service MMCSS")));
+        assert!(mmcss_failure_hint(true, true).is_none());
+        assert!(mmcss_failure_hint(false, false).is_none());
+    }
+
+    #[test]
     fn heap_range_check_rejects_overflow_and_out_of_bounds() {
         assert!(heap_range_fits(16, 8, 8));
         assert!(heap_range_fits(16, 16, 0));
@@ -1431,10 +1438,3 @@ mod tests {
         assert!(!heap_range_fits(16, usize::MAX - 7, 16));
     }
 }
-    #[test]
-    fn mmcss_failure_hint_only_when_registration_failed() {
-        assert!(mmcss_failure_hint(true, false).is_some_and(|hint| hint.contains("Get-Service MMCSS")));
-        assert!(mmcss_failure_hint(true, true).is_none());
-        assert!(mmcss_failure_hint(false, false).is_none());
-    }
-
