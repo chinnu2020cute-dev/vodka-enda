@@ -67,6 +67,8 @@ fn play() -> Env {
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
         ("LARP_OVERLAY_THEME", "ember"),
         ("LARP_PERF_OVERLAY", "0"),
+        ("LARP_WINDOW_STATS", "0"),
+        ("LARP_WINDOW_STATS_METRICS", "cpu,ram,vram,fps,frame_time,draws,resolution"),
     ]);
     env
 }
@@ -247,6 +249,8 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ("LARP_SUBRENDER_WORKERS", "5"),
         ("LARP_VSYNC", "1"),
         ("LARP_WEATHER_FIX", "1"),
+        ("LARP_WINDOW_STATS", "0"),
+        ("LARP_WINDOW_STATS_METRICS", "cpu,ram,vram,fps,frame_time,draws,resolution"),
     ]);
     assert_command(
         &action(&config, root, Kind::Play, false),

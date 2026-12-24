@@ -74,6 +74,15 @@ export interface LaunchOptions {
   mfgUnlocker: string
   pipelineWorkers: number | null
   overlayLanguage: string
+  showWindowStats: boolean
+  windowStatsCpu: boolean
+  windowStatsRam: boolean
+  windowStatsGpu: boolean
+  windowStatsVram: boolean
+  windowStatsFps: boolean
+  windowStatsFrameTime: boolean
+  windowStatsDraws: boolean
+  windowStatsResolution: boolean
   diagnosticMode: boolean
   cpuOptimized: boolean
   graphicsPreset: string
