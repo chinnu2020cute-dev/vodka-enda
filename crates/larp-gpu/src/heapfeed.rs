@@ -58,7 +58,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{Made, Piece, Reservations, Staging, Want};
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
 mod direct;
@@ -1030,12 +1030,12 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Reservations) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if coalesce_on() && byte_len <= SMALL_MAX {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
-                self.flush_pending(made)?;
+                self.flush_pending(made.for_flush(MAX_SPAN_BYTES))?;
             }
             let scratch_off = self.scratch.len();
             self.scratch.resize(scratch_off + byte_len, 0);
@@ -1073,7 +1073,7 @@ impl Feed {
                 pad,
             )
         {
-            self.flush_pending(made)?;
+            self.flush_pending(made.for_flush(MAX_SPAN_BYTES))?;
         }
         let at = rel_from;
         let len = byte_len as u64;
@@ -1084,7 +1084,7 @@ impl Feed {
         let data = if let Some(data) = extend {
             data
         } else {
-            let piece = self.staging.cut_from(len, made)?;
+            let piece = self.staging.cut_from(len, made.for_range(len))?;
             let data = piece.data;
             self.push_queued(piece, at, len);
             data
@@ -1792,7 +1792,7 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
-    let mut made: Option<Made> = None;
+    let mut made = Reservations::new();
     loop {
         let mut feed = feed();
         if feed.heap.is_some() {
@@ -1810,17 +1810,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                 feed.model = None;
             }
             drop(feed);
-            drop(made.take());
-            match want.make() {
-                Some(m) => {
-                    made = Some(m);
-                    continue;
-                }
-                None => {
-                    no_upload_memory();
-                    return false;
-                }
+            if !made.prepare(want) {
+                no_upload_memory();
+                return false;
             }
+            continue;
         }
         #[cfg(feature = "diagnostics")]
         if check_on() {
@@ -2026,7 +2020,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
-    let mut made: Option<Made> = None;
+    let mut made = Reservations::new();
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
@@ -2048,7 +2042,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place) {
+                let direct = match feed.put_direct(start, a, b, made.for_flush(MAX_SPAN_BYTES), &mut in_place) {
                     Ok(direct) => direct,
                     Err(want) => {
                         wanted = Some((want, a));
@@ -2106,15 +2100,12 @@ pub fn written(address: usize, len: usize, event: Event) {
             drop(order);
             in_place.clear();
         }
-        // Made for a range that came out otherwise: dropped unlocked.
-        drop(made.take());
+        // Recheck the range and the cut after each allocation. Keep an
+        // outstanding dedicated buffer even if a small flush needs an arena.
         let Some((want, a)) = wanted else { return };
-        match want.make() {
-            Some(m) => made = Some(m),
-            None => {
-                no_upload_memory();
-                return;
-            }
+        if !made.prepare(want) {
+            no_upload_memory();
+            return;
         }
         at = a;
     }
