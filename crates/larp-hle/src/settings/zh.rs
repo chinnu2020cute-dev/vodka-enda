@@ -138,13 +138,17 @@ pub(super) fn setting(key: &str) -> Option<(&'static str, &'static str)> {
             "光线重建",
             "使用 DLSS 对光追反射与阴影降噪。需要 nvngx_dlssd.dll，启动时配置空间滤波器。",
         ),
+        "raw_reflections" => (
+            "原始光追反射",
+            "实验性。将未经游戏降噪的原始光追反射交给光线重建处理。需要 NVIDIA RTX 显卡，并开启 DLSS 和光线重建。切换此项或光线重建后请重启游戏：没有光线重建，原始反射会有明显噪点。",
+        ),
         "frame_generation" => (
             "帧生成",
-            "在游戏帧之间生成插帧 (2x 至 4x，或实验性 6x；FSR 为 2x，DLSS 最高 4x，6x 仅 XeSS 支持且显卡负担更重；XeSS 运行时可即时切换)。需开启 DLSS/FSR/XeSS 超分。",
+            "在游戏帧之间生成插帧 (2x 至 4x，或实验性 6x；FSR 为 2x，DLSS 最高 4x，6x 仅 XeSS 和 MVFG 支持且显卡负担更重；XeSS 运行时可即时切换)。需开启 DLSS/FSR/XeSS 超分。",
         ),
         "frame_generator" => (
             "帧生成器",
-            "插帧后端：NVIDIA DLSS (RTX 40/50 或解锁器)、AMD FSR (任意显卡 2x) 或 Intel XeSS (2x 至 4x，及实验性 6x，重启生效)。",
+            "插帧后端：NVIDIA DLSS (RTX 40/50 或解锁器)、AMD FSR (任意显卡 2x)、Intel XeSS (2x 至 4x，及实验性 6x，重启生效) 或 MVFG (本层自带，实验性，任意显卡 2x 至 6x，无需额外文件；若启动时用的是 AMD FSR，需重启生效)。",
         ),
         "reflex" => (
             "NVIDIA Reflex",

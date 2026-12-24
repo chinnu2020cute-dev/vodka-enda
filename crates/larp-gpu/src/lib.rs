@@ -71,6 +71,7 @@ pub mod xefg;
 mod xepacing;
 mod xeunlock;
 mod fsrfg;
+mod mvfg;
 mod fgcadence;
 mod fgspeed;
 mod fgpacing;

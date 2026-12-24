@@ -21,9 +21,11 @@ pub mod pausevodka;
 pub mod population;
 mod registry;
 pub mod rainrange;
+pub mod rr_raw;
 pub mod runtime;
 pub mod settings;
 pub mod vehicle;
+pub mod water_order;
 pub mod world;
 
 pub use host::HostPolicy;

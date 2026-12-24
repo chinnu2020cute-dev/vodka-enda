@@ -281,6 +281,8 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
+    // Before the title runs, so before its first shader: some are translated differently for it.
+    raw_reflections(&hash, &image, rr_at_start);
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
@@ -293,6 +295,10 @@ pub fn run(
     crate::record_room::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
+    // The water disturbers' order against their rotation (`LARP_WATER_DISTURBER_ORDER`,
+    // build 1.0.2.1 only).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -486,6 +492,33 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     }
     if patched > 0 {
         println!("dlss           {why}: patched {patched} title denoiser site(s)");
+    }
+}
+
+/// Raw reflections for Ray Reconstruction (`larp_gpu::rr::raw`), if asked for: on for the run
+/// once the title's code is changed for them, else off and why. The title starts either way.
+fn raw_reflections(hash: &str, image: &larp_loader::LoadedImage, rr_at_start: bool) {
+    use larp_hle::rr::raw;
+    if !raw::asked() {
+        return;
+    }
+    // The build first: on another one no upscaler is readied, and `unavailable` would blame
+    // the card.
+    let changed = larp_hle::rr_raw::known_build(hash).and_then(|()| match raw::unavailable() {
+        Some(why) => Err(why.to_owned()),
+        None if !rr_at_start => Err("the game's upscaler could not be hooked".to_owned()),
+        // SAFETY: the mapped title image; no title thread runs yet.
+        None => unsafe { larp_hle::rr_raw::install(hash, image.base(), image.info().size_of_image as usize) },
+    });
+    match changed {
+        Ok(()) => {
+            raw::arm();
+            println!("dlss           raw reflections for Ray Reconstruction: on (experimental)");
+        }
+        Err(why) => {
+            println!("dlss           raw reflections for Ray Reconstruction: not used: {why}");
+            raw::refuse(why);
+        }
     }
 }
 

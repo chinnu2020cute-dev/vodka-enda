@@ -156,7 +156,7 @@ test('badges follow the selected profile, default output size and experimental p
   assert.deepEqual(fitBadges('resolution', launch), [])
   assert.deepEqual(fitBadges('console', launch), [])
   assert.deepEqual(fitBadges('dlssPreset', launch), [])
-  assert.deepEqual(fitBadges('frame_warp', launch), ['Experimental'])
+  for (const key of ['raw_reflections', 'frame_warp']) assert.deepEqual(fitBadges(key, launch), ['Experimental'])
   assert.deepEqual(fitBadges('frame_generation', launch), ['Heavy VRAM'])
   for (const key of ['ray_reconstruction', 'neural_rendering']) {
     assert.deepEqual(fitBadges(key, launch), ['Experimental', 'Heavy VRAM'])
