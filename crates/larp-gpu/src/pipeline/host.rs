@@ -767,6 +767,8 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// Thread-group X divisor for repacked built-in compute replacements (`1` when unscaled).
+    pub(crate) dispatch_x_divisor: u32,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1292,6 +1294,14 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            let dispatch_x_divisor = if fallback {
+                1
+            } else {
+                bound
+                    .first()
+                    .filter(|stage| stage.translated().replaced)
+                    .map_or(1, |stage| crate::shader_replace::dispatch_x_divisor(&stage.shader.hash, "compute"))
+            };
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
@@ -1313,6 +1323,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                dispatch_x_divisor,
             });
         }
         let Some(g) = g else {
@@ -1394,6 +1405,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                dispatch_x_divisor: 1,
             });
         }
 
@@ -1556,6 +1568,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            dispatch_x_divisor: 1,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

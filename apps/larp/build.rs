@@ -136,25 +136,58 @@ const GUARDED: [&str; 13] = [
     "f22a76fcb967ee59",
 ];
 
-/// Compiles [`GUARDED`] into `OUT_DIR`, several at a time, and writes the table that includes them.
+/// Optimized strand-physics compute shaders built into the program (`src/guarded.rs`).
+const STRAND_SIM: [&str; 4] = [
+    "4115dd63f99a09d7",
+    "1ea7e2dbf731c8dc",
+    "4a05640ec16718ad",
+    "889d32cc4e668148",
+];
+
+/// Native SM 6.6 compute, pixel, and zero-GS rectangle vertex replacements built into the
+/// program for AMD Radeon adapters (`src/guarded.rs`).
+const RDNA_OPT: [(&str, &str); 11] = [
+    ("2dc364df5d3278b8", "compute"),
+    ("34fb51b8a0312e82", "compute"),
+    ("f0c91b4d2578f5bf", "compute"),
+    ("940c2635dc1312f4", "compute"),
+    ("456f02b52910aabc", "pixel"),
+    ("2d0cace65bc05bb2", "pixel"),
+    ("e732a8b4bea4c0dd", "vertex"),
+    ("25ebc92075b62822", "vertex"),
+    ("1d7b30217b395cd8", "vertex"),
+    ("23f70fe3863757dc", "vertex"),
+    ("72c739b61097456d", "vertex"),
+];
+
+/// Compiles [`GUARDED`], [`STRAND_SIM`], and [`RDNA_OPT`] into `OUT_DIR`, several at a time, and writes the tables that include them.
 fn guarded() {
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
     let sources = PathBuf::from(manifest).join("..").join("..").join("shaders").join("replace");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let dxc = dxc();
-    let jobs = std::env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok()).unwrap_or(1usize).clamp(1, GUARDED.len());
+    let mut include = None;
+    newest_include(&sources, &mut include);
+    let all: Vec<(&str, &str)> = GUARDED
+        .iter()
+        .chain(STRAND_SIM.iter())
+        .map(|&hash| (hash, "compute"))
+        .chain(RDNA_OPT.iter().copied())
+        .collect();
+    let jobs = std::env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok()).unwrap_or(1usize).clamp(1, all.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..jobs {
             s.spawn(|| {
-                while let Some(hash) = GUARDED.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let from = sources.join(format!("{hash}.compute.hlsl"));
-                    let to = out.join(format!("{hash}.compute.dxil"));
-                    if modified(&to).is_some_and(|made| Some(made) >= modified(&from)) {
+                while let Some(&(hash, stage)) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let from = sources.join(format!("{hash}.{stage}.hlsl"));
+                    let to = out.join(format!("{hash}.{stage}.dxil"));
+                    if modified(&to).is_some_and(|made| Some(made) >= modified(&from) && Some(made) >= include) {
                         continue;
                     }
-                    if let Err(e) = compile(&dxc, &from, &to, "cs_6_6") {
+                    let target = profile(&format!("{hash}.{stage}")).expect("known built-in shader stage");
+                    if let Err(e) = compile(&dxc, &from, &to, target) {
                         failed.lock().unwrap().push(e);
                     }
                 }
@@ -168,6 +201,16 @@ fn guarded() {
         let dxil = out.join(format!("{hash}.compute.dxil"));
         let views = sources.join(format!("{hash}.compute.views"));
         table += &format!("    (\"{hash}.compute\", include_bytes!({dxil:?}), include_str!({views:?})),\n");
+    }
+    table += "];\nconst STRAND_SIM: &[(&str, &[u8], &str)] = &[\n";
+    for hash in STRAND_SIM {
+        let dxil = out.join(format!("{hash}.compute.dxil"));
+        table += &format!("    (\"{hash}.compute\", include_bytes!({dxil:?}), \"\"),\n");
+    }
+    table += "];\nconst RDNA_OPT: &[(&str, &[u8], &str)] = &[\n";
+    for (hash, stage) in RDNA_OPT {
+        let dxil = out.join(format!("{hash}.{stage}.dxil"));
+        table += &format!("    (\"{hash}.{stage}\", include_bytes!({dxil:?}), \"\"),\n");
     }
     table += "];\n";
     std::fs::write(out.join("guarded.rs"), table).expect("write guarded.rs");
@@ -215,7 +258,9 @@ fn replacements() {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
-        if GUARDED.iter().any(|hash| name.strip_prefix(hash) == Some(".compute")) {
+        if GUARDED.iter().chain(STRAND_SIM.iter()).any(|hash| name.strip_prefix(hash) == Some(".compute"))
+            || RDNA_OPT.iter().any(|(hash, stage)| name == format!("{hash}.{stage}"))
+        {
             continue;
         }
         let from = modified(path);

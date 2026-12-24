@@ -809,7 +809,13 @@ mod tests {
 
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+        let inputs = larp_shader::SWITCHES.iter().copied().chain([
+            "LARP_SHADER_REPLACE",
+            "LARP_PIPELINE_BLOBS",
+            "LARP_RDNA_OPT",
+            "LARP_SMH_OPT",
+            "LARP_GUARDED_SHADERS",
+        ]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
