@@ -30,6 +30,9 @@ pub struct Hardware {
     pub driver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_version: Option<String>,
+    /// Installed memory modules from SMBIOS; empty when unavailable.
+    #[serde(skip)]
+    pub(crate) memory_modules: Vec<crate::memory::MemoryModule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) additional_adapters: Vec<AdditionalAdapter>,
     /// The AMD driver, memory tiers and CPU facts this fork's checks use.
@@ -264,6 +267,7 @@ pub fn detect_amd_driver(gpu_name: Option<&str>) -> Option<String> {
 
     query_reg_output(&[
         "query",
+                memory_modules: vec![],
         r"HKLM\SOFTWARE\AMD\CN",
         "/v",
         "RadeonSoftwareVersion",

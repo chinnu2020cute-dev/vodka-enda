@@ -10,6 +10,7 @@ mod hardware;
 mod instance;
 mod launch_profile;
 mod mods;
+mod memory;
 mod nr;
 mod pcsetup;
 mod platform;
