@@ -18564,6 +18564,8 @@ fn roomiest_card() -> Option<windows::core::IUnknown> {
 
 #[cfg(test)]
 mod card_choice_tests {
+    use super::ReadNow;
+
     #[test]
     fn the_roomiest_card_is_the_one_with_the_most_memory_of_its_own() {
         // As Windows lists them with no display on: the processor's graphics first.
