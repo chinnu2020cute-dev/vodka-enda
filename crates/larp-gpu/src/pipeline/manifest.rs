@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 116] = [
+const RUNTIME_ONLY: [&str; 118] = [
     // Which mips are streamed, the title's own order of work, which generator there is and the
     // pages of the title's memory.
     "LARP_MIP_REPAIR",
@@ -117,6 +117,10 @@ const RUNTIME_ONLY: [&str; 116] = [
     "LARP_SETTINGS_FILE",
     "LARP_WEATHER_FIX",
     "LARP_RAIN_FIX",
+    // Recovery from two null objects in the title's scripts: CPU only.
+    "LARP_SCRIPT_GUARD",
+    // A CPU patch of the title's letterbox height: no shader or pipeline changes.
+    "LARP_NO_LETTERBOX",
     "LARP_VSYNC",
     "LARP_TEARING",
     "LARP_MOUSE_RAW_THREAD",
@@ -187,6 +191,8 @@ const UPLOAD_RUNTIME_ONLY: &[&str] = &[
 /// Card memory policies (placed texture eviction, ray tracing and geometry
 /// slabs) never change shader input either.
 const VRAM_RUNTIME_ONLY: &[&str] = &[
+    // A barrier before the distant windows' indirect draws.
+    "LARP_WINDOW_FENCE",
     "LARP_PLACED_UNMAP_EVICT",
     "LARP_TEXTURE_AT_CACHE",
     "LARP_LAZY_DEPTH_PLANES",

@@ -1,8 +1,63 @@
 # Changelog
 
-## Unreleased
+## 1.5.0-pre.4 — faster AMD shaders and less CPU work on the GPU path, mod profiles, playtime, updates from git.gtahub.st
+
+Everything merged after 1.5.0-pre.3: fifteen pull requests, most of them CPU and GPU work in the graphics layer, and over 70 changes ported from skuza/vodka 0.9.0 to 0.9.2 (GPL-3.0), with their authors kept in the commits. Covered by the automated tests; not yet measured or played through in the game. If something looks or runs worse than in pre.3, the switches below turn the new parts off one at a time.
+
+**Shaders are translated again once.** The shader translator changed, so the first start after updating rebuilds the shader and pipeline caches: run **Prepare Shaders** in the launcher once, or expect a long first load.
+
+**Coming from pre.3 or earlier with GitHub as the update source:** get this version from the release page once; from here on the launcher updates from git.gtahub.st.
+
+Graphics, on by default:
+
+- **Shaders rewritten for AMD cards (#1)**: fifteen built-in replacements for hair simulation, lighting, material masks and other costly programs, used on AMD cards only. `LARP_RDNA_OPT=0` turns off eleven of them and `LARP_SMH_OPT=0` the four for hair; the shader pack's own files are used in their place.
+- **Large Radeon compute programs**: arithmetic that is repeated in sibling branches is done once. Its authors measured one screen probe pass at under 0.12 ms instead of 0.72 ms on an RX 7900 GRE. `LARP_PLACE_VALUES=0` turns it off.
+- **FSR no longer holds up the game's thread (#5)**: its dispatches are recorded on the layer's own thread. `LARP_DEFER_FSR=0`.
+- **Texture streaming (#8, #9)**: finer levels are prepared by up to two workers, and untiled on the GPU in batches. `LARP_MIPS_AHEAD_POOL=0`, `LARP_DETILE_WAVE_BATCH=0`, `LARP_REMAKE_PARALLEL=0`. `LARP_MIPS_FRAME_MAX` can limit how many are shown per frame (no limit by default).
+- **Uploads and command lists (#2, #6, #12, #13, #14)**: small writes to the game's graphics memory are gathered and large ones filled in parallel, copies are batched, and command allocators are reset in the background. An older upload can no longer land over a newer write when small writes next to each other are merged. `LARP_HEAP_SMALL_SNAP=0`, `LARP_HEAP_PARALLEL_FILL=0`, `LARP_HEAP_WRITER_CV=0`, `LARP_BATCHED_RETIRE=0`, `LARP_COPY_BATCH=0`, `LARP_ALLOC_ASYNC_RESET=0`, `LARP_ALLOC_PREWARM=0`.
+- **Card memory (#4, #7)**: geometry tiles are mapped on the copy queue, larger tile heaps are used on cards with enough memory, and textures are placed with less locking. `LARP_COPY_QUEUE_TILES=0`, `LARP_LARGE_TILE_HEAPS=0`, `LARP_TEXHEAP_FAST_PLACE=0`, `LARP_OPT_VIEW_MIRROR=0`.
+- **Pipelines (#3)**: a thread that needs a pipeline nobody has started makes it itself instead of queueing (`LARP_PIPELINE_CLAIM_DIRECT=0`), and the driver cache is trimmed on NVIDIA cards only (`LARP_DRIVER_CACHE_TRIM`).
+- **Ray tracing (#10)**: fewer lookups while structures are built (`LARP_RT_SPAN_CACHE=0`).
+
+Off by default, for tests:
+
+- **Ray tracing (#10, #11)**: `LARP_RT_DEFER_COALESCE=1` records structure builds in batches (known fault: an object can be missing from ray tracing for a moment), `LARP_RT_PARALLEL_SIZING=1`, `LARP_RT_LARGE_BLOCKS=1` and `LARP_RT_REHYDRATE_FAST_BUILD=1`.
+
+New options:
+
+- **Performance figures in the window's title bar (off by default, #17)**: CPU, memory, GPU, card memory, frame rate, frame time, draws and resolution, chosen in the launcher under Display (`LARP_WINDOW_STATS=1`, `LARP_WINDOW_STATS_METRICS`).
+- **Remove letterboxing (off by default)**: takes the black bars off cutscenes and the idle camera. In the launcher under Display, or `LARP_NO_LETTERBOX=1`. Game version 1.0.2.1 only. Found by DriveLab, ported by way of skuza/vodka.
+- **XeSS frame generation: pacing report**: above 2x, the log says every 5 s how evenly the pictures were shown (median, 95th percentile and longest gap, the share on time, each slot's error, and pictures generated of those expected), and warns when Intel's library keeps showing fewer than the multiplier. The pacing itself is unchanged. For tests: `LARP_XESS_FG_SCHED=0`, `LARP_XESS_FG_DEADLINE_SHIFT=-3..3` and `LARP_XESS_FG_STALL_GAP=0`. After VDL-FSR v0.6.1 (GPL-3.0).
+
+Picture:
+
+- **Dark smears beside wires and poles**: a shader multiply shortcut from the 0.8.1 translator port (`CLASS_CONE_MUL`) could turn `+0` into `-0`, reported by VDL-FSR 0.6.1 as dark smears on an RX 9070. It is now off by default; adding 16384 to an `LARP_SHADER_OPT` mask turns it back on. Shaders are translated again once on RX 9000 and non-AMD cards; RX 6000 and RX 7000 already ran without it.
+- **Dark dots on asphalt**: the road no longer flashes with single dark pixels under headlights. By rison1337.
+- **Distant windows** no longer stay white or flash at night (`LARP_WINDOW_FENCE=0` turns it off).
+- **Object draw distance**: the one you chose is kept after a world load instead of going back to 100%.
+- **Rain fix** keeps the rainy sky and the rain in step.
+- **Raw ray reflections with VODKA's shader pack**: the pack's material mask shader no longer undoes them.
+- **HDR**: the game is told SDR when HDR10 could not be turned on.
+
+Stability and memory:
+
+- **Two known script crashes**, one of them in the in-game console mission, are passed over where the game's own code has a way out (`LARP_SCRIPT_GUARD=0` turns it off; whether that mission can then be finished is not confirmed).
+- Readback copies wait for the shader writes before them; mip readbacks are kept until their copy is done; texture release goes on after a known assertion; refused heap ownership is rolled back.
+- Idle texture read buffers are freed when the PC has under 2 GiB of memory left; shadow memory scans use AVX2; the controller is looked for less often while none is connected.
+- A warning with a repair hint when Windows refuses the audio thread its priority.
+
+Launcher, overlays and input:
 
 - **vodka-rdna lives on git.gtahub.st**: the launcher checks for updates, earlier versions and the neural rendering package there, and its release and bug report links open there. The issue forms and build checks moved to `.forgejo`; the automation that only worked on GitHub and the script that copied releases from it are gone. VODKA's replacement shaders and the runtimes of other publishers still come from where those projects publish them.
+- **Mod profiles**, undone as a whole when a switch fails.
+- **Total playtime**, kept on this PC only, with a reset.
+- **Settings file**: a damaged one is backed up before it is replaced, and invalid values in it are repaired instead of blocking Play.
+- **Saves**: save backups are never deleted.
+- **Warnings and advice**: single-channel memory, failed game file checks, the RTSS overlay only while it runs, and clearer crash advice.
+- **Stop** asks the game to close before ending it.
+- **F9**: a dismissed memory warning stays dismissed, and only frames that were really presented are counted.
+- **Input**: scroll wheel presses are dropped when the direction reverses, and punctuation keys follow the keyboard layout.
+- **Smaller fixes**: window size when maximized, zoom, rounded corners, long reset buttons in some languages, and Default settings kept when switching profiles.
 
 ## 1.5.0-pre.3 — MVFG frame generation, raw reflections for Ray Reconstruction, shadow, texture and water fixes
 
@@ -12,14 +67,12 @@ Ports MVFG frame generation, raw ray reflections (both experimental) and three p
 
 - **Raw ray reflections for Ray Reconstruction (experimental, off by default)**: Ray Reconstruction gets the reflections as they were traced instead of the game's denoised ones. Needs an NVIDIA RTX card with DLSS and Ray Reconstruction on. Game version 1.0.2.1 only. Turn on Raw ray reflections in the launcher or F10 (`LARP_RR_RAW=1`). Restart the game after turning it or Ray Reconstruction on or off: raw reflections are noisy without Ray Reconstruction. While it is on, Reflections stays at Ultra. Reflections on water and glass may look less clean: Ray Reconstruction is given the surface behind them. Not tested on an RTX card. Ported from larp-more-better v0.8.1 (GPL-3.0), raw reflections by Beer.
 - **2 MiB pages for the game's large memory blocks (off by default)**: `LARP_GUEST_LARGE_PAGES=1` tries them; the log says how much memory got them. Windows allows it only with the "Lock pages in memory" right (secpol.msc, then sign out; an administrator's account must also start the game as administrator); without it nothing changes. No gain measured yet. Ported from larp-more-better v0.8.1 (GPL-3.0).
-- **XeSS frame generation: pacing report**: above 2x, the log says every 5 s how evenly the pictures were shown (median, 95th percentile and longest gap, the share on time, each slot's error, and pictures generated of those expected), and warns when Intel's library keeps showing fewer than the multiplier. The pacing itself is unchanged. For tests: `LARP_XESS_FG_SCHED=0`, `LARP_XESS_FG_DEADLINE_SHIFT=-3..3` and `LARP_XESS_FG_STALL_GAP=0`. After VDL-FSR v0.6.1 (GPL-3.0).
 - **MVFG frame generation (experimental)**: a new frame generator of the layer's own, 2x to 6x on any card with no extra files. Choose it as the frame generator in the launcher or F10 (`LARP_FRAME_GENERATOR=mvfg`); the default generator is unchanged. On AMD cards, start the game with it chosen: AMD's swap chain, which FSR uses, is made at startup. Ported from larp-more-better v0.8.1 (GPL-3.0).
 - **Foam and ripples flickering on small water bodies**: the game's water disturbers stay in the frame they were made for. Game version 1.0.2.1 only; `LARP_WATER_DISTURBER_ORDER=0` turns it off. Ported from larp-more-better v0.8.0 (GPL-3.0), reported by Phantom.
 - **Textures left broken or blurry by streaming**: a finer level set that arrives incomplete no longer replaces the complete texture shown, and a read of the whole image fills in what is missing. `LARP_MIP_REPAIR=0` turns it off. Ported from Vodka #4020 by way of larp-more-better v0.8.1 (GPL-3.0).
 - **Ring-shaped shadows around car headlights**: the depth bias of shadows drawn to the title's 16-bit depth is scaled to the 24-bit depth the PC uses. `LARP_D16_BIAS=0` turns it off. Ported from Beer by way of larp-more-better v0.8.1 (GPL-3.0).
 - **Ultrawide off with Auto resolution**: stop Auto from selecting an ultrawide output and enabling any-resolution patches despite the toggle being off. Ultrawide on still uses the monitor's resolution; explicit resolutions and 16:10 display support are unchanged. The launcher's output preview and VRAM estimate follow the same selection.
 - **`LARP_MESH_LINK`**: changing the switch no longer reuses pipelines recorded with its previous value; the next start checks them again.
-- **Dark smears beside wires and poles**: a shader multiply shortcut from the 0.8.1 translator port (`CLASS_CONE_MUL`) could turn `+0` into `-0`, reported by VDL-FSR 0.6.1 as dark smears on an RX 9070. It is now off by default; adding 16384 to an `LARP_SHADER_OPT` mask turns it back on. Shaders are translated again once on RX 9000 and non-AMD cards; RX 6000 and RX 7000 already ran without it.
 
 ## 1.5.0-pre.2 — upstream VODKA 0.8.1 shader GPU passes, experimental XeSS 6x frame generation, launcher fixes
 

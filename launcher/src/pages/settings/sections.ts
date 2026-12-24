@@ -19,7 +19,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
     ['Neural rendering', ['neural_rendering', 'neural_rendering_scale', 'neural_reuse', 'neuralModel', 'neural_style', 'neural_intensity', 'neural_local_structure', 'neural_local_tone', 'neural_auto_mask', 'neural_skin_structure', 'neuralReset']],
   ],
   display: [
-    ['Screen', ['display_mode', 'resolution', 'ultrawide', 'vsync', 'frame_rate']],
+    ['Screen', ['display_mode', 'resolution', 'ultrawide', 'noLetterbox', 'vsync', 'frame_rate']],
     ['Brightness and HDR', ['gamma', 'hdr', 'hdr_peak_brightness', 'hdr_paper_white', 'hdr_black_level', 'hdr_brightness']],
     ['Overlays', ['perfOverlay', 'panel_scale', 'perf_alerts', 'panel_position', 'menu_scale', 'overlay_opacity', 'hidePipelineBanner', 'overlayLanguage']],
     ['Title bar stats', ['showWindowStats', 'windowStatsCpu', 'windowStatsRam', 'windowStatsGpu', 'windowStatsVram', 'windowStatsFps', 'windowStatsFrameTime', 'windowStatsDraws', 'windowStatsResolution']],
@@ -37,7 +37,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
   ],
   launcher: [
     ['Appearance', ['language', 'uiScale', 'theme', 'palette']],
-    ['Behavior', ['autoMinimize', 'autoRuntimes', 'rememberWindowState', 'desktopShortcut', 'version']],
+    ['Behavior', ['autoMinimize', 'autoRuntimes', 'rememberWindowState', 'playtime', 'desktopShortcut', 'version']],
     ['Folders', ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']],
   ],
   advanced: [

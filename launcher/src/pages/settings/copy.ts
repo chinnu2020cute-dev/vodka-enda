@@ -181,6 +181,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Ultrawide',
     description: 'Fills 21:9 and wider displays instead of adding black bars.',
   },
+  noLetterbox: {
+    label: 'Remove letterboxing',
+    description: 'Removes the black bars at the top and bottom of cutscenes and the idle camera.',
+  },
   vsync: {
     label: 'VSync',
     description: 'Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.',
@@ -312,6 +316,10 @@ export const settingCopy: Record<string, SettingCopy> = {
   theme: { label: 'Theme' },
   autoMinimize: { label: 'While playing', description: 'The launcher comes back when you quit the game.' },
   rememberWindowState: { label: 'Remember window size' },
+  playtime: {
+    label: 'Total playtime',
+    description: 'Counts time in games started here, including menus and pauses.',
+  },
   desktopShortcut: {
     label: 'Desktop shortcut',
     description: 'Starts the game directly, without opening the launcher.',

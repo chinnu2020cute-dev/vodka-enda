@@ -15,6 +15,7 @@ mod nr;
 mod pcsetup;
 mod platform;
 mod presets;
+mod playtime;
 mod process;
 mod profiles;
 mod quick_play;
@@ -1301,6 +1302,8 @@ fn main() {
             export_profile,
             load_settings,
             load_vram_observed,
+            playtime::playtime_seconds,
+            playtime::reset_playtime,
             save_settings,
             load_bindings,
             save_bindings,

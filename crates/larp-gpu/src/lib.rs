@@ -150,6 +150,7 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
+pub use stall::notices_from;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;

@@ -68,7 +68,7 @@ test('each editable launcher, title, path and binding setting has exactly one se
     ...[...launchFields, ...pathFields, ...definitions].map(f => f.key),
     ...actions, ...Object.keys(bindingDefaults),
     'theme', 'palette', 'language', 'uiScale', 'version', 'experimental', 'keybinds', 'preset', 'driverProfile',
-    'rememberWindowState', 'desktopShortcut',
+    'rememberWindowState', 'desktopShortcut', 'playtime',
     // vodka-rdna: the hardware-gated tier cards and the custom environment variables.
     'graphicsPreset', 'customEnv', 'neuralModel', 'neuralReset',
     // The overlays' looks, from larp-hle's settings/panels.rs (settings.rs of the launcher).
