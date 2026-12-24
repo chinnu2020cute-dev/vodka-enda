@@ -239,13 +239,20 @@ pub(crate) fn menu_open() -> bool {
 pub(crate) struct AimSettings {
     pub native: bool,
     pub sensitivity: Option<f32>,
+    pub ads_sensitivity_scale: f32,
     pub invert_y: bool,
     pub menus: bool,
 }
 
 impl Default for AimSettings {
     fn default() -> Self {
-        Self { native: true, sensitivity: None, invert_y: false, menus: true }
+        Self {
+            native: true,
+            sensitivity: None,
+            ads_sensitivity_scale: 1.0,
+            invert_y: false,
+            menus: true,
+        }
     }
 }
 
@@ -381,6 +388,7 @@ const DEFAULT_BINDINGS_INI: &str = "\
 Sensitivity = 0.135
 NativeAim = 1
 AimSensitivity = 0.0015
+AdsSensitivityScale = 1.00
 InvertY = 0
 MenuMouse = 1
 Prompts = auto
@@ -436,6 +444,7 @@ const STANDARD_BINDINGS_INI: &str = "\
 Sensitivity = 0.135
 NativeAim = 1
 AimSensitivity = 0.0015
+AdsSensitivityScale = 1.00
 InvertY = 0
 MenuMouse = 1
 Prompts = auto
@@ -747,6 +756,19 @@ fn parse(file: &str) -> Result<Bindings, String> {
             );
             continue;
         }
+        if out.eq_ignore_ascii_case("AdsSensitivityScale")
+            || out.eq_ignore_ascii_case("ads_sensitivity_scale")
+            || out.eq_ignore_ascii_case("AdsSensitivity")
+        {
+            b.aim.ads_sensitivity_scale = input
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .ok_or_else(err)?
+                .clamp(0.25, 2.0);
+            continue;
+        }
         if out.eq_ignore_ascii_case("NativeAim") {
             b.aim.native = flag(input).ok_or_else(err)?;
             continue;
@@ -1030,6 +1052,7 @@ fn sync_live(b: &Bindings) {
     if let Some(s) = b.aim.sensitivity {
         let _ = crate::mouselook::set_sensitivity(s);
     }
+    let _ = crate::mouselook::set_ads_sensitivity_scale(b.aim.ads_sensitivity_scale);
     crate::mouselook::set_invert_y(b.aim.invert_y);
     crate::vehicle::set_keyboard_driving(b.vehicle.keyboard_driving);
     crate::vehicle::set_auto_center_mode(b.vehicle.auto_center);
@@ -1139,6 +1162,19 @@ pub(crate) fn aim_sensitivity() -> f32 {
 pub(crate) fn set_aim_sensitivity(rad: f32) -> Result<PathBuf, String> {
     let clamped = crate::mouselook::set_sensitivity(rad);
     mutate_key("AimSensitivity", &["MouseSensitivity"], &format!("{clamped:.4}"))
+}
+
+pub(crate) fn ads_sensitivity_scale() -> f32 {
+    load_bindings().map_or(1.0, |b| b.aim.ads_sensitivity_scale)
+}
+
+pub(crate) fn set_ads_sensitivity_scale(scale: f32) -> Result<PathBuf, String> {
+    let clamped = crate::mouselook::set_ads_sensitivity_scale(scale);
+    mutate_key(
+        "AdsSensitivityScale",
+        &["ads_sensitivity_scale", "AdsSensitivity"],
+        &format!("{clamped:.2}"),
+    )
 }
 
 pub(crate) fn stick_sensitivity() -> f32 {
@@ -1600,6 +1636,31 @@ fn eval_pad(
     }
 }
 
+/// Determines whether ADS sensitivity scaling should apply on this poll.
+/// Uses the true vehicle seat so aircraft throttle-down (`LT`), cinematic-camera
+/// RMB (`SPEED 1/2/3`), and `KeyboardDriving = 0` / `F5` vehicle braking never
+/// misfire as ADS aiming.
+#[allow(clippy::too_many_arguments)]
+fn is_aiming(
+    real_seat: Seat,
+    driving: bool,
+    cinematic: bool,
+    ui: UiMode,
+    unlocked: bool,
+    radial_wheel: bool,
+    lt_held: bool,
+    native_vehicle_aim_held: bool,
+) -> bool {
+    if ui != UiMode::None || unlocked || radial_wheel {
+        return false;
+    }
+    match real_seat {
+        Seat::None | Seat::Passenger => lt_held,
+        Seat::Driver | Seat::BoatDriver => driving && !cinematic && native_vehicle_aim_held,
+        Seat::AircraftPilot => false,
+    }
+}
+
 /// The pad mouse and keyboard make now, `keys` the keyboard's held keys as
 /// the poll has them; `None` while off.
 pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
@@ -1614,6 +1675,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         crate::mouselook::set_captured(hwnd, false);
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);
+        crate::mouselook::set_aiming(false);
         *m = Mouse::default();
         clear_wheel_inputs();
         return Some(PadState::default());
@@ -1753,17 +1815,36 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let minigame_override =
         rs_mouse_held || look_keys_recent || native_minigame || (camera_locked && !any_cinematic);
 
+    let real_seat = if ui == UiMode::None {
+        crate::vehicle::seat()
+    } else {
+        Seat::None
+    };
     let seat = if ui == UiMode::None
         && !FORCE_ON_FOOT_MODE.load(Relaxed)
         && !minigame_override
         && crate::vehicle::keyboard_driving()
     {
-        crate::vehicle::seat()
+        real_seat
     } else {
         Seat::None
     };
     let driving = matches!(seat, Seat::Driver | Seat::BoatDriver);
-    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    let cinematic = driving && any_cinematic;
+    let lt_held = b.axes[0].iter().copied().any(&held);
+    let native_vehicle_aim_held = b.native_actions.enabled
+        && b.native_actions.vehicle_aim != 0
+        && held(b.native_actions.vehicle_aim);
+    crate::mouselook::set_aiming(is_aiming(
+        real_seat,
+        driving,
+        cinematic,
+        ui,
+        unlocked,
+        radial_wheel,
+        lt_held,
+        native_vehicle_aim_held,
+    ));
     let moving = b.axes[2..6].iter().any(|vks| vks.iter().copied().any(&held));
     let sprint_wanted = ui == UiMode::None && !driving && moving && b.sprint.iter().copied().any(&held);
     let sprint_buttons = lock_sprint().step(sprint_wanted, now, b.sprint_mode);
@@ -2354,6 +2435,61 @@ mod tests {
         assert_eq!(cin_ws.left_y, 1.0);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ads_sensitivity_scale_parses_clamps_rejects_invalid_and_preserves_across_presets() {
+        let def = parse(DEFAULT_BINDINGS_INI).expect("default bindings parse");
+        assert_eq!(def.aim.ads_sensitivity_scale, 1.0);
+
+        let std_b = parse(STANDARD_BINDINGS_INI).expect("standard bindings parse");
+        assert_eq!(std_b.aim.ads_sensitivity_scale, 1.0);
+
+        let custom = "AimSensitivity = 0.0042\nAdsSensitivityScale = 0.65\nInvertY = 1\n";
+        let parsed = parse(custom).expect("custom bindings parse");
+        assert!((parsed.aim.ads_sensitivity_scale - 0.65).abs() < 1e-6);
+
+        let alias = parse("ads_sensitivity_scale = 5.0\n").expect("alias parse");
+        assert_eq!(alias.aim.ads_sensitivity_scale, 2.0);
+
+        let low = parse("AdsSensitivity = 0.05\n").expect("low clamp parse");
+        assert_eq!(low.aim.ads_sensitivity_scale, 0.25);
+
+        let updated = upsert_ini_key(
+            custom,
+            "AdsSensitivityScale",
+            &["ads_sensitivity_scale", "AdsSensitivity"],
+            "1.25",
+        );
+        assert!((parse(&updated).expect("reparsed bindings").aim.ads_sensitivity_scale - 1.25).abs() < 1e-6);
+
+        let standard = apply_layout_preset_to_text(custom, false);
+        assert!((parse(&standard).expect("standard preset parses").aim.ads_sensitivity_scale - 0.65).abs() < 1e-6);
+        let classic = apply_layout_preset_to_text(&standard, true);
+        assert!((parse(&classic).expect("classic preset parses").aim.ads_sensitivity_scale - 0.65).abs() < 1e-6);
+
+        for bad in ["0", "-1", "NaN", "inf", "abc"] {
+            assert!(parse(&format!("AdsSensitivityScale = {bad}\n")).is_err(), "scale={bad}");
+        }
+    }
+
+    #[test]
+    fn is_aiming_handles_vehicle_seats_cinematic_and_ui_states() {
+        for seat in [Seat::None, Seat::Passenger] {
+            assert!(is_aiming(seat, false, false, UiMode::None, false, false, true, false));
+            assert!(!is_aiming(seat, false, false, UiMode::None, false, false, false, true));
+        }
+        for seat in [Seat::Driver, Seat::BoatDriver] {
+            assert!(is_aiming(seat, true, false, UiMode::None, false, false, false, true));
+            assert!(!is_aiming(seat, true, false, UiMode::None, false, false, true, false));
+            assert!(!is_aiming(seat, true, true, UiMode::None, false, false, true, true));
+            assert!(!is_aiming(seat, false, false, UiMode::None, false, false, true, true));
+        }
+        assert!(!is_aiming(Seat::AircraftPilot, false, false, UiMode::None, false, false, true, true));
+        assert!(!is_aiming(Seat::None, false, false, UiMode::Map, false, false, true, true));
+        assert!(!is_aiming(Seat::None, false, false, UiMode::Menu, false, false, true, true));
+        assert!(!is_aiming(Seat::None, false, false, UiMode::None, true, false, true, true));
+        assert!(!is_aiming(Seat::None, false, false, UiMode::None, false, true, true, true));
     }
 
     #[test]

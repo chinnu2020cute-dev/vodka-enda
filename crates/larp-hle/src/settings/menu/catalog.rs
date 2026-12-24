@@ -198,7 +198,7 @@ pub(super) fn groups(tab: Tab) -> Vec<Group> {
         Tab::Display => option_groups(DISPLAY),
         Tab::Controls => {
             let mut groups = vec![
-                group("Mouse", control(&[Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::WheelWeaponSwitch])),
+                group("Mouse", control(&[Id::AimSensitivity, Id::AdsSensitivityScale, Id::StickSensitivity, Id::InvertY, Id::WheelWeaponSwitch])),
                 group("Keyboard", control(&[Id::SprintMode, Id::NativeActions, Id::PromptStyle])),
                 group("Driving", control(&[Id::KeyboardDriving, Id::VehicleAutoCenter])),
             ];

@@ -250,6 +250,13 @@ pub fn last_input() -> Option<LastInput> {
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// True while either a physical host pad's right stick is deliberately pushed
+/// (> 0.20) or `mnk` is actively outputting right-stick axes (IJKL / wheel / minigame).
+static STICK_LOOK_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn stick_look_active() -> bool {
+    STICK_LOOK_ACTIVE.load(Ordering::Relaxed)
+}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -901,6 +908,7 @@ impl Hub {
         // A full push at 25% no longer clears pressed()'s threshold. Use
         // the original reading for prompt arbitration even with keys held.
         let pad_pressed = pad.is_some_and(|p| p.pressed());
+        let host_right_stick = pad.is_some_and(|p| p.right_x.hypot(p.right_y) > 0.20);
         let pad = pad.map(|raw| {
             let pad = sticks::shaped(raw, crate::mouselook::pad_gameplay);
             if larp_gpu::framewarp::active() {
@@ -913,7 +921,7 @@ impl Hub {
             Some(pad) => held_at_menu((pad, keys)),
             None => held_at_menu((PadState::default(), keys)),
         };
-        let events = self.state().poll(&self.devices, pad, pad_pressed, keys);
+        let events = self.state().poll(&self.devices, pad, pad_pressed, host_right_stick, keys);
         stats::polled();
         self.deliver(events);
     }
@@ -985,6 +993,7 @@ impl State {
         devices: &[Device; DEVICES],
         pad: PadState,
         pad_pressed: bool,
+        host_right_stick: bool,
         keys: Vec<KeyState>,
     ) -> Vec<Event> {
         let now = now();
@@ -998,6 +1007,8 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
+        let stick_look = host_right_stick || typed.right_x.abs() > 1e-4 || typed.right_y.abs() > 1e-4;
+        STICK_LOOK_ACTIVE.store(stick_look, Ordering::Relaxed);
         if !pad_pressed && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
