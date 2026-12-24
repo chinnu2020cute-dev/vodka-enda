@@ -2724,8 +2724,9 @@ const SPARSE_MILLI: u64 = 500;
 const COMPACT_MOST_REFUSED: u32 = 4;
 
 /// An unchanged sparse heap can refuse the same four moves every frame.
-/// Let pending lists retire before rescanning. Store trimming still runs
-/// every frame, and a busy handles lock never counts as a failed move.
+/// Let pending lists retire before rescanning, even after partial progress.
+/// Store trimming still runs every frame, and a busy handles lock never
+/// counts as a failed move.
 const COMPACT_RETRY_FRAMES: u64 = 8;
 
 /// Since the start: textures moved and their bytes, kept ones dropped from
@@ -2887,7 +2888,13 @@ fn compact(m: &mut Mips, sparse: &[u64]) -> bool {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
-    moved != 0 || dropped != 0
+    compaction_can_continue(moved, dropped, refused)
+}
+
+/// A partial success can still mean the destination heaps have no room for
+/// the other candidates. Wait for pending copies and retirements before retrying.
+fn compaction_can_continue(moved: usize, dropped: u64, refused: u32) -> bool {
+    refused < COMPACT_MOST_REFUSED && (moved != 0 || dropped != 0)
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
@@ -4077,7 +4084,27 @@ mod mips_frame_max_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit};
+    use super::{COMPACT_MOST_REFUSED, compaction_can_continue, compaction_pressure, kept_limit};
+
+    #[test]
+    fn relocation_refusal_budget_stops_even_a_partially_successful_pass() {
+        let limit = COMPACT_MOST_REFUSED;
+        for (moved, dropped, refused, expected) in [
+            (1, 0, 0, true),
+            (0, 1, limit - 1, true),
+            (1, 0, limit, false),
+            (0, 1, limit, false),
+            (1, 1, limit, false),
+            (0, 0, limit, false),
+            (0, 0, 0, false),
+        ] {
+            assert_eq!(
+                compaction_can_continue(moved, dropped, refused),
+                expected,
+                "moved={moved}, dropped={dropped}, refused={refused}"
+            );
+        }
+    }
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
