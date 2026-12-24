@@ -1712,6 +1712,54 @@ impl Shard {
     }
 }
 
+/// Numbers a small write and reads it with no lock held, then queues it in
+/// `shard`; false, with nothing queued, when the scratch is full or a submission
+/// took the shards' queues meanwhile (`generation`, [`GENERATION`]). The caller
+/// then takes the bytes again under the lock ([`Shard::snapshot`]).
+///
+/// That submission may have taken newer bytes of the same place, announced by
+/// another thread after these were read: queued now, these would go in the next
+/// one, over them, whatever their number.
+#[inline]
+fn snapshot_ahead<'a>(
+    shard: &Mutex<Shard>,
+    generation: &std::sync::atomic::AtomicUsize,
+    index: usize,
+    at: u64,
+    len: usize,
+    event: Event,
+    read: impl FnOnce() -> &'a [u8],
+) -> bool {
+    // Acquire, with the release in [`next_generation`]: where the submission is
+    // seen here already, the bytes read below are no older than those it took.
+    let before = generation.load(Ordering::Acquire);
+    let seq = next_seq();
+    let snap = read();
+    debug_assert_eq!(snap.len(), len);
+    let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
+    // (Moved on only with every shard locked: it stays as it is while `s` is held.)
+    if generation.load(Ordering::Relaxed) != before || s.scratch.len() + len > SHARD_SCRATCH_CAP {
+        return false;
+    }
+    let scratch_off = s.scratch.len();
+    s.scratch.extend_from_slice(snap);
+    s.pending_min_at = s.pending_min_at.min(at);
+    s.pending_max_end = s.pending_max_end.max(at + len as u64);
+    s.pending_small.push(ShardedSmallWrite {
+        at,
+        seq,
+        scratch_off: scratch_off as u32,
+        len: len as u16,
+        shard: index as u8,
+    });
+    s.counts[2 * event as usize] += 1;
+    s.counts[2 * event as usize + 1] += len as u64;
+    if !QUEUED.load(Ordering::Relaxed) {
+        QUEUED.store(true, Ordering::Release);
+    }
+    true
+}
+
 fn shards() -> &'static [Mutex<Shard>] {
     static SHARDS: OnceLock<Box<[Mutex<Shard>]>> = OnceLock::new();
     SHARDS.get_or_init(|| {
@@ -1815,30 +1863,14 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
         let (a, b) = pieces[0];
         let byte_len = b - a;
         if byte_len <= SMALL_MAX {
-            let seq = next_seq();
             let mut tmp = std::mem::MaybeUninit::<[u8; SMALL_MAX]>::uninit();
-            take(a, tmp.as_mut_ptr().cast(), byte_len);
-            // SAFETY: `take` initialized `tmp[..byte_len]` (or zero-filled unreadable bytes).
-            let snap = unsafe { std::slice::from_raw_parts(tmp.as_ptr().cast::<u8>(), byte_len) };
-            let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
-            if s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
-                let scratch_off = s.scratch.len();
-                s.scratch.extend_from_slice(snap);
-                let at = (a - start) as u64;
-                s.pending_min_at = s.pending_min_at.min(at);
-                s.pending_max_end = s.pending_max_end.max(at + byte_len as u64);
-                s.pending_small.push(ShardedSmallWrite {
-                    at,
-                    seq,
-                    scratch_off: scratch_off as u32,
-                    len: byte_len as u16,
-                    shard: index as u8,
-                });
-                s.counts[2 * event as usize] += 1;
-                s.counts[2 * event as usize + 1] += byte_len as u64;
-                if !QUEUED.load(Ordering::Relaxed) {
-                    QUEUED.store(true, Ordering::Release);
-                }
+            let at = (a - start) as u64;
+            let queued = snapshot_ahead(shard, &GENERATION, index, at, byte_len, event, || {
+                take(a, tmp.as_mut_ptr().cast(), byte_len);
+                // SAFETY: `take` initialized `tmp[..byte_len]` (or zero-filled unreadable bytes).
+                unsafe { std::slice::from_raw_parts(tmp.as_ptr().cast::<u8>(), byte_len) }
+            });
+            if queued {
                 return true;
             }
         }
@@ -2028,7 +2060,7 @@ impl Drop for WaiterGuard {
 }
 
 fn next_generation() -> usize {
-    GENERATION.fetch_add(1, Ordering::Relaxed) & 1
+    GENERATION.fetch_add(1, Ordering::AcqRel) & 1
 }
 
 /// With the locks released: waits until every writer of `generation` has
@@ -4951,6 +4983,36 @@ mod order_tests {
         }));
         assert_eq!((old.scratch[0], new.scratch[0]), (1, 2));
         assert!(old.pending_small[0].seq < new.pending_small[0].seq);
+    }
+
+    /// A submission takes the queues, with another thread's newer bytes, between a
+    /// read made ahead of the lock and its queueing: the older bytes are not queued.
+    #[test]
+    fn a_snapshot_read_ahead_of_a_submission_is_not_queued_behind_it() {
+        let generation = std::sync::atomic::AtomicUsize::new(6);
+        let shard = Mutex::new(Shard::new());
+        let old = [1u8; 16];
+        let ahead = |taken: bool| {
+            snapshot_ahead(&shard, &generation, 0, 32, 16, Event::WriteBack, || {
+                if taken {
+                    generation.fetch_add(1, Ordering::AcqRel);
+                }
+                &old
+            })
+        };
+        assert!(!ahead(true));
+        {
+            let s = shard.lock().unwrap();
+            assert!(s.pending_small.is_empty() && s.scratch.is_empty());
+        }
+        assert!(ahead(false));
+        let mut s = shard.lock().unwrap();
+        assert_eq!((s.pending_small.len(), s.pending_small[0].at, s.scratch.len()), (1, 32, 16));
+        // A full scratch is left to the caller too.
+        s.scratch.resize(SHARD_SCRATCH_CAP - 8, 0);
+        drop(s);
+        assert!(!ahead(false));
+        assert_eq!(shard.lock().unwrap().pending_small.len(), 1);
     }
 
     #[test]
