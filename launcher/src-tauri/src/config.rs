@@ -508,7 +508,58 @@ impl Config {
             self.language = default_language();
             dirty = true;
         }
-        Ok(self.migrate_profiles() || dirty)
+        let migrated = self.migrate_profiles();
+        Ok(self.repair_saved() || migrated || dirty)
+    }
+
+    /// Older configs and hand-edited files can hold values this build rejects.
+    /// Repair here what [`Self::migrate_launch`] does not, so one unknown value cannot block every save and the
+    /// Play button. Custom environment variables are the user's own text and
+    /// stay for them to correct.
+    fn repair_saved(&mut self) -> bool {
+        let defaults = LaunchOptions::default();
+        let launch = &mut self.launch;
+        let mut dirty = false;
+        let mut repair = |bad: bool, fix: &mut dyn FnMut()| {
+            if bad {
+                fix();
+                dirty = true;
+            }
+        };
+        repair(!CONSOLES.contains(&launch.console.as_str()), &mut || {
+            launch.console = defaults.console.clone();
+        });
+        repair(!resolution_supported(&launch.resolution), &mut || {
+            launch.resolution = DEFAULT.into();
+        });
+        repair(!DLSS_PRESETS.contains(&launch.dlss_preset.as_str()), &mut || {
+            launch.dlss_preset = DEFAULT.into();
+        });
+        repair(!DLSS_INT8_MODES.contains(&launch.dlss_int8.as_str()), &mut || {
+            launch.dlss_int8 = defaults.dlss_int8.clone();
+        });
+        repair(!graphics_preset_supported(&launch.graphics_preset), &mut || {
+            launch.graphics_preset = String::new();
+        });
+        repair(launch.mip_bias.is_some_and(|value| !value.is_finite()), &mut || {
+            launch.mip_bias = None;
+        });
+        repair(!budget_mb_supported(launch.stream_budget), &mut || {
+            launch.stream_budget = None;
+        });
+        repair(!budget_mb_supported(launch.card_budget), &mut || {
+            launch.card_budget = None;
+        });
+        repair(!dstorage_supported(launch.dstorage_cache_gb), &mut || {
+            launch.dstorage_cache_gb = None;
+        });
+        let theme = &mut self.theme;
+        repair(!theme_preset_supported(&theme.preset), &mut || {
+            theme.preset = Theme::default().preset;
+        });
+        let colors = theme.colors.len();
+        theme.colors.retain(|key, value| valid_theme_color(key, value));
+        dirty || theme.colors.len() != colors
     }
 
     pub(crate) fn migrate_launch(&mut self) -> bool {
@@ -570,14 +621,7 @@ impl Config {
             "Choose a console"
         );
         ensure!(
-            options.resolution == DEFAULT
-                || SETTINGS.iter().any(|def| {
-                    def.key == "resolution"
-                        && def
-                            .choices
-                            .iter()
-                            .any(|choice| choice.text == options.resolution)
-                }),
+            resolution_supported(&options.resolution),
             "Choose a supported resolution"
         );
         ensure!(
@@ -609,11 +653,7 @@ impl Config {
             "Choose a supported shader preparation mode"
         );
         ensure!(
-            options.graphics_preset.is_empty()
-                || matches!(
-                    options.graphics_preset.as_str(),
-                    "low" | "medium" | "high" | "ultra"
-                ),
+            graphics_preset_supported(&options.graphics_preset),
             "Choose a supported graphics preset"
         );
         ensure!(
@@ -635,23 +675,15 @@ impl Config {
             ("Card budget", options.card_budget),
         ] {
             ensure!(
-                value.is_none_or(|amount| (1..=MAX_BUDGET_MB).contains(&amount)),
+                budget_mb_supported(value),
                 "{label} must be a positive number of MB"
             );
         }
         ensure!(
-            options
-                .dstorage_cache_gb
-                .is_none_or(|amount| amount <= MAX_CACHE_GB),
+            dstorage_supported(options.dstorage_cache_gb),
             "DirectStorage cache cap is too large"
         );
-        ensure!(
-            matches!(
-                self.theme.preset.as_str(),
-                "ember" | "obsidian" | "paper" | "vice" | "ocean" | "leonida" | "zinc" | "chalk"
-            ),
-            "Unknown theme"
-        );
+        ensure!(theme_preset_supported(&self.theme.preset), "Unknown theme");
         const RESERVED_ENV_KEYS: &[&str] = &[
             "PATH",
             "PATHEXT",
@@ -698,16 +730,43 @@ impl Config {
             );
         }
         for (key, value) in &self.theme.colors {
-            let digits = value.strip_prefix('#').unwrap_or("");
-            ensure!(
-                THEME_TOKENS.contains(&key.as_str())
-                    && digits.len() == 6
-                    && digits.bytes().all(|digit| digit.is_ascii_hexdigit()),
-                "Invalid theme color {key}"
-            );
+            ensure!(valid_theme_color(key, value), "Invalid theme color {key}");
         }
         Ok(())
     }
+}
+
+fn resolution_supported(value: &str) -> bool {
+    value == DEFAULT
+        || SETTINGS.iter().any(|def| {
+            def.key == "resolution" && def.choices.iter().any(|choice| choice.text == value)
+        })
+}
+
+fn theme_preset_supported(value: &str) -> bool {
+    matches!(
+        value,
+        "ember" | "obsidian" | "paper" | "vice" | "ocean" | "leonida" | "zinc" | "chalk"
+    )
+}
+
+fn valid_theme_color(key: &str, value: &str) -> bool {
+    let digits = value.strip_prefix('#').unwrap_or("");
+    THEME_TOKENS.contains(&key)
+        && digits.len() == 6
+        && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+}
+
+fn graphics_preset_supported(value: &str) -> bool {
+    matches!(value, "" | "low" | "medium" | "high" | "ultra")
+}
+
+fn budget_mb_supported(amount: Option<u64>) -> bool {
+    amount.is_none_or(|amount| (1..=MAX_BUDGET_MB).contains(&amount))
+}
+
+fn dstorage_supported(amount: Option<u64>) -> bool {
+    amount.is_none_or(|amount| amount <= MAX_CACHE_GB)
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
@@ -1116,6 +1175,49 @@ mod tests {
             ));
             assert_eq!(paths.larp_exe, bundled);
         }
+    }
+
+    #[test]
+    fn invalid_saved_values_are_repaired_before_they_block_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(
+            &path,
+            r##"{"language":"obsolete","launch":{"console":"series-z","resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":1e39,"streamBudget":0,"graphicsPreset":"max","overlayLanguage":"xx","pipelineWorkers":99,"cardBudget":18446744073709551615,"dstorageCacheGb":18446744073709551615},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(loaded.language, "auto");
+        assert_eq!(loaded.launch.console, "series-s");
+        assert_eq!(loaded.launch.resolution, DEFAULT);
+        assert_eq!(loaded.launch.prepare_mode, "full");
+        assert_eq!(loaded.launch.dlss_preset, DEFAULT);
+        assert_eq!(loaded.launch.stream_budget, None);
+        assert_eq!(loaded.launch.dlss_int8, "off");
+        assert_eq!(loaded.launch.mip_bias, None);
+        assert_eq!(loaded.launch.card_budget, None);
+        assert_eq!(loaded.launch.dstorage_cache_gb, None);
+        assert_eq!(loaded.theme.preset, "ember");
+        assert_eq!(loaded.theme.colors.len(), 1);
+        assert_eq!(loaded.theme.colors["bg"], "#123abc");
+        assert_eq!(loaded.launch.graphics_preset, "");
+        assert_eq!(loaded.launch.overlay_language, "auto");
+        assert_eq!(loaded.launch.pipeline_workers, Some(32));
+        // The repair is persisted, so the next launch starts from valid values.
+        let text = fs::read_to_string(&path).unwrap();
+        for stale in [
+            "xyzxyz",
+            "obsolete",
+            "9999x9999",
+            "series-z",
+            "weird",
+            "m-int4",
+            "18446744073709551615",
+        ] {
+            assert!(!text.contains(stale), "{stale} left in {text}");
+        }
+        assert_eq!(Config::load(dir.path()).unwrap(), loaded);
     }
 
     #[test]
