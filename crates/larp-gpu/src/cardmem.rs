@@ -234,7 +234,26 @@ pub fn texture_drop() -> u32 {
 /// (LarpCity PR #5691.)
 pub fn band_drop(band: u32) -> u32 {
     BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band, near_band_priority_active()))
+}
+
+/// Whether the opt-in near-band priority was requested for this run
+/// (`LARP_NEAR_BAND_PRIORITY=1`). Off by default.
+fn near_band_priority_requested() -> bool {
+    static REQUESTED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_NEAR_BAND_PRIORITY").as_deref() == Ok("1"));
+    *REQUESTED
+}
+
+/// Whether the requested near-band priority may run now. It is automatically
+/// disabled while the card is over the OS VRAM budget, so it cannot work
+/// against the emergency pressure recovery.
+fn near_priority_active_for(requested: bool, card_over_budget: bool) -> bool {
+    requested && !card_over_budget
+}
+
+fn near_band_priority_active() -> bool {
+    near_priority_active_for(near_band_priority_requested(), CARD_OVER_BUDGET.load(Relaxed))
 }
 
 /// Bands chosen since the start, for the pressure's periodic line.
@@ -250,16 +269,25 @@ static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 /// | 1     | 1               | 0      | 0             |
 /// | 2     | 1               | 1      | 0             |
 /// | 3     | 2               | 1      | 1             |
-/// | 4     | 2               | 2      | 2             |
+/// | 4     | 2               | 2      | 2 (or 1 opt-in) |
+/// At the most pressure, the nearest band keeps one extra level of detail only
+/// when the opt-in `LARP_NEAR_BAND_PRIORITY=1` switch is on and the card is
+/// not over the OS budget.
 /// (LarpCity PR #5691.)
-pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
+pub(crate) fn adaptive_drop(level: u32, band: u32, near_priority: bool) -> u32 {
     let far = band <= 1;
     match level {
         0 => 0,
         1 => u32::from(far),
         2 => u32::from(band <= 2),
         3 => 1 + u32::from(far),
-        _ => MOST_TEXTURE_DROP,
+        _ => {
+            if near_priority && band == 3 {
+                MOST_TEXTURE_DROP - 1
+            } else {
+                MOST_TEXTURE_DROP
+            }
+        }
     }
 }
 
@@ -384,6 +412,9 @@ impl Pressure {
 
 /// [`Pressure::level`], read at every band.
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
+/// Whether the card was over the OS VRAM budget at the last pressure tick;
+/// the opt-in near-band priority is disabled while this is true.
+static CARD_OVER_BUDGET: AtomicBool = AtomicBool::new(false);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
@@ -435,6 +466,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     let card_over = paging_stalled || card.is_some_and(|f| f.used > f.target());
     let card_over_budget = paging_stalled || card.is_some_and(|f| f.used > f.budget);
+    CARD_OVER_BUDGET.store(card_over_budget, Relaxed);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
@@ -852,17 +884,33 @@ mod tests {
     fn far_bands_are_thinned_first_and_the_nearest_last() {
         for level in 0..=MOST_PRESSURE {
             for band in 0..3 {
-                assert!(adaptive_drop(level, band) >= adaptive_drop(level, band + 1), "level {level} band {band}");
+                assert!(adaptive_drop(level, band, false) >= adaptive_drop(level, band + 1, false), "level {level} band {band}");
             }
             if level < MOST_PRESSURE {
                 for band in 0..=3 {
-                    assert!(adaptive_drop(level, band) <= adaptive_drop(level + 1, band));
+                    assert!(adaptive_drop(level, band, false) <= adaptive_drop(level + 1, band, false));
                 }
             }
         }
-        assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
-        assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
-        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(0, b, false)).collect::<Vec<_>>(), [0, 0, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(1, b, false)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(2, b, false)).collect::<Vec<_>>(), [1, 1, 1, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(3, b, false)).collect::<Vec<_>>(), [2, 2, 1, 1]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b, false)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn near_band_priority_is_opt_in_and_off_over_the_os_budget() {
+        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b, true)).collect::<Vec<_>>(), [2, 2, 2, 1]);
+        for level in 0..MOST_PRESSURE {
+            for band in 0..=3 {
+                assert_eq!(adaptive_drop(level, band, true), adaptive_drop(level, band, false));
+            }
+        }
+        assert!(near_priority_active_for(true, false));
+        assert!(!near_priority_active_for(true, true));
+        assert!(!near_priority_active_for(false, false));
+        assert!(!near_priority_active_for(false, true));
     }
 
     #[test]
