@@ -41,7 +41,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Tar
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RIGHT, TOGGLE, UP, input,
-    input_with_keys,
+    input_with_keys, request_open,
 };
 pub(crate) use menu::pointer;
 

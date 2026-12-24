@@ -293,6 +293,8 @@ VODKA ships with native 1:1 raw mouse aiming, context-aware per-seat driving/boa
 
 On game build 1.0.2.1, the camera menu also has a first-person prompt. Set `LARP_NO_FIRST_PERSON_PROMPT=1` before launch to disable the native prompt hooks and use the original F7 and F10 first-person controls instead.
 
+On game build 1.0.2.1, the pause menu's Store row becomes **VODKA Menu**, which opens the F10 settings menu over the pause menu. Set `LARP_NO_PAUSE_VODKA_MENU=1` before launch to keep Store. (Ported from letilav0/VISE's pause rows, MIT; no VISE install is needed.)
+
 ### Deferring upscaler changes
 
 If changing upscaler or render scale in F10 causes a device reset during play, try `$env:LARP_DEFER_UPSCALER_RESET = '1'` before starting the game. F10 still saves both choices, but marks them for the next launch. Restart to apply them. Frame generation and unrelated live options keep their usual behavior.

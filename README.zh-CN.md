@@ -47,6 +47,8 @@
 
 游戏版本 1.0.2.1 的相机菜单也有第一人称提示，支持手柄和键盘。启动前设置环境变量 `LARP_NO_FIRST_PERSON_PROMPT=1` 可关闭原生提示及其钩子，仍可使用 **F7** 和 **F10** 菜单切换第一人称视角。
 
+游戏版本 1.0.2.1 的暂停菜单中，“商店（Store）”一项改为 **VODKA Menu**，选中后在暂停菜单上打开 F10 设置菜单。启动前设置 `LARP_NO_PAUSE_VODKA_MENU=1` 可保留商店。（移植自 letilav0/VISE 的暂停菜单项（MIT），无需安装 VISE。）
+
 **遇到问题**：请到 [Issues](https://github.com/VGLALALA/vodka-rdna/issues) 反馈，附上显卡型号、驱动版本和该 `data` 文件夹里游戏目录下的 `crashes.log`。
 
 **也可以先让你自己的 AI 来处理。** 发布包里的 `vodka-rdna-fix` 文件夹是给 AI 助手用的 skill：它会把每次尝试的日志单独收集起来，先排查常见原因，再从游戏约 400 个 `LARP_*` 开关（大部分不在任何菜单里）中找相关的，在启动器里一次改一个来测试。修不好的，它会帮你写好 issue 并打包日志给我们。

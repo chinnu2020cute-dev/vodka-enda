@@ -29,7 +29,7 @@ use larp_overlay::{SettingsView, Vram, settings::{Status, Target}};
 use super::{Opt, State, zh};
 use catalog::{Item, Tab};
 use controls::Id;
-pub use input::{input, input_with_keys};
+pub use input::{input, input_with_keys, request_open};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;

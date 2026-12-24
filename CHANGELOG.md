@@ -4,6 +4,7 @@
 
 - **Ultrawide off with Auto resolution**: stop Auto from selecting an ultrawide output and enabling any-resolution patches despite the toggle being off. Ultrawide on still uses the monitor's resolution; explicit resolutions and 16:10 display support are unchanged. The launcher's output preview and VRAM estimate follow the same selection.
 - **`LARP_MESH_LINK`**: changing the switch no longer reuses pipelines recorded with its previous value; the next start checks them again.
+- **VODKA Menu in the pause menu (#447)**: on game build 1.0.2.1 the pause menu's Store row becomes **VODKA Menu**, which opens the F10 settings menu over the pause menu. `LARP_NO_PAUSE_VODKA_MENU=1` keeps Store. Every hook is checked against the game's code before it is placed and all are removed again if one fails; a fault in the menu's memory turns the hooks off instead of crashing, and the row then opens the Store again (its label may still read VODKA Menu until the game restarts). Ported from letilav0/VISE's pause rows (MIT).
 
 ## 1.5.0-pre.2 — upstream VODKA 0.8.1 shader GPU passes, experimental XeSS 6x frame generation, launcher fixes
 
