@@ -34,6 +34,9 @@
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
+#[path = "by_hash/rr_raw.rs"]
+pub(crate) mod rr_raw;
+
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
     /// The key: the length in bytes and the FNV-1a (64-bit) of the program's GFX10 code as
@@ -1062,6 +1065,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(prof.tag());
         any = true;
     }
+    any |= rr_raw::feed(&mut f, h);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

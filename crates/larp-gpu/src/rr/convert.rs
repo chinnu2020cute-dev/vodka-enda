@@ -125,7 +125,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        float hit = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        // Raw reflections: a ray that hit nothing has a negative distance, to the network the
+        // farthest one.
+        hit_out[id.xy] = (flags & 4u) != 0u && hit < 0.0 ? 65504.0 : hit;
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -276,7 +279,7 @@ fn ring_descriptors(slots: usize) -> u32 {
 
 /// Where slot `slot`'s views start in the heap, for descriptors `step`
 /// bytes apart.
-fn slot_offset(slot: usize, step: usize) -> usize {
+pub(super) fn slot_offset(slot: usize, step: usize) -> usize {
     slot * VIEWS as usize * step
 }
 
@@ -320,7 +323,7 @@ fn view_heap(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<I
 
 /// The heap and slot this conversion writes its views to: a slot of the
 /// ring, held by `list` until it has run.
-fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, usize)> {
+pub(super) fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, usize)> {
     let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
     let mut grown = None;
     let taken = ring_slot(&mut ring.0, |slots| {
@@ -436,7 +439,7 @@ const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
 };
 
 /// A guide texture, counted in the memory account until it is destroyed.
-fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+pub(super) fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: committed texture created in `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`).
     unsafe {
@@ -522,9 +525,9 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool, raw: bool) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let flags = u32::from(hit) | (u32::from(reactive) << 1) | (u32::from(raw) << 2);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -558,7 +561,7 @@ pub(super) fn record(
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
     let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let words = constants(render, view, hit.is_some(), color.is_some(), super::raw::armed());
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }

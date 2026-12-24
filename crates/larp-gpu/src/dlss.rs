@@ -297,6 +297,12 @@ pub(crate) fn dispatch_sizes() -> Option<[u32; 4]> {
     (on() && sizes.iter().all(|&v| v != 0)).then_some(sizes)
 }
 
+/// The last dispatch's render width and height (`crate::rr::raw`).
+pub(crate) fn last_render() -> Option<[u32; 2]> {
+    let size = [&SIZES[0], &SIZES[1]].map(|v| v.load(Relaxed));
+    (size[0] != 0 && size[1] != 0).then_some(size)
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {

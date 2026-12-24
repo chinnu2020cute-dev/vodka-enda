@@ -56,6 +56,8 @@ pub enum Target {
     FsrVersion,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// Raw reflections for Ray Reconstruction (`larp_gpu::rr::raw`): 0 off, 1 on.
+    RawReflections,
     /// Neural rendering on FSR's or XeSS's output (`larp_gpu::nr`): 0 off, 1 on.
     NeuralRendering,
     /// Its network's size as a part of the output's: 0.5 to 1.
@@ -148,6 +150,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
+            Target::RawReflections => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::NeuralReuse => Some("off"),
@@ -198,6 +201,7 @@ impl Target {
             | Target::Sharpener
             | Target::FsrVersion
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NeuralReuse
@@ -716,6 +720,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_RR"),
     },
     Setting {
+        key: "raw_reflections",
+        page: Page::Picture,
+        label: "Raw ray reflections",
+        about: "Experimental. Gives Ray Reconstruction the reflections as traced, in place of the title's denoised ones. Needs an NVIDIA RTX card with DLSS and Ray Reconstruction on. Restart after turning this or Ray Reconstruction on or off: raw reflections are noisy without it.",
+        target: Target::RawReflections,
+        choices: SWITCH,
+        when: When::Start("the title's code and shaders are changed for it once, before it runs"),
+        env: Some("LARP_RR_RAW"),
+    },
+    Setting {
         key: "neural_rendering",
         page: Page::Picture,
         label: "Neural Rendering (DLSS 5)",
@@ -809,7 +823,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two, three or five to each (2x to 4x, or an experimental 6x; FSR is 2x; DLSS is 2x to 4x; XeSS is 2x to 4x and the experimental 6x, on NVIDIA/AMD with libxess_fg.dll 1.3.1.78 from XeSS SDK 3.0.2; while XeSS generates, the count changes at once). 6x is XeSS only and much heavier on the GPU. Needs DLSS, FSR or XeSS upscaling.",
+        about: "Pictures generated between the title's frames: one, two, three or five to each (2x to 4x, or an experimental 6x; FSR is 2x; DLSS is 2x to 4x; MVFG is 2x to 6x; XeSS is 2x to 4x and the experimental 6x, on NVIDIA/AMD with libxess_fg.dll 1.3.1.78 from XeSS SDK 3.0.2; while XeSS generates, the count changes at once). 6x is XeSS or MVFG only and much heavier on the GPU. Needs DLSS, FSR or XeSS upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("6x", 5.0)],
         when: When::Now,
@@ -819,9 +833,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x-4x and an experimental 6x, on NVIDIA/AMD with libxess_fg.dll 1.3.1.78; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; takes effect on restart).",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x-4x and an experimental 6x, on NVIDIA/AMD with libxess_fg.dll 1.3.1.78; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; takes effect on restart), or MVFG, the layer's own (experimental; 2x-6x on any card, no extra files; restart if AMD's FSR was chosen at the start).",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("mvfg", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -1408,6 +1422,20 @@ mod tests {
             assert!(s.choices.iter().map(|c| c.text).eq(choices.iter().copied()), "{key}");
             assert!(!s.target.in_block(), "{key}");
         }
+    }
+
+    #[test]
+    fn raw_reflections_are_off_and_wait_for_the_next_start() {
+        let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap_or_else(|| panic!("no {key}"));
+        assert_eq!(at("raw_reflections"), at("ray_reconstruction") + 1);
+        let s = &SETTINGS[at("raw_reflections")];
+        assert_eq!((s.page, s.env), (Page::Picture, Some("LARP_RR_RAW")));
+        assert_eq!(s.choices, SWITCH);
+        assert_eq!(s.target.layer_default(), Some("off"));
+        // The title's code and shaders are changed for it before the title runs.
+        assert!(matches!(s.when, When::Start(_)));
+        assert!(!s.target.in_block() && !s.at_launch() && !s.ini_only());
+        assert!(s.label.len() < 32 && s.about.starts_with("Experimental"));
     }
 
     #[test]

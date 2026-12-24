@@ -66,6 +66,7 @@ const fn keys(title: &'static str, keys: &'static [&'static str]) -> Keys {
 const GRAPHICS: &[Keys] = &[
     keys("Image quality", &[
         "upscaler", "upscaler_mode", "fsr_version", "upscaler_sharpening", "upscaler_sharpener", "ray_reconstruction",
+        "raw_reflections",
     ]),
     keys("Smoothness and response", &[
         "frame_generation", "frame_generator", "reflex", "anti_lag", "frame_warp", "frame_warp_reach",
@@ -234,11 +235,16 @@ pub(super) struct Words {
 
 /// Plainer words, from upstream vodka 0.8's F10 catalog, for settings whose
 /// definition is the same here. The others (this fork's own, or ones that
-/// behave differently here) keep their definition's words.
+/// behave differently here) keep their definition's words, except
+/// `raw_reflections`, which has plainer ones of its own.
 fn plain(key: &str) -> Option<(&'static str, &'static str)> {
     Some(match key {
         "ray_reconstruction" => ("Ray Reconstruction",
             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
+        "raw_reflections" => ("Raw ray reflections",
+            "Experimental. Gives Ray Reconstruction the reflections as traced, not the game's denoised ones. Needs an \
+             NVIDIA RTX card, DLSS and Ray Reconstruction on. Restart after turning this or Ray Reconstruction on or \
+             off: raw reflections are noisy without it."),
         "texture_detail" => ("Texture quality",
             "Lower this first if you run out of VRAM. Each step down halves the resolution of streamed textures."),
         "draw_scale" => ("Draw distance",
@@ -575,6 +581,16 @@ mod tests {
                 assert_eq!(tab_of(key), Some(Tab::Controls), "{key}");
             }
         }
+    }
+
+    #[test]
+    fn raw_reflections_show_below_ray_reconstruction_on_any_card() {
+        let rr = Item::Option("ray_reconstruction");
+        let items = groups(Tab::Graphics).into_iter().map(|g| g.items).find(|i| i.contains(&rr)).unwrap();
+        let at = items.iter().position(|&i| i == rr).unwrap();
+        assert_eq!(items.get(at + 1), Some(&Item::Option("raw_reflections")));
+        // Not hidden with Ray Reconstruction off: its status says why it cannot run.
+        assert!(relevant("raw_reflections", &|_| 0.0));
     }
 
     #[test]

@@ -86,6 +86,11 @@ test('each editable launcher, title, path and binding setting has exactly one se
   ].sort())
 })
 
+test('raw reflections follow Ray Reconstruction on the Graphics page', () => {
+  const { keys } = settingsSections(definitions).find(s => s.id === 'graphics')
+  assert.equal(keys[keys.indexOf('ray_reconstruction') + 1], 'raw_reflections')
+})
+
 test('Graphics offers all three console profiles and F10 retains the live rain override', () => {
   const game = settingsSections(definitions).find(s => s.id === 'game')
   const toggle = launchFields.find(f => f.key === 'rainFix')
