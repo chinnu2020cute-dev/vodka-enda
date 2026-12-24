@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **vodka-rdna lives on git.gtahub.st**: the launcher checks for updates, earlier versions and the neural rendering package there, and its release and bug report links open there. The issue forms and build checks moved to `.forgejo`; the automation that only worked on GitHub and the script that copied releases from it are gone. VODKA's replacement shaders and the runtimes of other publishers still come from where those projects publish them.
+
 ## 1.5.0-pre.3 — MVFG frame generation, raw reflections for Ray Reconstruction, shadow, texture and water fixes
 
 Ports MVFG frame generation, raw ray reflections (both experimental) and three picture fixes from larp-more-better v0.8.x (GPL-3.0). Not yet measured or tested in a full play session.

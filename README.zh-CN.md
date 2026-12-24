@@ -21,7 +21,7 @@
 
 ## 快速开始
 
-1. **下载**：在[发布页](https://github.com/VGLALALA/vodka-rdna/releases)下载最新的 `vodka-rdna-win64.zip`，解压到一个单独的文件夹，不要放进游戏文件夹。想校验下载，可以把 `Get-FileHash -Algorithm SHA256 .\vodka-rdna-win64.zip` 的结果和同一发布里的 `SHA256SUMS.txt` 对比。
+1. **下载**：在[发布页](https://git.gtahub.st/VGLALALA/vodka-rdna/releases)下载最新的 `vodka-rdna-win64.zip`，解压到一个单独的文件夹，不要放进游戏文件夹。想校验下载，可以把 `Get-FileHash -Algorithm SHA256 .\vodka-rdna-win64.zip` 的结果和同一发布里的 `SHA256SUMS.txt` 对比。
 2. **更新 AMD 显卡驱动**（Adrenalin），如果驱动比较旧。
 3. **运行 `vodka-launcher.exe`**，选择游戏文件夹，让它下载运行时，然后点击 **Play**。请用 FSR，不要选 DLSS。或者用命令行：**在解压出的文件夹里打开 PowerShell**（按住 Shift 右键点击文件夹，选"在此处打开 PowerShell 窗口"），运行下面的命令，把路径换成你自己的游戏文件夹：
 
@@ -47,7 +47,7 @@
 
 游戏版本 1.0.2.1 的相机菜单也有第一人称提示，支持手柄和键盘。启动前设置环境变量 `LARP_NO_FIRST_PERSON_PROMPT=1` 可关闭原生提示及其钩子，仍可使用 **F7** 和 **F10** 菜单切换第一人称视角。
 
-**遇到问题**：请到 [Issues](https://github.com/VGLALALA/vodka-rdna/issues) 反馈，附上显卡型号、驱动版本和该 `data` 文件夹里游戏目录下的 `crashes.log`。
+**遇到问题**：请到 [Issues](https://git.gtahub.st/VGLALALA/vodka-rdna/issues) 反馈，附上显卡型号、驱动版本和该 `data` 文件夹里游戏目录下的 `crashes.log`。
 
 **也可以先让你自己的 AI 来处理。** 发布包里的 `vodka-rdna-fix` 文件夹是给 AI 助手用的 skill：它会把每次尝试的日志单独收集起来，先排查常见原因，再从游戏约 400 个 `LARP_*` 开关（大部分不在任何菜单里）中找相关的，在启动器里一次改一个来测试。修不好的，它会帮你写好 issue 并打包日志给我们。
 
@@ -76,7 +76,7 @@ $env:LARP_FG_PACING = 'adaptive'
 
 **发布包不含模型。** 权重属于 NVIDIA，需要用你自己的 `nvngx_dlssnr.dll`（310.9.16 或 310.8.0）提取。
 
-1. 从[发布页](https://github.com/VGLALALA/vodka-rdna/releases)下载 `vodka-nr-win64.zip`（1.4.2-pre.4 或更新版本；启动器的更新功能不会下载它），解压到 `vodka.exe` 旁边，应能看到 `nr\vodka_nr.dll`。
+1. 从[发布页](https://git.gtahub.st/VGLALALA/vodka-rdna/releases)下载 `vodka-nr-win64.zip`（1.4.2-pre.4 或更新版本；启动器的更新功能不会下载它），解压到 `vodka.exe` 旁边，应能看到 `nr\vodka_nr.dll`。
 2. 在该文件夹里运行：
 
    ```powershell

@@ -868,7 +868,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ),
     (
         "releases",
-        "https://github.com/VGLALALA/vodka-rdna/releases",
+        "https://git.gtahub.st/VGLALALA/vodka-rdna/releases",
     ),
     ("report-issue", diagnostics::ISSUE_URL),
     (

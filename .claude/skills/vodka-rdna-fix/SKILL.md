@@ -84,8 +84,8 @@ fixes it, go to step 6.
 ### 3. Look for the same problem
 
 Search the issues for the signature: each hash, the offset, the op, the exit code.
-Use https://github.com/VGLALALA/vodka-rdna/issues?q=TERM or
-`https://api.github.com/search/issues?q=repo:VGLALALA/vodka-rdna+TERM`, and read
+Use https://git.gtahub.st/VGLALALA/vodka-rdna/issues?state=all&q=TERM or
+`https://git.gtahub.st/api/v1/repos/VGLALALA/vodka-rdna/issues?state=all&q=TERM`, and read
 the comments of what you find. A developer often posted a workaround (switches to
 set); that is the first thing to try in step 5.
 
@@ -167,9 +167,9 @@ then `collect.ps1 -Bundle`:
 **Logs:** vodka-rdna-report-<time>.zip (attached)
 ```
 
-Tell the player to open https://github.com/VGLALALA/vodka-rdna/issues/new?template=bug_report.yml,
-fill in the form from `issue.md`, and drag the zip in (GitHub takes up to 25 MB;
-the script says what to drop if it is larger). If they already have an issue open,
+Tell the player to open https://git.gtahub.st/VGLALALA/vodka-rdna/issues/new?template=.forgejo/ISSUE_TEMPLATE/bug_report.yml,
+fill in the form from `issue.md`, and drag the zip in (if it is refused as
+too large, delete the `.dmp` files of the older tries and bundle again). If they already have an issue open,
 post it as a comment there. Post it yourself only if the player asks you to and
 you can.
 

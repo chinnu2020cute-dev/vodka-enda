@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vodka_nr.dll and what it needs, as out/nr/ (Ubuntu 24.04; the packages are in .github/workflows/nr.yml):
+# vodka_nr.dll and what it needs, as out/nr/ (Ubuntu 24.04; the packages are in .forgejo/workflows/nr.yml):
 #   vodka_nr.dll, nr_bench.exe   this folder's, over DLSSNR-AMD's objects
 #   dlssnr-amd/                  the network's machine code and shaders, DLSSNR-AMD's
 #   dlssnr_extract_model.exe     makes the model from the user's own nvngx_dlssnr.dll

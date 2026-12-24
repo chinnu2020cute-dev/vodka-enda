@@ -21,7 +21,7 @@
 
 ## Quick start
 
-1. **Download** `vodka-rdna-win64.zip` from the [newest release](https://github.com/VGLALALA/vodka-rdna/releases) and extract it to a folder of its own, outside your game folder. To check the download, compare `Get-FileHash -Algorithm SHA256 .\vodka-rdna-win64.zip` with `SHA256SUMS.txt` from the same release.
+1. **Download** `vodka-rdna-win64.zip` from the [newest release](https://git.gtahub.st/VGLALALA/vodka-rdna/releases) and extract it to a folder of its own, outside your game folder. To check the download, compare `Get-FileHash -Algorithm SHA256 .\vodka-rdna-win64.zip` with `SHA256SUMS.txt` from the same release.
 2. **Update your AMD driver** (Adrenalin) if it is old.
 3. **Start `vodka-launcher.exe`**, point it to your game folder, let it fetch the runtimes, and press **Play**. Use FSR, not the DLSS options. Or, from the command line instead: **open PowerShell in the extracted folder** (Shift + right-click the folder, "Open PowerShell window here") and run, with your own game folder:
 
@@ -48,7 +48,7 @@
 
 Upscaling, frame generation and the other settings are in the in-game **F10** menu and in `settings.ini` (see the guide below). On AMD use FSR; the DLSS options need an NVIDIA card. The launcher and `play.ps1` share one place for saves and settings, `%APPDATA%\app.vglalala.vodka-rdna\data` (or a `data` folder beside the game's exe, if there is one), and for caches, `%APPDATA%\app.vglalala.vodka-rdna\cache`.
 
-**If something goes wrong**, open an [issue](https://github.com/VGLALALA/vodka-rdna/issues) with your card, driver version and `crashes.log` from the title's folder in that `data` folder.
+**If something goes wrong**, open an [issue](https://git.gtahub.st/VGLALALA/vodka-rdna/issues) with your card, driver version and `crashes.log` from the title's folder in that `data` folder.
 
 **Or let your own AI work on it first.** The release's `vodka-rdna-fix` folder is a skill for an AI assistant: it collects the logs of each try, checks the usual causes, searches the game's ~400 `LARP_*` switches (most of them are in no menu) and tests them one at a time in the launcher. What it can't fix, it leaves as a ready-made issue and a zip of logs for us.
 
@@ -222,7 +222,7 @@ Runs NVIDIA's DLSS 5 neural rendering network on the output of FSR or XeSS, on *
 
 **No model is shipped.** The weights are NVIDIA's: you make them from an `nvngx_dlssnr.dll` of your own, version 310.9.16 or 310.8.0.
 
-1. Download `vodka-nr-win64.zip` from the [release page](https://github.com/VGLALALA/vodka-rdna/releases) (1.4.2-pre.4 or later; the launcher's updater does not fetch it) and extract it beside `vodka.exe`, so that there is `nr\vodka_nr.dll`.
+1. Download `vodka-nr-win64.zip` from the [release page](https://git.gtahub.st/VGLALALA/vodka-rdna/releases) (1.4.2-pre.4 or later; the launcher's updater does not fetch it) and extract it beside `vodka.exe`, so that there is `nr\vodka_nr.dll`.
 2. In that folder, run:
 
    ```powershell

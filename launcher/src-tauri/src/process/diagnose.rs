@@ -97,7 +97,7 @@ pub(super) fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> Stri
         at.push('…');
     }
     format!(
-        "{} stopped on an internal VODKA error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on GitHub with your logs (System → Logs → Open Logs Folder).",
+        "{} stopped on an internal VODKA error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on git.gtahub.st with your logs (System → Logs → Open Logs Folder).",
         kind.label()
     )
 }
@@ -371,7 +371,7 @@ pub(super) fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
             "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK in System → Runtimes."
         }
     } else {
-        "Update your GPU driver, try disabling frame generation and Settings → Graphics → Frame generation → Unlock frame generation, and click Play again. If it keeps happening, report it on GitHub with your logs (System → Logs → Open Logs Folder)."
+        "Update your GPU driver, try disabling frame generation and Settings → Graphics → Frame generation → Unlock frame generation, and click Play again. If it keeps happening, report it on git.gtahub.st with your logs (System → Logs → Open Logs Folder)."
     };
     message.push_str(hint);
     message

@@ -202,14 +202,21 @@ fn safe_issue_form_is_allowlisted_and_contains_no_report_data() {
     assert!(crate::COMMUNITY_LINKS.contains(&("report-issue", ISSUE_URL)));
     let url = reqwest::Url::parse(ISSUE_URL).unwrap();
     assert_eq!(url.scheme(), "https");
-    assert_eq!(url.host_str(), Some("github.com"));
+    assert_eq!(url.host_str(), Some("git.gtahub.st"));
     assert_eq!(url.path(), "/VGLALALA/vodka-rdna/issues/new");
     let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
     assert_eq!(fields.len(), 4);
-    assert_eq!(fields["template"], "bug_report.yml");
+    let template = fields["template"].as_ref();
+    let form = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(template);
+    let form = fs::read_to_string(form).expect("the issue form the link names");
+    for id in ["what", "logs"] {
+        assert!(form.contains(&format!("id: {id}\n")) || form.contains(&format!("id: {id}\r\n")));
+    }
     assert!(!fields["title"].is_empty());
-    assert!(fields["what"].contains("diagnostics"));
-    assert!(fields["logs"].contains("paste"));
+    assert!(fields["field:what"].contains("diagnostics"));
+    assert!(fields["field:logs"].contains("paste"));
     assert!(ISSUE_URL.len() < 400);
 }
 
