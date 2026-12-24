@@ -1220,8 +1220,9 @@ mod tests {
         assert!(FIXED_TILE_HEAP >= 4 * (1 << 20));
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::CardTilesFixed);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 64 << 10), Kind::CardTilesFixed);
-        // Anything larger than a fixed heap keeps the card's buffer heaps.
-        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
+        // Anything larger than a fixed heap keeps the card's buffer heaps: past the large
+        // size, as a test that made the host first gives a card of 10 GiB or more those.
+        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, LARGE_FIXED_TILE_HEAP + STEP), Kind::Card);
         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
     }
 
