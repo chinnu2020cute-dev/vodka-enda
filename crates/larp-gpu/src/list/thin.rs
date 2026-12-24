@@ -227,6 +227,7 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        drop_untranslated_stream(&self.words);
         self.words.clear();
         self.last_ref = 0;
         let refs = std::mem::take(&mut self.refs);
@@ -929,6 +930,9 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for chunk in &inner.chunks {
+            drop_untranslated_stream(chunk);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -1084,6 +1088,32 @@ pub(crate) fn for_external(this: This) -> This {
     };
     recording.wait(false);
     recording.back()
+}
+
+/// Records an external operation (`call` with `payload`) into a thin list's
+/// stream so the list's translator thread runs it in exact command order on
+/// the host-backed list without blocking the title thread in [`for_external`].
+/// Returns `Ok(())` if deferred; returns `Err(payload)` if `this` is not an
+/// active, open thin front list.
+pub(crate) fn defer_external_with<T: Send + 'static>(
+    this: This,
+    retain: &[This],
+    payload: T,
+    call: fn(This, T),
+) -> Result<(), T> {
+    if !is_front(this) {
+        return Err(payload);
+    }
+    let f = front(this);
+    if f.closed || f.recording.is_none() {
+        return Err(payload);
+    }
+    for &ptr in retain {
+        f.retain(ptr);
+    }
+    let boxed = Box::new(External(Box::new(move |list| call(list, payload))));
+    f.put(EXTERNAL, &[Box::into_raw(boxed) as u64]);
+    Ok(())
 }
 
 /// The list a submission of `this` will name in its place ([`submitted`]):
@@ -1440,6 +1470,26 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+const EXTERNAL: u64 = after(22);
+
+/// An external operation queued onto a thin stream by [`defer_external_with`].
+struct External(Box<dyn FnOnce(This) + Send>);
+
+fn drop_untranslated_stream(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
+        i += 1 + len;
+        if op == UPLOAD && !w.is_empty() {
+            // SAFETY: made by `allocate_upload`, named once, never translated.
+            unsafe { drop(Box::from_raw(w[0] as *mut Upload)) };
+        } else if op == EXTERNAL && !w.is_empty() {
+            // SAFETY: made by `defer_external_with`, named once, never translated.
+            unsafe { drop(Box::from_raw(w[0] as *mut External)) };
+        }
+    }
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1818,6 +1868,16 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
             if back.host.is_some() && !skip {
                 back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(place, size);
+            }
+            continue;
+        }
+        if op == EXTERNAL {
+            if !w.is_empty() {
+                // SAFETY: made by `defer_external_with`, named once.
+                let External(call) = *unsafe { Box::from_raw(w[0] as *mut External) };
+                if !skip {
+                    call(list);
+                }
             }
             continue;
         }
@@ -2410,5 +2470,81 @@ mod priority_tests {
         });
         assert!(!slot.is_boosted());
         assert_eq!(level.load(Acquire), 0);
+    }
+
+    #[test]
+    fn external_op_executes_in_order_and_drops_when_skipped() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Release);
+            }
+        }
+
+        let ran_active = Arc::new(AtomicBool::new(false));
+        let dropped_active = Arc::new(AtomicBool::new(false));
+        let seen_list = Arc::new(AtomicU64::new(0));
+        let fake_list = 0x1234usize as This;
+        {
+            let ran = ran_active.clone();
+            let flag = DropFlag(dropped_active.clone());
+            let seen = seen_list.clone();
+            let ext = Box::new(External(Box::new(move |list| {
+                let _keep = flag;
+                seen.store(list as usize as u64, Release);
+                ran.store(true, Release);
+            })));
+            let stream = [EXTERNAL | (1u64 << 16), Box::into_raw(ext) as u64];
+            let abandoned = AtomicBool::new(false);
+            let (calls, closed) = translate(fake_list, &stream, &abandoned);
+            assert_eq!(calls, 1);
+            assert!(!closed);
+        }
+        assert!(ran_active.load(Acquire));
+        assert!(dropped_active.load(Acquire));
+        assert_eq!(seen_list.load(Acquire), 0x1234);
+
+        let ran_skipped = Arc::new(AtomicBool::new(false));
+        let dropped_skipped = Arc::new(AtomicBool::new(false));
+        {
+            let ran = ran_skipped.clone();
+            let flag = DropFlag(dropped_skipped.clone());
+            let ext = Box::new(External(Box::new(move |_| {
+                let _keep = flag;
+                ran.store(true, Release);
+            })));
+            let stream = [EXTERNAL | (1u64 << 16), Box::into_raw(ext) as u64];
+            let abandoned = AtomicBool::new(true);
+            let (calls, closed) = translate(fake_list, &stream, &abandoned);
+            assert_eq!(calls, 1);
+            assert!(!closed);
+        }
+        assert!(!ran_skipped.load(Acquire));
+        assert!(dropped_skipped.load(Acquire));
+    }
+
+    #[test]
+    fn drop_untranslated_stream_frees_external_without_running() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Release);
+            }
+        }
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let ext = {
+            let ran_c = ran.clone();
+            let flag = DropFlag(dropped.clone());
+            Box::new(External(Box::new(move |_| {
+                let _keep = flag;
+                ran_c.store(true, Release);
+            })))
+        };
+        let stream = [EXTERNAL | (1u64 << 16), Box::into_raw(ext) as u64];
+        drop_untranslated_stream(&stream);
+        assert!(!ran.load(Acquire));
+        assert!(dropped.load(Acquire));
     }
 }
