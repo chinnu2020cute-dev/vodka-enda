@@ -1545,7 +1545,7 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
     }
     // A queued blur scale is the unscaled one: scaled again. Not before the
     // title's first apply, which reads its own value.
-    if s.applied {
+    if s.applied.is_some() {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         if let Some(divisor) = unsafe { put_blur(block, &s.opts) }
             && blur_due
@@ -1834,7 +1834,7 @@ mod tests {
 
     #[test]
     fn world_init_restores_only_the_applied_object_distance() {
-        let mut opts = options(Path::new("settings.ini"), &file::File::parse("draw_scale = 50%\n"));
+        let mut opts = read_options(&file::File::parse("draw_scale = 50%\n"), true, |_| None).unwrap();
         let mut block = [0u8; BLOCK_SIZE];
         for o in &mut opts {
             o.env = None;
@@ -1842,18 +1842,18 @@ mod tests {
                 o.title = Some(if o.def.key == "small_cull_threshold" { 0.0 } else { 1.0 });
             }
         }
-        for (choice, grass, cull) in [("50%", 0.5, 1.25), ("40%", 0.4, 1.5), ("50%", 0.5, 1.25)] {
+        for (choice, scaled, cull) in [("50%", 0.5, 1.25), ("40%", 0.4, 1.5), ("50%", 0.5, 1.25)] {
             let scale = opts.iter_mut().find(|o| o.def.key == "draw_scale").unwrap();
-            scale.running = scale.def.choice_index(choice);
+            scale.running = parse(scale.def, choice).unwrap();
             // SAFETY: a full block with the same fields as the title's.
             let draw = unsafe {
                 apply_draw_scale(block.as_mut_ptr(), &opts, draw_scale_value(&opts));
                 AppliedDraw::read(block.as_ptr())
             };
-            assert_eq!((draw.lod_scale, draw.grass_lod, draw.small_cull_threshold), (0.5, grass, cull));
+            assert_eq!((draw.lod_scale, draw.grass_lod, draw.small_cull_threshold), (scaled, scaled, cull));
             let mut lanes = [1.0; 4];
             draw.restore(&opts, &mut lanes[0]);
-            assert_eq!(lanes, [0.5, 1.0, 1.0, 1.0]);
+            assert_eq!(lanes, [scaled, 1.0, 1.0, 1.0]);
         }
 
         let scale = opts.iter_mut().find(|o| o.def.key == "draw_scale").unwrap();
@@ -1864,7 +1864,7 @@ mod tests {
         default.restore(&opts, &mut live);
         assert_eq!(live, 1.0);
         let lod = opts.iter_mut().find(|o| o.def.key == "lod_scale").unwrap();
-        lod.running = lod.def.choice_index("4");
+        lod.running = parse(lod.def, "4").unwrap();
         // SAFETY: the explicit field is in this block and wins over scaling.
         let explicit = unsafe {
             put(block.as_mut_ptr(), lod.def.target, lod.written().unwrap());
@@ -1884,7 +1884,7 @@ mod tests {
 
     #[test]
     fn world_init_honors_an_environment_scale_and_rejects_invalid_lod() {
-        let mut opts = options(Path::new("settings.ini"), &file::File::parse(""));
+        let mut opts = read_options(&file::File::parse(""), true, |_| None).unwrap();
         let scale = opts.iter_mut().find(|o| o.def.key == "draw_scale").unwrap();
         scale.env = Some(("75%".into(), 0.75));
         for (lod_scale, expected) in [(0.75, 0.75), (0.0, 1.0), (f32::NAN, 1.0), (5.0, 1.0)] {
