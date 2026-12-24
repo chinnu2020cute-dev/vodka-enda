@@ -136,7 +136,8 @@ function selectedRuntimes() {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
     int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
-    customUnlocker: !!state.config.launch.mfgUnlocker, neuralRendering: settingValue('neural_rendering') === 'on',
+    customUnlocker: !!state.config.launch.mfgUnlocker, customShaders: !!state.config.paths.shaderReplace,
+    neuralRendering: settingValue('neural_rendering') === 'on',
     frameWarp: settingValue('frame_warp'),
   }, state.boot?.platform?.agility)
 }

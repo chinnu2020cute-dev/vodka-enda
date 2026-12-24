@@ -462,3 +462,21 @@ test('manual install all shares one manual deadline across IPC calls', async () 
   assert.ok(batches[0] > 0)
   assert.equal(batches[0], batches[1])
 })
+
+test('custom shaderReplace excludes shaders from recommended runtimes and auto install', () => {
+  const s = fixture()
+  s.packages.push({ id: 'shaders', title: 'shaders', status: 'Installed' })
+  s.config.paths.shaderReplace = ''
+  assert.ok(s.selectedRuntimes().recommended.some(p => p.id === 'shaders'))
+  s.packages.find(p => p.id === 'shaders').status = 'Missing'
+  assert.ok(s.ids('play').includes('shaders'))
+  assert.ok(s.ids('startup').includes('shaders'))
+
+  s.config.paths.shaderReplace = 'C:\\VODKA\\081'
+  assert.ok(!s.selectedRuntimes().recommended.some(p => p.id === 'shaders'))
+  assert.ok(!s.ids('play').includes('shaders'))
+  assert.ok(!s.ids('startup').includes('shaders'))
+
+  s.config.paths.shaderReplace = ''
+  assert.ok(s.selectedRuntimes().recommended.some(p => p.id === 'shaders'))
+})

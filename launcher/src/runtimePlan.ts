@@ -55,6 +55,8 @@ interface Selection {
   unlocker: boolean
   /** The player points to an unlocker DLL of their own. */
   customUnlocker?: boolean
+  /** The player points to a custom shader replacements folder. */
+  customShaders?: boolean
   neuralRendering?: boolean
   frameWarp?: string
 }
@@ -88,7 +90,7 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
     if (!selected.customUnlocker) wanted.add('mfg')
   }
   // vodka-rdna: the synced replacement shaders, and AMD neural rendering's library when it is on.
-  wanted.add('shaders')
+  if (!selected.customShaders) wanted.add('shaders')
   if (selected.neuralRendering && target === 'amd') wanted.add('nr')
   const recommended = packages.filter(pkg => wanted.has(pkg.id))
   const optional = packages.filter(pkg => !wanted.has(pkg.id))
