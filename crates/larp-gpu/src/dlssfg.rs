@@ -2948,7 +2948,7 @@ impl ShownMeter {
 
 /// The `share` (0..=1) percentile of `v` in ms, in O(n) (`select_nth_unstable`, no sort);
 /// reorders `v`. 0 for none.
-fn percentile(v: &mut [u32], share: f64) -> f64 {
+pub(crate) fn percentile(v: &mut [u32], share: f64) -> f64 {
     if v.is_empty() {
         return 0.0;
     }

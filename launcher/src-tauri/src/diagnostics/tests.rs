@@ -8,6 +8,7 @@ fn hardware_fixture() -> hardware::Hardware {
         driver: Some("UMD 32.0.15.7216".into()),
         driver_version: None,
         additional_adapters: vec![],
+        memory_modules: vec![],
         rdna: Default::default(),
         gpu: Some("Test GPU".into()),
         vendor_id: None,
@@ -52,6 +53,49 @@ fn startup_and_report_stamp_each_adapter_with_its_own_driver() {
     hw.gpu = Some("Test GPU\nInjected".into());
     assert!(!startup_gpu_lines(&hw)[0].contains('\n'));
     assert!(build(&hw).contains("Driver: 32.0.15.7 (NVIDIA 500.07)"));
+}
+
+#[test]
+fn memory_report_lists_layout_and_each_module() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut hw = hardware_fixture();
+    hw.memory_modules = vec![
+        crate::memory::MemoryModule {
+            locator: "DIMM 0".into(),
+            bank: "P0 CHANNEL A".into(),
+            capacity_bytes: 16 << 30,
+            speed_mts: 2667,
+            memory_type: 0x1a,
+            form_factor: 0x09,
+            ..Default::default()
+        },
+        crate::memory::MemoryModule {
+            locator: "DIMM 0".into(),
+            bank: "P0 CHANNEL B".into(),
+            capacity_bytes: 8 << 30,
+            speed_mts: 2667,
+            memory_type: 0x1a,
+            form_factor: 0x09,
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        startup_memory_lines(&hw),
+        [
+            "Memory: 24 GB, 2 modules, 2 channels populated, 2667 MT/s",
+            "RAM module: DIMM 0 | Bank: P0 CHANNEL A | 16384 MiB | 2667 MT/s | DDR4",
+            "RAM module: DIMM 0 | Bank: P0 CHANNEL B | 8192 MiB | 2667 MT/s | DDR4",
+        ]
+    );
+    let text = report(&Config::default(), temp.path(), &History::default(), 0, &hw);
+    assert!(
+        text.contains(
+            "Memory: 24 GB, 2 modules, 2 channels populated, 2667 MT/s\n\
+             RAM module: DIMM 0 | Bank: P0 CHANNEL A | 16384 MiB | 2667 MT/s | DDR4"
+        ),
+        "{text}",
+    );
+    assert!(text.contains("8192 MiB | 2667 MT/s | DDR4\nLogical cores: 8\n"), "{text}");
 }
 
 #[test]
@@ -303,6 +347,28 @@ fn malformed_or_missing_inputs_produce_no_raw_errors_or_untrusted_settings() {
     assert!(text.contains("Runtime verification:\nunavailable"));
     assert!(text.contains("Current launch settings: unavailable"));
     assert!(!text.contains("secret"));
+}
+
+#[test]
+fn copied_report_masks_network_addresses_without_rewriting_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut history = History::default();
+    let line = Line {
+        source: "stderr",
+        text: "connect [2001:db8::7]:443 via ::ffff:192.0.2.8 failed".into(),
+    };
+    history.record(&[LogEvent::new(&line, Kind::Play, false)], None);
+    let original = history.lines.clone();
+    let text = report(
+        &Config::default(),
+        temp.path(),
+        &history,
+        1,
+        &hardware_fixture(),
+    );
+    assert!(text.contains("connect [<ADDRESS>]:443 via <ADDRESS> failed"));
+    assert!(!text.contains("2001:db8") && !text.contains("192.0.2.8"));
+    assert_eq!(history.lines, original);
 }
 
 #[test]

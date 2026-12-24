@@ -1109,8 +1109,10 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
         return;
     }
     if kept.contains(&FULL) {
-        kept.clear();
-        kept.push(FULL);
+        // `FULL` covers every non-split entry; split halves keep their
+        // pairing beside it even when the merge pass is off.
+        kept.retain(|&g| has_split(g));
+        kept.insert(0, FULL);
         return;
     }
     let mut write = 0;
@@ -1526,6 +1528,10 @@ fn record_buffer_barriers(list: &HostList, barriers: &[Buffer]) {
         return;
     }
     list.note_gpu_barrier_work();
+    record_buffers_on(&list.list7, barriers);
+}
+
+fn record_buffers_on(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -1533,7 +1539,7 @@ fn record_buffer_barriers(list: &HostList, barriers: &[Buffer]) {
     };
     // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
     // `barriers` outlives the call, and the buffers are borrowed from the caller.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { list.Barrier(&[group]) };
 }
 
 /// [`card_copy_barriers_before`], recorded into `list`.
@@ -1769,6 +1775,30 @@ impl Batch {
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
         record(list, &self.globals, &self.textures);
     }
+}
+
+/// Records `copies`, which read each buffer of `sources` on `list` (any list
+/// of a submission's end), behind everything that may have written them, and
+/// lets later work follow the reads. A legacy UAV barrier orders no copy
+/// behind a shader's write: the copy could read what the buffer held before.
+pub(crate) fn around_buffer_reads<'a>(
+    list: &ID3D12GraphicsCommandList,
+    sources: impl Iterator<Item = &'a ID3D12Resource> + Clone,
+    copies: impl FnOnce(),
+) {
+    let list7: ID3D12GraphicsCommandList7 = list
+        .cast()
+        .unwrap_or_else(|e| crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")));
+    let barriers = |phase| -> Vec<Buffer> {
+        let (sync, access) = match phase {
+            Wait::CopyAfter => ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON]),
+            _ => ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE]),
+        };
+        sources.clone().map(|source| card_buffer(sync, access, source.as_raw())).collect()
+    };
+    record_buffers_on(&list7, &barriers(Wait::CopyBefore));
+    copies();
+    record_buffers_on(&list7, &barriers(Wait::CopyAfter));
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
@@ -2658,10 +2688,11 @@ mod tests {
         let mut off = vec![g1, g2, g1];
         dedup_globals_with(&mut off, false);
         assert_eq!(off, vec![g1, g2]);
-        // Off: FULL still collapses, as before the merge pass existed.
-        let mut off_full = vec![g1, FULL, g2];
+        // Off: FULL still collapses non-split entries but keeps split halves.
+        let split = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let mut off_full = vec![g1, FULL, g2, split];
         dedup_globals_with(&mut off_full, false);
-        assert_eq!(off_full, vec![FULL]);
+        assert_eq!(off_full, vec![FULL, split]);
     }
 
     #[test]

@@ -1568,8 +1568,18 @@ static ARENA_MADE: std::sync::Condvar = std::sync::Condvar::new();
 /// outside it. After each unlock, recheck both the caller's condition and
 /// the available space. An oversized upload always gets its own buffer.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let shared = crate::perf_flags::upload_arena_shared();
+    upload_then_with(len, crate::perf_flags::upload_arena_shared(), may, then, make_upload)
+}
+
+fn upload_then_with<R>(
+    len: u64,
+    shared: bool,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, Cut) -> R,
+    mut make: impl FnMut(Want) -> Option<Made>,
+) -> Option<R> {
     let mut waiting = None;
+    let mut failed = false;
     // COM releases can enter the driver. Retire arenas after unlocking.
     let mut gone: Vec<Arena> = Vec::new();
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1582,7 +1592,8 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
         match q.cut(len, None) {
             Ok((cut, _)) => {
-                let ahead = shared && q.make_ahead();
+                // Do not immediately repeat a refused allocation on the worker.
+                let ahead = shared && !failed && q.make_ahead();
                 let r = then(q, cut);
                 drop(g);
                 drop(gone);
@@ -1593,6 +1604,9 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             }
             Err(want @ Want::Own(_)) => break want,
             Err(want) if !shared => break want,
+            // A timed-out maker can finish alongside us. After failure take
+            // any space it supplied, without waiting or allocating again.
+            Err(Want::Arena) if failed && q.spares.is_empty() => return None,
             Err(Want::Arena) => match short(
                 q.spares.len(),
                 q.making,
@@ -1614,19 +1628,17 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                     let mine = !q.making;
                     q.making = true;
                     drop(g);
-                    let made = make_upload(Want::Arena);
+                    let made = make(Want::Arena);
                     g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     let q = g.get_or_insert_with(Queue::default);
                     if mine {
                         q.making = false;
                     }
-                    let Some(Made::Arena(arena)) = made else {
-                        ARENA_MADE.notify_all();
-                        drop(g);
-                        drop(gone);
-                        return None;
-                    };
-                    gone.extend(q.keep_spare(arena));
+                    if let Some(Made::Arena(arena)) = made {
+                        gone.extend(q.keep_spare(arena));
+                    } else {
+                        failed = true;
+                    }
                     ARENA_MADE.notify_all();
                 }
             },
@@ -1634,7 +1646,11 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     };
     drop(g);
     drop(gone);
-    let made = make_upload(want)?;
+    // With sharing disabled, another caller can still install an arena.
+    let made = make(want);
+    if made.is_none() && len > OWN_UPLOAD {
+        return None;
+    }
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -1642,7 +1658,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         drop(made);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let (cut, spare) = q.cut(len, made).ok()?;
     let r = then(q, cut);
     drop(g);
     drop(spare);
@@ -2148,6 +2164,7 @@ pub(crate) fn slot_written(handle: u64) {
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn left(view: &View) {
     if let View::Placed(false, resource, desc) = view
         && resource[0] != BUFFER
@@ -5771,6 +5788,79 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+    }
+
+    #[test]
+    fn failed_arena_creation_rechecks_space_and_permission_once() {
+        use super::{Made, PLACEMENT, Want, make_upload, upload_then_with, with_queue};
+
+        // The queue is a process global: run in a process of its own.
+        const CHILD: &str = "TEST_LARP_FAILED_ARENA";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "texevents::arena_tests::failed_arena_creation_rechecks_space_and_permission_once",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("isolated GPU test subprocess started");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{said} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let len = PLACEMENT + 1;
+        for (shared, spare, allowed) in [
+            (true, true, true),
+            (true, false, true),
+            (false, false, true),
+            (true, true, false),
+        ] {
+            let mut other = make_upload(Want::Arena);
+            let mut calls = 0;
+            let result = upload_then_with(
+                len,
+                shared,
+                |q| allowed || q.spares.is_empty(),
+                |_, (_, at, _)| at,
+                |want| {
+                    assert!(matches!(want, Want::Arena));
+                    calls += 1;
+                    // Another maker finishes while this one is outside the lock.
+                    let Some(Made::Arena(mut arena)) = other.take() else { panic!("missing arena") };
+                    with_queue(|q| {
+                        if spare {
+                            assert!(q.keep_spare(arena).is_none());
+                        } else {
+                            arena.used = ARENA - 2 * PLACEMENT;
+                            q.arena = Some(arena);
+                        }
+                    });
+                    None
+                },
+            );
+            assert_eq!(calls, 1);
+            let start = if spare { 0 } else { ARENA - 2 * PLACEMENT };
+            assert_eq!(result, allowed.then_some(start));
+            let q = with_queue(std::mem::take);
+            assert!(!q.making);
+            assert_eq!(q.spares.len(), usize::from(!allowed));
+            assert_eq!(q.arena.map(|a| a.used), allowed.then_some(start + 2 * PLACEMENT));
+        }
+
+        let mut calls = 0;
+        let miss = upload_then_with(len, true, |_| true, |_, _| (), |_| {
+            calls += 1;
+            assert_eq!(calls, 1, "do not retry allocation");
+            None
+        });
+        assert_eq!(miss, None);
+        assert_eq!(calls, 1);
+        assert!(!with_queue(|q| q.making));
     }
 
     #[test]
