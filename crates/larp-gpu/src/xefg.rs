@@ -360,6 +360,8 @@ struct Running {
     live_at_start: u32,
     follows_live: bool,
     meter: Meter,
+    /// Presents in a row that showed fewer pictures than the multiplier.
+    short: crate::fgstats::ShortRun,
 }
 
 /// What a log line every 5 s says of the presents through Intel's swap chain: the times between them, the pictures
@@ -374,6 +376,8 @@ struct Meter {
     over_100: u32,
     untagged: u32,
     pauses: u32,
+    /// Presents generation was on for that showed fewer pictures than the multiplier.
+    short: u32,
     sleep_ms: f64,
     sleep_longest_ms: f32,
 }
@@ -390,6 +394,7 @@ impl Meter {
             over_100: 0,
             untagged: 0,
             pauses: 0,
+            short: 0,
             sleep_ms: 0.0,
             sleep_longest_ms: 0.0,
         }
@@ -409,7 +414,7 @@ impl Meter {
         let secs = now.duration_since(self.start).as_secs_f64();
         if secs >= 5.0 {
             tracing::info!(
-                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
+                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused, {} short of the multiplier; XeLL waited {:.1} ms a present, longest {:.1}",
                 f64::from(self.presents) / secs,
                 self.shown as f64 / secs,
                 self.longest_ms,
@@ -417,6 +422,7 @@ impl Meter {
                 self.over_100,
                 self.untagged,
                 self.pauses,
+                self.short,
                 self.sleep_ms / f64::from(self.presents.max(1)),
                 self.sleep_longest_ms,
             );
@@ -575,6 +581,7 @@ pub(crate) fn swap_chain(
         live_at_start: crate::dlssfg::asked_each(),
         follows_live: false,
         meter: Meter::new(),
+        short: crate::fgstats::ShortRun::new(),
     });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
@@ -806,6 +813,17 @@ pub(crate) fn after_present() {
         // successful generation. Neither is known, so neither is counted.
         sleep(api, r);
         return;
+    }
+    if r.enabled && status.is_frame_gen_enabled != 0 {
+        let shown = status.frames_presented;
+        r.meter.short += u32::from(shown > 0 && shown < r.multiplier);
+        if r.short.presented(shown, r.multiplier) {
+            tracing::warn!(
+                shown,
+                multiplier = r.multiplier,
+                "XeSS frame generation: Intel's library keeps showing fewer pictures than the multiplier (said once a multiplier)"
+            );
+        }
     }
     r.meter.presented(status.frames_presented);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
