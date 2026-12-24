@@ -72,6 +72,28 @@ test('Game Default labels only the upscaler and preserves the saved off value', 
   assert.equal(renderDimensions('series-s', 'default', 'native', button('upscaler').value, true), '')
 })
 
+test('memory channel messages are translated in every locale', async () => {
+  const title = 'Memory channels'
+  const multi = 'Memory channels: {0} modules in {1} channels.'
+  const same = 'Firmware reports {0} modules on channel {1}. Check the motherboard manual for dual-channel slot placement.'
+  const single = 'One memory module detected. If your system supports dual-channel memory, consider adding a matching module.'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    const catalog = (await import('../src/locales/' + lang + '.ts')).default
+    for (const key of [title, multi, same, single]) {
+      assert.ok(catalog[key], lang + ' missing ' + key)
+      assert.notEqual(catalog[key], key, lang + ' untranslated ' + key)
+      assert.doesNotMatch(catalog[key], /[\u003f\ufffd\u2014]/u, lang + ' ' + key)
+      assert.deepEqual(catalog[key].match(/\{\d\}/g)?.sort(), key.match(/\{\d\}/g)?.sort(), lang + ' ' + key)
+    }
+    assert.equal(t('Memory channels'), catalog[title], lang)
+    assert.equal(backendText('Memory channels: 4 modules in 2 channels.'), t(multi, '4', '2'), lang)
+    assert.equal(backendText('Firmware reports 2 modules on channel A. Check the motherboard manual for dual-channel slot placement.'), t(same, '2', 'A'), lang)
+    assert.equal(backendText('One memory module detected. If your system supports dual-channel memory, consider adding a matching module.'), t(single), lang)
+  }
+  await setLanguage('en', null)
+})
+
 test('DLSS sharpener keeps RCAS as default and selects NIS in every language', async () => {
   const key = 'upscaler_sharpener'
   const options = segmentedTitleControls[key]
@@ -885,10 +907,22 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
   const prefix = 'GPU failure (0x887A0005). '
   const hung = 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)'
   const reset = 'DXGI_ERROR_DEVICE_RESET (0x887A0007)'
+  const denied = 'DXGI_ERROR_ACCESS_DENIED (0x887A002B)'
+  const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderCrashCard')
+  const { renderCrashCard } = runInNewContext(launcherScript(render.getText().replace(/^export /, '') + '\n;({ renderCrashCard })'), {
+    t, tx: (...args) => esc(t(...args)), esc, icons: {},
+  })
+  const likelyCause = 'The graphics device stopped responding or became unavailable.'
   const details = launchFields.find(field => field.key === 'gpuCrashDiagnostics')
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
-    for (const reason of [hung, reset]) {
+    for (const reason of [hung, reset, denied, 'DXGI_ERROR_INVALID_CALL (0x887A0001)',
+      'DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)', 'HRESULT (0x887A0042)']) {
+      const card = renderCrashCard({
+        id: 'gpu', exitCode: 0x887A0005, removalReason: reason, likelyCause, confidence: 'likely', nextSteps: [],
+      })
+      assert.ok(card.includes(esc(t(likelyCause))) && card.includes('0x887A0005 · ' + reason), code)
+      assert.doesNotMatch(card, /\uFFFD|\?{2,}/, code)
       const { text, actions } = notice(prefix + reason + '.')
       assert.ok(text.includes(t('GPU failure (0x{0})', '887A0005')) && text.includes(reason), code)
       assert.ok(text.includes(t(details.label)) && text.includes(t(details.description)), code)
@@ -900,6 +934,7 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
   await setLanguage('en', null)
   state.config.launch.gpuCrashDiagnostics = true
   for (const suffix of ['Check the driver and see launcher.log for details.', 'debug layer: ' + hung + '.',
+    denied.replace('002B', '0007') + '.', 'HRESULT (0x887A0005).', 'HRESULT (0x887A002B).',
     hung.replace('0006', '0007') + '.', reset + '. ' + hung + '.']) {
     assert.equal(notice(prefix + suffix).text, 'GPU failure (0x887A0005)')
   }
@@ -1248,6 +1283,21 @@ test('key capture distinguishes numpad digits and respects layout letters', () =
     ['Digit8', '8', '8'], ['Digit2', 'é', '2'], ['KeyQ', 'a', 'A'], ['KeyA', 'Q', 'Q'],
     ['KeyW', 'ц', 'W'], ['NumpadEnter', 'Enter', 'Enter'],
   ]) assert.equal(token({ code, key }), expected, code)
+})
+
+test('key capture records the virtual key of punctuation on any layout', () => {
+  const capture = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'domKeyToToken')
+  const token = runInNewContext(launcherScript(capture.getText() + '\ndomKeyToToken'))
+  for (const [layout, code, key, keyCode, expected] of [
+    ['US', 'Semicolon', ';', 0xba, '0xBA'], ['US', 'Slash', '/', 0xbf, '0xBF'],
+    ['German', 'Semicolon', 'ö', 0xc0, '0xC0'], ['German', 'Slash', '-', 0xbd, '0xBD'],
+    ['German', 'IntlBackslash', '<', 0xe2, '0xE2'], ['German', 'Backquote', 'Dead', 0xdc, '0xDC'],
+    ['French', 'KeyM', ',', 0xbc, '0xBC'], ['French', 'Semicolon', 'm', 0x4d, 'M'],
+    ['French', 'Slash', '!', 0xdf, '0xDF'], ['Brazilian', 'IntlRo', '/', 0xc1, '0xC1'],
+    ['Russian', 'KeyW', 'ц', 0x57, 'W'],
+    // No usable virtual key (an input method, or none reported): the US position.
+    ['input method', 'Semicolon', 'Process', 0xe5, '0xBA'], ['none', 'Comma', ',', 0, '0xBC'],
+  ]) assert.equal(token({ code, key, keyCode }), expected, layout + ' ' + code)
 })
 
 // The updater's progress lines reach the update banner as English text over IPC.

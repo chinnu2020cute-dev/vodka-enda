@@ -74,6 +74,7 @@ mod fsrfg;
 mod mvfg;
 mod fgcadence;
 mod fgspeed;
+mod fgstats;
 mod fgpacing;
 pub mod capture;
 pub mod console;

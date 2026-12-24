@@ -424,6 +424,18 @@ fn raise_for_audio() {
         }
     });
     tracing::info!(critical, mmcss, "XMA decoder thread priority");
+    if let Some(hint) = mmcss_failure_hint(true, mmcss) {
+        tracing::warn!("XMA decoder thread priority: {hint}");
+    }
+}
+
+/// A failed Pro Audio registration can cause crackling on busy hosts (#365).
+fn mmcss_failure_hint(requested: bool, registered: bool) -> Option<&'static str> {
+    (requested && !registered).then_some(concat!(
+        "MMCSS registration failed; audio may crackle on CPU-bound systems. ",
+        "On Windows, check the Multimedia Class Scheduler service (Get-Service MMCSS) ",
+        "and repair it if stopped/broken.",
+    ))
 }
 
 type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
@@ -1409,6 +1421,13 @@ mod tests {
         assert!(input_ready(context, &mut voice, &tuning, 2));
         assert!(!voice.ended);
         assert_eq!(context.field(2, 26, 6), 0);
+    }
+
+    #[test]
+    fn mmcss_failure_hint_only_when_registration_failed() {
+        assert!(mmcss_failure_hint(true, false).is_some_and(|hint| hint.contains("Get-Service MMCSS")));
+        assert!(mmcss_failure_hint(true, true).is_none());
+        assert!(mmcss_failure_hint(false, false).is_none());
     }
 
     #[test]

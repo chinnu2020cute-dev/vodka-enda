@@ -360,6 +360,8 @@ struct Running {
     live_at_start: u32,
     follows_live: bool,
     meter: Meter,
+    /// Presents in a row that showed fewer pictures than the multiplier.
+    short: crate::fgstats::ShortRun,
 }
 
 /// What a log line every 5 s says of the presents through Intel's swap chain: the times between them, the pictures
@@ -374,6 +376,8 @@ struct Meter {
     over_100: u32,
     untagged: u32,
     pauses: u32,
+    /// Presents generation was on for that showed fewer pictures than the multiplier.
+    short: u32,
     sleep_ms: f64,
     sleep_longest_ms: f32,
 }
@@ -390,6 +394,7 @@ impl Meter {
             over_100: 0,
             untagged: 0,
             pauses: 0,
+            short: 0,
             sleep_ms: 0.0,
             sleep_longest_ms: 0.0,
         }
@@ -409,7 +414,7 @@ impl Meter {
         let secs = now.duration_since(self.start).as_secs_f64();
         if secs >= 5.0 {
             tracing::info!(
-                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
+                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused, {} short of the multiplier; XeLL waited {:.1} ms a present, longest {:.1}",
                 f64::from(self.presents) / secs,
                 self.shown as f64 / secs,
                 self.longest_ms,
@@ -417,6 +422,7 @@ impl Meter {
                 self.over_100,
                 self.untagged,
                 self.pauses,
+                self.short,
                 self.sleep_ms / f64::from(self.presents.max(1)),
                 self.sleep_longest_ms,
             );
@@ -575,6 +581,7 @@ pub(crate) fn swap_chain(
         live_at_start: crate::dlssfg::asked_each(),
         follows_live: false,
         meter: Meter::new(),
+        short: crate::fgstats::ShortRun::new(),
     });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
@@ -775,6 +782,19 @@ pub(crate) fn before_present() {
     }
 }
 
+// F9 and the advisor need the latest multiplier, not the last successful
+// one. A plain present can leave the proxy enabled for the following frame.
+// Return true only for the first generated present, for the one-time log.
+fn record_present(shown: &AtomicU32, generated: &AtomicU64, enabled: bool, code: i32, status: &PresentStatus) -> bool {
+    let each = if enabled && code == SUCCESS && status.frame_gen_result >= 0 && status.frames_presented > 1 {
+        status.frames_presented
+    } else {
+        0
+    };
+    shown.store(each, Relaxed);
+    each > 1 && generated.fetch_add(u64::from(each - 1), Relaxed) == 0
+}
+
 /// Right after the present call: what the present showed.
 pub(crate) fn after_present() {
     let mut running = held();
@@ -787,11 +807,23 @@ pub(crate) fn after_present() {
         (api.last_status)(r.fg, &mut status)
     };
     r.id = r.id.wrapping_add(1);
+    let first_generated = record_present(&SHOWN_EACH, &GENERATED, r.enabled, answered, &status);
     if answered != SUCCESS {
         // No answer: the zeroed status would read as nothing shown and a
         // successful generation. Neither is known, so neither is counted.
         sleep(api, r);
         return;
+    }
+    if r.enabled && status.is_frame_gen_enabled != 0 {
+        let shown = status.frames_presented;
+        r.meter.short += u32::from(shown > 0 && shown < r.multiplier);
+        if r.short.presented(shown, r.multiplier) {
+            tracing::warn!(
+                shown,
+                multiplier = r.multiplier,
+                "XeSS frame generation: Intel's library keeps showing fewer pictures than the multiplier (said once a multiplier)"
+            );
+        }
     }
     r.meter.presented(status.frames_presented);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
@@ -806,11 +838,8 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
-        }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+    if first_generated {
+        tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
     }
 }
 /// Intel's frame generation and latency libraries are found
@@ -823,7 +852,33 @@ pub(crate) fn files_present() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{files_present_from, live_multiplier};
+    use super::{AtomicU32, AtomicU64, PresentStatus, Relaxed, SUCCESS, files_present_from, live_multiplier, record_present};
+
+    #[test]
+    fn last_multiplier_clears_on_plain_disabled_and_failed_presents_then_recovers() {
+        for (enabled, code, result, frames) in [
+            (true, SUCCESS, 0, 1),
+            (true, SUCCESS, 0, 0),
+            (true, -1, 0, 2),
+            (true, SUCCESS, -1, 2),
+            (false, SUCCESS, 0, 2),
+        ] {
+            let shown = AtomicU32::new(0);
+            let generated = AtomicU64::new(0);
+            let first = PresentStatus { frames_presented: 2, ..Default::default() };
+            assert!(record_present(&shown, &generated, true, SUCCESS, &first));
+            assert_eq!(shown.load(Relaxed), 2);
+            assert_eq!(generated.load(Relaxed), 1);
+            let next = PresentStatus { frames_presented: frames, frame_gen_result: result, ..Default::default() };
+            assert!(!record_present(&shown, &generated, enabled, code, &next));
+            assert_eq!(shown.load(Relaxed), 0);
+            assert_eq!(generated.load(Relaxed), 1);
+            let resumed = PresentStatus { frames_presented: 4, ..Default::default() };
+            assert!(!record_present(&shown, &generated, true, SUCCESS, &resumed));
+            assert_eq!(shown.load(Relaxed), 4);
+            assert_eq!(generated.load(Relaxed), 4);
+        }
+    }
 
     #[test]
     fn menu_switches_off_and_between_multipliers() {
