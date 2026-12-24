@@ -235,6 +235,8 @@ impl Diagnostics {
             && trimmed.starts_with("title said:")
         {
             if self.sdk == Some(SdkFailure::Thrown) && trimmed == "title said: d3d12 xdxr error:" {
+    // Only the immediately following stderr line may complete the HRESULT.
+    pending_removal: bool,
                 self.sdk = Some(SdkFailure::Xdxr);
             }
             self.fault.push(line.text.trim().to_owned());
@@ -299,6 +301,7 @@ impl Diagnostics {
             }
             match trimmed {
                 "error: the d3d12 sdk version configuration of the host exe is invalid."
+        let continuation = std::mem::replace(&mut self.pending_removal, gpu_failure);
                 | "error: the d3d12 sdk version configuration of the host exe is invalid. (0x887e0003)" => {
                     Some(StartupError::Agility)
                 }
@@ -359,6 +362,11 @@ impl Diagnostics {
             .then_some(self.archive_fault?.1)
     }
 
+        } else if continuation
+            && let Some(header) = self.fault.first()
+            && removal_continuation(header, &line.text).is_some()
+        {
+            self.fault.push(line.text.clone());
     pub(super) fn startup_error(
         &self,
         kind: Kind,
