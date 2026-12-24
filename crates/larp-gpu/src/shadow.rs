@@ -1340,10 +1340,8 @@ impl<T: Send, F: Fn(T) + Sync> WideBatch<T, F> {
             *first = Some(panic);
         }
     }
-}
 
-impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideTask for WideBatch<T, F> {
-    fn run(&self, stop_when: Option<&AtomicUsize>) -> usize {
+    fn run_impl(&self, stop_when: Option<&AtomicUsize>) -> usize {
         let total = self.items.len();
         let chunk = (total / 16).clamp(1, 4);
         let mut ran = 0;
@@ -1368,8 +1366,79 @@ impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideTask for WideBatch
         ran
     }
 
-    fn exhausted(&self) -> bool {
+    fn exhausted_impl(&self) -> bool {
         self.next.load(Ordering::Relaxed) >= self.items.len()
+    }
+}
+
+impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideTask for WideBatch<T, F> {
+    fn run(&self, stop_when: Option<&AtomicUsize>) -> usize {
+        self.run_impl(stop_when)
+    }
+
+    fn exhausted(&self) -> bool {
+        self.exhausted_impl()
+    }
+}
+
+struct ScopedHandle {
+    batch_ptr: *const (),
+    run_fn: unsafe fn(*const (), Option<&AtomicUsize>) -> usize,
+    exhausted_fn: unsafe fn(*const ()) -> bool,
+    active: AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
+    done: (Mutex<()>, std::sync::Condvar),
+}
+
+// SAFETY: `batch_ptr` points to a `Sync` `WideBatch<T, F>` kept alive on the
+// caller's stack until `ScopedGuard::drop` sets `closed = true` and observes
+// `active == 0` under `SeqCst` (synchronized with `done`). Workers never
+// dereference `batch_ptr` after seeing `closed == true`.
+unsafe impl Send for ScopedHandle {}
+unsafe impl Sync for ScopedHandle {}
+
+impl WideTask for ScopedHandle {
+    fn run(&self, stop_when: Option<&AtomicUsize>) -> usize {
+        struct ActiveGuard<'a>(&'a ScopedHandle);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1
+                    && self.0.closed.load(Ordering::SeqCst)
+                {
+                    let _g = self.0.done.0.lock().unwrap_or_else(|e| e.into_inner());
+                    self.0.done.1.notify_all();
+                }
+            }
+        }
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let _active = ActiveGuard(self);
+        if self.closed.load(Ordering::SeqCst) {
+            return 0;
+        }
+        // SAFETY: `closed` was false after incrementing `active`, so
+        // `ScopedGuard::drop` cannot return until `_active` drops.
+        unsafe { (self.run_fn)(self.batch_ptr, stop_when) }
+    }
+
+    fn exhausted(&self) -> bool {
+        struct ActiveGuard<'a>(&'a ScopedHandle);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1
+                    && self.0.closed.load(Ordering::SeqCst)
+                {
+                    let _g = self.0.done.0.lock().unwrap_or_else(|e| e.into_inner());
+                    self.0.done.1.notify_all();
+                }
+            }
+        }
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let _active = ActiveGuard(self);
+        if self.closed.load(Ordering::SeqCst) {
+            return true;
+        }
+        // SAFETY: see `ScopedHandle::run`.
+        unsafe { (self.exhausted_fn)(self.batch_ptr) }
     }
 }
 
@@ -1484,6 +1553,97 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     #[cfg(feature = "diagnostics")]
     let ran = started.elapsed();
     batch.wait_done();
+    #[cfg(feature = "diagnostics")]
+    {
+        let at = if behind { 3 } else { 0 };
+        WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
+        WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    }
+    if let Some(panic) = batch.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Runs `work` over each item in `items` on the kept worker threads and on
+/// this thread, allowing `items` and `work` to borrow from the caller's stack.
+/// Guarantees every worker has exited before returning or unwinding.
+pub(crate) fn wide_for_each_scoped<'a, T: Send + 'a, F: Fn(T) + Send + Sync + 'a>(
+    items: Vec<T>,
+    work: F,
+) {
+    let _zone = larp_tracy::zone!("refreshes spread over threads");
+    if items.len() < 2 {
+        for item in items {
+            work(item);
+        }
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    let behind = WIDE_BEHIND.with(|b| b.get());
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+
+    unsafe fn run_batch<T: Send, F: Fn(T) + Sync>(ptr: *const (), stop_when: Option<&AtomicUsize>) -> usize {
+        // SAFETY: `ScopedHandle` guarantees `ptr` remains live while active > 0.
+        let batch = unsafe { &*ptr.cast::<WideBatch<T, F>>() };
+        batch.run_impl(stop_when)
+    }
+    unsafe fn exhausted_batch<T: Send, F: Fn(T) + Sync>(ptr: *const ()) -> bool {
+        // SAFETY: `ScopedHandle` guarantees `ptr` remains live while active > 0.
+        let batch = unsafe { &*ptr.cast::<WideBatch<T, F>>() };
+        batch.exhausted_impl()
+    }
+
+    struct ScopedGuard<'b, T: Send, F: Fn(T) + Sync> {
+        batch: &'b WideBatch<T, F>,
+        handle: &'b ScopedHandle,
+    }
+    impl<T: Send, F: Fn(T) + Sync> Drop for ScopedGuard<'_, T, F> {
+        fn drop(&mut self) {
+            self.batch.wait_done();
+            self.handle.closed.store(true, Ordering::SeqCst);
+            if self.handle.active.load(Ordering::SeqCst) != 0 {
+                let mut guard = self.handle.done.0.lock().unwrap_or_else(|e| e.into_inner());
+                while self.handle.active.load(Ordering::SeqCst) != 0 {
+                    guard = self.handle.done.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+
+    let workers = workers();
+    let batch = WideBatch::new(items, work);
+    let handle = Arc::new(ScopedHandle {
+        batch_ptr: (&raw const batch).cast(),
+        run_fn: run_batch::<T, F>,
+        exhausted_fn: exhausted_batch::<T, F>,
+        active: AtomicUsize::new(0),
+        closed: std::sync::atomic::AtomicBool::new(false),
+        done: (Mutex::new(()), std::sync::Condvar::new()),
+    });
+    let guard = ScopedGuard { batch: &batch, handle: &handle };
+    let task: Arc<dyn WideTask> = handle.clone();
+    workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(task.clone());
+    workers.more.notify_all();
+
+    while batch.remaining.load(Ordering::Acquire) > 0 {
+        let next = peek_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()));
+        let Some(head) = next else {
+            break;
+        };
+        let foreign = !Arc::ptr_eq(&head, &task);
+        let _ran = head.run(foreign.then_some(&batch.remaining));
+        #[cfg(feature = "diagnostics")]
+        if foreign && _ran > 0 {
+            WIDE_POOL[6].fetch_add(_ran as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    let ran = started.elapsed();
+    drop(guard);
+    drop(task);
     #[cfg(feature = "diagnostics")]
     {
         let at = if behind { 3 } else { 0 };
@@ -4009,6 +4169,10 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 /// How often the table of title buffers was opened for a change
 /// ([`buffers_mut`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn opened() -> u64 {
+    OPENED.load(Ordering::Acquire)
+}
 
 /// An answer of [`lookup`] a thread keeps: while the table is as it was
 /// (`opened`), every ask `[address, end)` with `from <= address < until` and
@@ -6818,5 +6982,44 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn wide_for_each_scoped_borrows_stack_slices_and_mut_chunks() {
+        let input: Vec<u32> = (0..64).collect();
+        let mut output = vec![0u32; input.len()];
+        let work: Vec<(&[u32], &mut [u32])> = input
+            .chunks(4)
+            .zip(output.chunks_mut(4))
+            .collect();
+        super::wide_for_each_scoped(work, |(src, dst)| {
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d = s * 3 + 7;
+            }
+        });
+        let expected: Vec<u32> = input.iter().map(|&s| s * 3 + 7).collect();
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn wide_for_each_scoped_waits_for_all_workers_before_resuming_panic() {
+        let finished = AtomicUsize::new(0);
+        let done_slow = std::sync::atomic::AtomicBool::new(false);
+        let items: Vec<usize> = (0..16).collect();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::wide_for_each_scoped(items, |idx| {
+                if idx == 0 {
+                    panic!("scoped boom");
+                }
+                if idx == 15 {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    done_slow.store(true, Ordering::Release);
+                }
+                finished.fetch_add(1, Ordering::Relaxed);
+            });
+        }));
+        assert!(res.is_err());
+        assert!(done_slow.load(Ordering::Acquire), "must wait for slow sibling before unwinding");
+        assert_eq!(finished.load(Ordering::Relaxed), 15);
     }
 }

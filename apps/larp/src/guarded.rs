@@ -12,12 +12,16 @@
 
 use larp_hle::modules::d3d12x::shader_replace;
 
-// GUARDED: (`<hash>.<stage>`, the container, its `.views`), made by build.rs.
+// GUARDED, STRAND_SIM, and RDNA_OPT: (`<hash>.<stage>`, the container, its `.views`), made by build.rs.
 include!(concat!(env!("OUT_DIR"), "/guarded.rs"));
+
+fn built_in_all() -> Vec<(&'static str, &'static [u8], &'static str)> {
+    GUARDED.iter().chain(STRAND_SIM.iter()).chain(RDNA_OPT.iter()).copied().collect()
+}
 
 /// Opens the replacement shaders: these, and the folder's.
 pub fn open() -> anyhow::Result<()> {
-    shader_replace::built_in(GUARDED);
+    shader_replace::built_in(&built_in_all());
     shader_replace::open().map_err(anyhow::Error::msg)
 }
 
@@ -28,7 +32,11 @@ mod tests {
     #[test]
     fn every_built_in_replacement_is_usable() {
         assert_eq!(GUARDED.len(), 13);
-        assert_eq!(shader_replace::built_in(GUARDED), GUARDED.len());
+        assert_eq!(STRAND_SIM.len(), 4);
+        assert_eq!(RDNA_OPT.len(), 11);
+        let all = built_in_all();
+        assert_eq!(all.len(), 28);
+        assert_eq!(shader_replace::built_in(&all), all.len());
     }
 
     /// What only a committed triangle has (`CommittedRayT` is the ray's end without one).
