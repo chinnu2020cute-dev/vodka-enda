@@ -8493,37 +8493,39 @@ impl Host {
         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
-                Op::Upload { into, buffer, .. } => {
+                Op::Upload { into, buffer, copies, .. } => {
                     buffers.push(buffer.clone());
+                    let mask = mip_early::subresource_mask(copies.iter().map(|&(s, _)| s));
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
-                        resolved.push(ResolvedOp::Upload { op_idx, into: i });
+                        resolved.push(ResolvedOp::Upload { op_idx, into: i, mask });
                     }
                 }
-                Op::GpuUpload { into, prepared, .. } => {
+                Op::GpuUpload { into, prepared, subresource, .. } => {
                     buffers.push(prepared.raw.clone());
                     gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
-                        resolved.push(ResolvedOp::GpuUpload { op_idx, into: i });
+                        resolved.push(ResolvedOp::GpuUpload { op_idx, into: i, subresource: *subresource });
                     }
                 }
-                Op::Copy { from, into, .. } => {
+                Op::Copy { from, into, subresources, .. } => {
+                    let dst_mask = mip_early::subresource_mask(subresources.iter().map(|&(_, d)| d));
                     if let (Some(f), Some(i)) = (
                         find(&mut seen, &mut seen_idx, from),
                         find(&mut seen, &mut seen_idx, into),
                     ) {
-                        resolved.push(ResolvedOp::Copy { op_idx, from: f, into: i });
+                        resolved.push(ResolvedOp::Copy { op_idx, from: f, into: i, dst_mask });
                     }
                 }
-                Op::Shows { handle, hosted } => {
+                Op::Shows { handle, hosted, .. } => {
                     let _ = find(&mut seen, &mut seen_idx, hosted);
                     shows.push((*handle, hosted.clone()));
                 }
             }
         }
-        // Consume a complete, closed list only if all of its uploads remain
+        // Consume complete, closed lists only if all of their uploads remain
         // independent after resolution. The normal list still owns transitions.
         let mp_ad_t0 = trace.then(std::time::Instant::now);
-        let prefix = ticket.adopt(
+        let prefixes = ticket.adopt(
             &mut ops,
             &resolved,
             seen.len(),
@@ -8599,12 +8601,12 @@ impl Host {
                     };
                     for rop in wave_ops.drain(..) {
                         match rop {
-                            ResolvedOp::Upload { op_idx, into } => {
+                            ResolvedOp::Upload { op_idx, into, .. } => {
                                 if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
                                     mip_early::record(&list, &seen[into].texture, buffer, copies);
                                 }
                             }
-                            ResolvedOp::GpuUpload { op_idx, into } => {
+                            ResolvedOp::GpuUpload { op_idx, into, .. } => {
                                 if let Op::GpuUpload { prepared, subresource, .. } = &ops[op_idx] {
                                     if wave_batch && !gpu_bound {
                                         continue;
@@ -8636,7 +8638,7 @@ impl Host {
                                     }
                                 }
                             }
-                            ResolvedOp::Copy { op_idx, from: f, into: i } => {
+                            ResolvedOp::Copy { op_idx, from: f, into: i, .. } => {
                                 if let Op::Copy { subresources, .. } = &ops[op_idx] {
                                     for &(source, destination) in subresources {
                                         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -8667,7 +8669,7 @@ impl Host {
                 };
                 for rop in resolved {
                     match rop {
-                        ResolvedOp::Upload { op_idx, into } => {
+                        ResolvedOp::Upload { op_idx, into, mask } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
                                 flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
                             }
@@ -8675,9 +8677,9 @@ impl Host {
                                 wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
                                 wave_touched.push(into);
                             }
-                            wave_ops.push(ResolvedOp::Upload { op_idx, into });
+                            wave_ops.push(ResolvedOp::Upload { op_idx, into, mask });
                         }
-                        ResolvedOp::GpuUpload { op_idx, into } => {
+                        ResolvedOp::GpuUpload { op_idx, into, subresource } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
                                 flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
                             }
@@ -8685,9 +8687,9 @@ impl Host {
                                 wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
                                 wave_touched.push(into);
                             }
-                            wave_ops.push(ResolvedOp::GpuUpload { op_idx, into });
+                            wave_ops.push(ResolvedOp::GpuUpload { op_idx, into, subresource });
                         }
-                        ResolvedOp::Copy { op_idx, from, into } => {
+                        ResolvedOp::Copy { op_idx, from, into, dst_mask } => {
                             let conflict = from == into
                                 || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
                                 || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
@@ -8704,7 +8706,7 @@ impl Host {
                                     wave_touched.push(into);
                                 }
                             }
-                            wave_ops.push(ResolvedOp::Copy { op_idx, from, into });
+                            wave_ops.push(ResolvedOp::Copy { op_idx, from, into, dst_mask });
                         }
                     }
                 }
@@ -8720,15 +8722,17 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     if let Some(batch) = coalesce.as_deref_mut() {
-                        if let Some((_, first)) = &prefix {
+                        for (_, first) in &prefixes {
                             batch.push(first.cast()?);
                         }
                         batch.push(list.cast()?);
-                    } else if let Some((_, first)) = &prefix {
-                        crate::residency::execute(
-                            &self.queues[crate::queues::GRAPHICS],
-                            &[Some(first.cast()?), Some(list.cast()?)],
-                        );
+                    } else if !prefixes.is_empty() {
+                        let mut exec: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(prefixes.len() + 1);
+                        for (_, first) in &prefixes {
+                            exec.push(Some(first.cast()?));
+                        }
+                        exec.push(Some(list.cast()?));
+                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &exec);
                     } else {
                         crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     }
@@ -8769,7 +8773,7 @@ impl Host {
         } else {
             crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
         }
-        if let Some(first) = prefix {
+        for first in prefixes {
             keep_small(number, first, Vec::new());
         }
         keep_small(number, (lease, list), Vec::new());
