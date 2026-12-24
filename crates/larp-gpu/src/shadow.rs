@@ -2186,10 +2186,9 @@ pub(crate) fn let_go_idle() {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        // With no window there is nothing to ask the system for, but the
+        // registered buffers' weak entries below are still pruned.
+        let idle_ms = if map.is_empty() { 0 } else { crate::host::ram_idle_ms(crate::host::available_physical_ram()) };
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
