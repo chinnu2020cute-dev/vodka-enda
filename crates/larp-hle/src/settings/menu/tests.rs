@@ -50,7 +50,7 @@ fn an_open_request_opens_the_menu_without_pressing_the_held_accept() {
         menu: Menu::default(),
         manager: None,
         live: false,
-        applied: false,
+        applied: None,
     };
     let now = Instant::now();
     // The pause row's Accept is down when it asks.
