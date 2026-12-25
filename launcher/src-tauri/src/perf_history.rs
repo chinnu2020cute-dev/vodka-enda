@@ -821,6 +821,18 @@ fn hide_home(value: &str, homes: &[String]) -> String {
     text
 }
 
+fn safe_env_value(value: &str, homes: &[String]) -> String {
+    let hidden = hide_home(value, homes);
+    if hidden
+        .chars()
+        .any(|character| matches!(character, '/' | '\\'))
+    {
+        "<path omitted>".to_owned()
+    } else {
+        hidden
+    }
+}
+
 /// The `LARP_*` variables the user set, from the launcher's environment and the
 /// custom variables, with values shortened and the home directory hidden. No other
 /// variable is ever stored.
@@ -842,7 +854,7 @@ fn user_env(
         .take(MAX_ENV_ENTRIES)
         .map(|(key, value)| Entry {
             key,
-            value: hide_home(&value, homes)
+            value: safe_env_value(&value, homes)
                 .chars()
                 .take(MAX_ENV_VALUE_CHARS)
                 .collect(),
@@ -2006,7 +2018,7 @@ fn readme() -> serde_json::Value {
             "crashed": "The game exited with an error code or the launcher lost track of it. Kept even when short.",
             "interrupted": "The launcher closed or died while the game ran; the session was recovered from the frame times file later. Its duration and end settings are approximate."
         },
-        "privacy": "Stored on this computer only and exported only when you choose. Environment variables are limited to LARP_* ones, values are cut to 200 characters and the home folder is replaced by ~. Mods are names without paths. No account names, file paths or custom variables are recorded.",
+        "privacy": "Stored on this computer only and exported only when you choose. User-defined LARP_* variables are recorded; other custom variables and the launcher's LARP_FRAMETIMES and LARP_SETTINGS_FILE are omitted. Values are cut to 200 characters; values containing path separators are replaced by <path omitted>, and an exact home-folder value is replaced by ~. Mods are names without paths. Review LARP_* values before sharing exports.",
         "fields": docs(FIELD_DOCS),
         "csvColumns": docs(CSV_DOCS),
         "relatedFiles": "The CSV exports have a header row and data rows only. 'changes-csv' has one row per setting change: runId, startedAt, atSeconds, key, from, to."
@@ -2825,17 +2837,31 @@ mod tests {
             "LARP_OTHER".to_owned(),
             "D:/Users/Bob/stuff and C:/Users/Alice/z".to_owned(),
         );
+        custom.insert("LARP_PATH".to_owned(), "D:/private/file.txt".to_owned());
         let env = user_env(process.into_iter(), &custom, &homes);
         let keys: Vec<&str> = env.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(
             keys,
-            vec!["LARP_DUMP", "LARP_LONG", "LARP_OTHER", "LARP_REFLEX"]
+            vec![
+                "LARP_DUMP",
+                "LARP_LONG",
+                "LARP_OTHER",
+                "LARP_PATH",
+                "LARP_REFLEX"
+            ]
         );
-        assert_eq!(env[0].value, "~\\Docs\\a b.txt");
+        assert_eq!(env[0].value, "<path omitted>");
         assert_eq!(env[1].value.len(), MAX_ENV_VALUE_CHARS);
-        assert_eq!(env[2].value, "~/stuff and ~/z");
+        assert_eq!(env[2].value, "<path omitted>");
+        assert_eq!(env[3].value, "<path omitted>");
+        assert_eq!(env[4].value, "1");
         let text = serde_json::to_string(&env).unwrap();
-        assert!(!text.contains("Alice") && !text.contains("hunter2") && !text.contains("Bob"));
+        assert!(
+            !text.contains("Alice")
+                && !text.contains("hunter2")
+                && !text.contains("Bob")
+                && !text.contains("D:/private/file.txt")
+        );
         assert_eq!(
             hide_home("/home/anna/x --mods=/home/anna", &[]),
             "~/x --mods=~"
