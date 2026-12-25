@@ -211,6 +211,8 @@ const VRAM_RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_SHARE",
     "LARP_ALIAS_POOL_DUMP",
     "LARP_ALIAS_DIRECT",
+    "LARP_TWIN_PAGES",
+    "LARP_TWIN_PAGES_BACK",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

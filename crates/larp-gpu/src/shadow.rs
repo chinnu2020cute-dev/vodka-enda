@@ -2696,9 +2696,9 @@ impl Shadow {
                 crate::poolheap::Where::Placed(heap, offset) => host()?
                     .owned_title_buffer(size, Some((heap, *offset)))
                     .filter(|buffer| crate::poolheap::hold(buffer, heap)),
-                crate::poolheap::Where::Tiled(heap, tiles) => host()?
+                crate::poolheap::Where::Tiled(heaps, tiles) => host()?
                     .owned_title_buffer_reserved(size)
-                    .filter(|buffer| crate::poolheap::map(buffer, heap, tiles)),
+                    .filter(|buffer| crate::poolheap::map(buffer, heaps, tiles)),
             };
             if buffer.is_none() {
                 crate::poolheap::refused();

@@ -130,6 +130,9 @@ fn geometry_heap_size(chunk: u64, tight: bool) -> u64 {
     chunk * if tight { 4 } else { 8 }
 }
 
+/// Size of each dedicated non-RT/DS texture tile heap (`Kind::CardTextureTiles`).
+pub(crate) const TEXTURE_TILE_HEAP_BYTES: u64 = 16 << 20;
+
 /// Where a buffer's memory is and how it is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -153,12 +156,16 @@ pub(crate) enum Kind {
     /// own, so the chunks the pieces hold for a while never keep the frame's
     /// buffer heaps from emptying (vodka v0.8.1). Chosen by [`tiles`] only.
     CardGeometryTiles = 5,
+    /// The card's memory for [`Tiles`] of reserved non-RT/DS textures
+    /// (`Class::DepthTwins` in `crate::sparse`), using
+    /// `D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES`.
+    CardTextureTiles = 6,
 }
 
 /// How many [`Kind`]s there are.
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 /// The kinds whose heaps are in the card's own memory.
-const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles];
+const CARD_KINDS: [Kind; 4] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles, Kind::CardTextureTiles];
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -201,6 +208,7 @@ fn heap_size_of_with(kind: Kind, automatic: impl FnOnce() -> u64, geometry: impl
             let (chunk, tight) = geometry();
             geometry_heap_size(chunk, tight)
         }
+        Kind::CardTextureTiles => TEXTURE_TILE_HEAP_BYTES,
         _ => automatic(),
     }
 }
@@ -826,7 +834,7 @@ fn grow_sized(
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles => {
+            Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles | Kind::CardTextureTiles => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -839,7 +847,11 @@ fn grow_sized(
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: if kind == Kind::CardTextureTiles {
+            D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
+        } else {
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS
+        },
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
@@ -886,7 +898,12 @@ fn grow_sized(
             }
         }
     }
-    crate::made::at("heap of placed buffers", size);
+    let (made_label, heap_name) = if kind == Kind::CardTextureTiles {
+        ("heap of texture tiles", "a heap of texture tiles")
+    } else {
+        ("heap of placed buffers", "a heap of placed buffers")
+    };
+    crate::made::at(made_label, size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency_priority::set_heap(
         device,
@@ -897,7 +914,7 @@ fn grow_sized(
             crate::residency_priority::Priority::Low
         },
     );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
+    crate::host::name(&heap, || heap_name.into());
     let mut free = BTreeMap::new();
     if size > len {
         free.insert(len, size - len);
@@ -1223,10 +1240,11 @@ mod tests {
 
     #[test]
     fn fixed_chunks_have_small_card_heaps_of_their_own() {
-        assert!(Kind::CardTilesFixed.on_card() && Kind::Card.on_card() && Kind::CardGeometryTiles.on_card());
+        assert!(Kind::CardTilesFixed.on_card() && Kind::Card.on_card() && Kind::CardGeometryTiles.on_card() && Kind::CardTextureTiles.on_card());
         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
-        assert_eq!(Kind::CardGeometryTiles as usize, KINDS - 1);
+        assert_eq!(Kind::CardTextureTiles as usize, KINDS - 1);
+        assert_eq!(heap_size_of(Kind::CardTextureTiles), TEXTURE_TILE_HEAP_BYTES);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), fixed_tile_heap_size());
         assert_eq!(heap_size_of(Kind::Card), heap_size());
         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)

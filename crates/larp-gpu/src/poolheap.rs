@@ -87,8 +87,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
-    D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
-    D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_SKIP, D3D12_TILE_RANGE_FLAGS,
+    D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3,
+    ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -113,16 +114,16 @@ struct Place {
     heap: usize,
     offset: u64,
     desc: D3D12_RESOURCE_DESC,
-    /// In a layout of tiles: the heap tile of each of its tiles.
-    tiles: Option<Arc<[u32]>>,
+    /// In a layout of tiles: `(heap_idx, local_tile)` for each of its tiles.
+    tiles: Option<Arc<[(u16, u32)]>>,
 }
 
 /// Where a host copy goes ([`texture`], [`buffer_where`]): placed in a heap at an
-/// offset, or reserved with its tiles mapped to the heap's tiles named
+/// offset, or reserved with its tiles mapped to the heaps' tiles named
 /// ([`map`]) (larpcity/larp#5693).
 pub(crate) enum Where {
     Placed(ID3D12Heap, u64),
-    Tiled(ID3D12Heap, Arc<[u32]>),
+    Tiled(Arc<[ID3D12Heap]>, Arc<[(u16, u32)]>),
 }
 
 /// A reservation's layout.
@@ -131,7 +132,7 @@ struct Layout {
     /// Which placement of the pool it is of
     /// (`crate::regions::pool_placements`).
     placement: u64,
-    heaps: Vec<ID3D12Heap>,
+    heaps: Arc<[ID3D12Heap]>,
     places: HashMap<usize, Place>,
 }
 
@@ -221,15 +222,14 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
-/// `resource`, placed in `heap`, holds it until the host destroys it.
-/// `false` where it cannot be made to (said once): the caller lets the
-/// resource go and makes the copy on its own.
-pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+/// `resource`, placed in `heap`, holds it at private-data slot `slot` until
+/// the host destroys it. `false` where it cannot be made to (said once).
+fn hold_slot(resource: &ID3D12Resource, heap: &ID3D12Heap, slot: u32) -> bool {
+    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9} + slot
+    let key = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9u128.wrapping_add(u128::from(slot)));
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&key, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -237,6 +237,13 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
             false
         }
     }
+}
+
+/// `resource`, placed in `heap`, holds it until the host destroys it.
+/// `false` where it cannot be made to (said once): the caller lets the
+/// resource go and makes the copy on its own.
+pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+    hold_slot(resource, heap, 0)
 }
 
 /// The description of a host buffer of `size` bytes, as
@@ -302,10 +309,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    let heap = layout.heaps[place.heap].clone();
     Some(match &place.tiles {
-        Some(tiles) => Where::Tiled(heap, tiles.clone()),
-        None => Where::Placed(heap, place.offset),
+        Some(tiles) => Where::Tiled(layout.heaps.clone(), tiles.clone()),
+        None => Where::Placed(layout.heaps[place.heap].clone(), place.offset),
     })
 }
 
@@ -329,19 +335,30 @@ pub(crate) fn reserved_desc(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
 }
 
 /// Mappings to send ahead of the next submission's lists ([`send`]): each
-/// resource, its heap, the heap's tile ranges (first, count) its tiles go
-/// to in order, and its tiles.
+/// resource, its heap, the tile count covered, and coalesced heap ranges
+/// (`flags` is `Some` with `D3D12_TILE_RANGE_FLAG_SKIP` entries when a
+/// reserved resource spans multiple alias-pool heaps).
 struct Mapping {
     resource: ID3D12Resource,
     heap: ID3D12Heap,
-    ranges: Vec<(u32, u32)>,
     tiles: u32,
+    starts: Vec<u32>,
+    counts: Vec<u32>,
+    flags: Option<Vec<D3D12_TILE_RANGE_FLAGS>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Mapping {}
 
 static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
 static MAPPINGS_DUE: AtomicBool = AtomicBool::new(false);
+
+struct HeapBatch {
+    heap_idx: u16,
+    has_skips: bool,
+    starts: Vec<u32>,
+    counts: Vec<u32>,
+    flags: Vec<D3D12_TILE_RANGE_FLAGS>,
+}
 
 /// The heap tiles `tiles` names, as ranges of tiles next to each other.
 fn ranges(tiles: &[u32]) -> Vec<(u32, u32)> {
@@ -355,23 +372,95 @@ fn ranges(tiles: &[u32]) -> Vec<(u32, u32)> {
     out
 }
 
-/// Reserved `resource` ([`Where::Tiled`]) gets its tiles mapped to `heap`'s
-/// tiles `tiles` names, on the graphics queue ahead of the next
-/// submission's lists ([`send`]), and holds the heap ([`hold`]). `false`
-/// where it has more tiles than laid out, or cannot hold the heap: the
-/// caller lets it go and makes the copy on its own.
-pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -> bool {
+/// Groups `(heap_idx, local_tile)` entries into one `UpdateTileMappings` batch
+/// per distinct heap, using the no-flags contiguous-run fast path when a
+/// resource lives in a single heap and `D3D12_TILE_RANGE_FLAG_SKIP` ranges
+/// when it spans multiple heaps.
+fn heap_mapping_batches(tiles: &[(u16, u32)]) -> Vec<HeapBatch> {
+    let mut heap_ids: Vec<u16> = tiles.iter().map(|&(h, _)| h).collect();
+    heap_ids.sort_unstable();
+    heap_ids.dedup();
+    if heap_ids.len() == 1 {
+        let local: Vec<u32> = tiles.iter().map(|&(_, t)| t).collect();
+        let (starts, counts): (Vec<u32>, Vec<u32>) = ranges(&local).into_iter().unzip();
+        return vec![HeapBatch {
+            heap_idx: heap_ids[0],
+            has_skips: false,
+            starts,
+            counts,
+            flags: Vec::new(),
+        }];
+    }
+    heap_ids
+        .into_iter()
+        .map(|h| {
+            let mut starts: Vec<u32> = Vec::new();
+            let mut counts: Vec<u32> = Vec::new();
+            let mut flags: Vec<D3D12_TILE_RANGE_FLAGS> = Vec::new();
+            for &(th, local) in tiles {
+                if th == h {
+                    if let (Some(&first), Some(count), Some(&flag)) = (starts.last(), counts.last_mut(), flags.last())
+                        && flag == D3D12_TILE_RANGE_FLAG_NONE
+                        && first + *count == local
+                    {
+                        *count += 1;
+                    } else {
+                        starts.push(local);
+                        counts.push(1);
+                        flags.push(D3D12_TILE_RANGE_FLAG_NONE);
+                    }
+                } else if let (Some(count), Some(&flag)) = (counts.last_mut(), flags.last())
+                    && flag == D3D12_TILE_RANGE_FLAG_SKIP
+                {
+                    *count += 1;
+                } else {
+                    starts.push(0);
+                    counts.push(1);
+                    flags.push(D3D12_TILE_RANGE_FLAG_SKIP);
+                }
+            }
+            HeapBatch { heap_idx: h, has_skips: true, starts, counts, flags }
+        })
+        .collect()
+}
+
+/// Reserved `resource` ([`Where::Tiled`]) gets its tiles mapped to `heaps` as
+/// `(heap_idx, local_tile)` entries name, on the graphics queue ahead of the
+/// next submission's lists ([`send`]), and holds every heap it maps
+/// ([`hold_slot`]). `false` where it has more tiles than laid out, references
+/// an out-of-range heap, or cannot hold a heap: the caller lets it go and
+/// makes the copy on its own.
+pub(crate) fn map(resource: &ID3D12Resource, heaps: &[ID3D12Heap], tiles: &[(u16, u32)]) -> bool {
     let Some(host) = crate::host::host() else { return false };
     let mut count = 0u32;
     // SAFETY: a plain query on a live reserved resource; only the count is
     // asked for.
     unsafe { host.device.GetResourceTiling(resource, Some(&mut count), None, None, None, 0, std::ptr::null_mut()) };
-    if count == 0 || count as usize > tiles.len() || !hold(resource, heap) {
+    if count == 0 || count as usize > tiles.len() {
         COUNT[MORE_TILES].fetch_add(1, Relaxed);
         return false;
     }
-    let mapping = Mapping { resource: resource.clone(), heap: heap.clone(), ranges: ranges(&tiles[..count as usize]), tiles: count };
-    MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()).push(mapping);
+    let batches = heap_mapping_batches(&tiles[..count as usize]);
+    let mut pending: Vec<Mapping> = Vec::with_capacity(batches.len());
+    for (slot, batch) in batches.into_iter().enumerate() {
+        let Some(heap) = heaps.get(usize::from(batch.heap_idx)) else {
+            COUNT[MORE_TILES].fetch_add(1, Relaxed);
+            return false;
+        };
+        if !hold_slot(resource, heap, slot as u32) {
+            COUNT[MORE_TILES].fetch_add(1, Relaxed);
+            return false;
+        }
+        pending.push(Mapping {
+            resource: resource.clone(),
+            heap: heap.clone(),
+            tiles: count,
+            starts: batch.starts,
+            counts: batch.counts,
+            flags: batch.has_skips.then_some(batch.flags),
+        });
+    }
+    MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()).extend(pending);
     MAPPINGS_DUE.store(true, Release);
     true
 }
@@ -393,8 +482,6 @@ pub(crate) fn send(host: &crate::host::Host) {
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
             let size = [D3D12_TILE_REGION_SIZE { NumTiles: m.tiles, UseBox: false.into(), ..Default::default() }];
-            let starts: Vec<u32> = m.ranges.iter().map(|r| r.0).collect();
-            let counts: Vec<u32> = m.ranges.iter().map(|r| r.1).collect();
             // SAFETY: our queue, a live reserved resource and heap; one
             // region of every tile of the resource, from its first, in the
             // resource's tile order; ranges as many as their arrays, inside
@@ -406,10 +493,10 @@ pub(crate) fn send(host: &crate::host::Host) {
                     Some(first.as_ptr()),
                     Some(size.as_ptr()),
                     &m.heap,
-                    starts.len() as u32,
-                    None,
-                    Some(starts.as_ptr()),
-                    Some(counts.as_ptr()),
+                    m.starts.len() as u32,
+                    m.flags.as_ref().map(|f| f.as_ptr()),
+                    Some(m.starts.as_ptr()),
+                    Some(m.counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
             }
@@ -793,12 +880,14 @@ fn try_layout(
         Vec::new()
     };
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
+    let mut tile_maps: Vec<Option<Arc<[(u16, u32)]>>> = vec![None; ones.len()];
     let (offsets, heap_of, placed, heap_kinds) = if tiled {
         // Tiles (module comment, "Tiled"): what cannot be reserved (depth
         // and stencil, which the host refuses in tiles; a 3D texture under
-        // the third tier) is placed whole in the same heap
-        // (larpcity/larp#5693).
+        // the third tier) is placed whole in the same heap family, and the
+        // flat tile range is split into `<= LARP_ALIAS_HEAP_MAX_MB` heaps
+        // without straddling any whole placed member so WDDM never spills a
+        // monolithic multi-GiB heap under VRAM fragmentation.
         let whole: Vec<bool> = ones
             .iter()
             .map(|o| {
@@ -807,14 +896,49 @@ fn try_layout(
             })
             .collect();
         let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.alignment)).collect();
-        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
-        let mut placed: Vec<(u64, u64, usize)> =
-            (0..ones.len()).filter(|&i| whole[i]).map(|i| (offsets[i], offsets[i] + ones[i].size, i)).collect();
-        for (i, map) in maps.into_iter().enumerate() {
-            tile_maps[i] = map.map(Into::into);
+        let (mut offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+        let max_heap_bytes = alias_heap_max_bytes();
+        let whole_ranges: Vec<(u64, u64)> = (0..ones.len())
+            .filter(|&i| whole[i])
+            .map(|i| (offsets[i] / PAGE as u64, (offsets[i] + ones[i].size).div_ceil(PAGE as u64)))
+            .collect();
+        let align_tiles = (0..ones.len())
+            .filter(|&i| whole[i])
+            .map(|i| ones[i].alignment / PAGE as u64)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let chunks = split_tile_heaps(top, &whole_ranges, align_tiles, max_heap_bytes);
+        if chunks.len() > u16::MAX as usize {
+            return Err(Why::NoHeap);
         }
-        placed.push((0, top * PAGE as u64, usize::MAX));
-        (offsets, vec![0; ones.len()], vec![placed], vec![0])
+        let mut heap_of = vec![0usize; ones.len()];
+        let mut placed_heaps: Vec<Vec<(u64, u64, usize)>> = chunks
+            .iter()
+            .map(|&(s, e)| vec![(0, (e - s) * PAGE as u64, usize::MAX)])
+            .collect();
+        for i in (0..ones.len()).filter(|&i| whole[i]) {
+            let h = chunks.partition_point(|&(_, end)| end <= offsets[i] / PAGE as u64);
+            let local_off = offsets[i] - chunks[h].0 * PAGE as u64;
+            heap_of[i] = h;
+            offsets[i] = local_off;
+            placed_heaps[h].push((local_off, local_off + ones[i].size, i));
+        }
+        for (i, map) in maps.into_iter().enumerate() {
+            tile_maps[i] = map.map(|m| {
+                let translated: Vec<(u16, u32)> = m
+                    .into_iter()
+                    .map(|t| {
+                        let tg = u64::from(t);
+                        let h = chunks.partition_point(|&(_, end)| end <= tg);
+                        (h as u16, (tg - chunks[h].0) as u32)
+                    })
+                    .collect();
+                translated.into()
+            });
+        }
+        let heap_kinds = vec![0; chunks.len()];
+        (offsets, heap_of, placed_heaps, heap_kinds)
     } else {
         let items: Vec<PlacedItem> = ones
             .iter()
@@ -934,7 +1058,55 @@ fn try_layout(
         .enumerate()
         .map(|(i, (o, tiles))| (o.address, Place { heap: heap_of[i], offset: offsets[i], desc: o.desc, tiles }))
         .collect();
-    Ok(Layout { range, placement, heaps, places })
+    Ok(Layout { range, placement, heaps: heaps.into(), places })
+}
+
+/// Splits a tiled alias pool's flat tile range `[0, top)` into contiguous
+/// heap chunks capped at `max_heap_bytes` (`LARP_ALIAS_HEAP_MAX_MB`; `0`
+/// keeps one heap), never splitting any `whole` placed member
+/// `[start_tile, end_tile)` and aligning chunk starts to `align_tiles` so
+/// local byte offsets keep their D3D12 placement alignment.
+fn split_tile_heaps(top: u64, wholes: &[(u64, u64)], align_tiles: u64, max_heap_bytes: u64) -> Vec<(u64, u64)> {
+    if top == 0 {
+        return vec![(0, 1)];
+    }
+    if max_heap_bytes == 0 {
+        return vec![(0, top)];
+    }
+    let align = align_tiles.max(1);
+    let max_tiles = (max_heap_bytes / PAGE as u64).max(align);
+    if top <= max_tiles {
+        return vec![(0, top)];
+    }
+    let mut out = Vec::new();
+    let mut cur = 0u64;
+    while cur < top {
+        let mut end = (cur + max_tiles).min(top);
+        if end < top {
+            end = (end / align) * align;
+            if end <= cur {
+                end = (cur + align).min(top);
+            }
+        }
+        while let Some(&(ws, we)) = wholes.iter().find(|&&(ws, we)| ws < end && end < we) {
+            let pulled = (ws / align) * align;
+            if pulled <= cur {
+                end = we.next_multiple_of(align).min(top);
+                while let Some(&(_, we2)) = wholes.iter().find(|&&(ws2, we2)| ws2 < end && end < we2) {
+                    let next = we2.next_multiple_of(align).min(top);
+                    if next <= end {
+                        break;
+                    }
+                    end = next;
+                }
+                break;
+            }
+            end = pulled;
+        }
+        out.push((cur, end));
+        cur = end;
+    }
+    out
 }
 
 /// The layout of a heap of tiles for members of `sizes` (bytes, alignment),
@@ -1077,15 +1249,15 @@ fn parse_heap_max_bytes(raw: Option<&str>) -> u64 {
     }
 }
 
-/// Upper bound on each placed alias-pool heap's aligned size
-/// (`LARP_ALIAS_HEAP_MAX_MB`: default `512`; `0` disables splitting).
+/// Upper bound on each alias-pool heap's aligned size (both placed and tiled;
+/// `LARP_ALIAS_HEAP_MAX_MB`: default `512`; `0` disables splitting).
 fn alias_heap_max_bytes() -> u64 {
     static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
         let bytes = parse_heap_max_bytes(std::env::var("LARP_ALIAS_HEAP_MAX_MB").ok().as_deref());
         tracing::info!(
             max_mb = bytes >> 20,
-            "alias pool: max placed heap size (LARP_ALIAS_HEAP_MAX_MB; 0 disables splitting)"
+            "alias pool: max heap size (LARP_ALIAS_HEAP_MAX_MB; 0 disables splitting)"
         );
         bytes
     })
@@ -1322,8 +1494,8 @@ fn parse_alias_tiled_amd(value: Option<&str>) -> Option<bool> {
     }
 }
 
-fn alias_tiled_amd_for(asked: Option<bool>) -> bool {
-    asked.unwrap_or(true)
+fn alias_tiled_amd_for(asked: Option<bool>, rayregen_asked: bool, tight_budget: bool) -> bool {
+    asked.unwrap_or(!rayregen_asked || tight_budget)
 }
 
 fn alias_tiled_allowed(
@@ -1339,18 +1511,27 @@ fn alias_tiled_allowed(
 
 /// Whether 64 KiB reserved/tiled alias-pool layout is allowed on native Windows
 /// AMD GPUs (`LARP_ALIAS_TILED_AMD`: default ON on RDNA 2/3/4 with disjoint
-/// buffer/texture tile namespaces; `0` forces placed; `1` forces on).
+/// buffer/texture tile namespaces, except when FSR Ray Regeneration is requested
+/// on > 10 GiB cards; `0` forces placed; `1` forces tiled).
 fn alias_tiled_amd() -> bool {
     static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     let asked = *ENV.get_or_init(|| {
         parse_alias_tiled_amd(std::env::var("LARP_ALIAS_TILED_AMD").ok().as_deref())
     });
-    let on = alias_tiled_amd_for(asked);
+    let rayregen_asked = crate::rayregen::asked();
+    let tight_budget = crate::cardmem::tight_budget()
+        || crate::host::host().is_some_and(|h| {
+            let mem = h.adapter_memory();
+            mem != 0 && mem <= (10 << 30)
+        });
+    let on = alias_tiled_amd_for(asked, rayregen_asked, tight_budget);
     LOGGED.get_or_init(|| {
         tracing::info!(
             on,
             auto = asked.is_none(),
+            rayregen_asked,
+            tight_budget,
             "alias pool: AMD tiled layout setting (LARP_ALIAS_TILED_AMD)"
         );
     });
@@ -2043,23 +2224,127 @@ mod split_heap_tests {
             assert_eq!(parse_alias_tiled_amd(off), Some(false), "{off:?}");
         }
 
-        // Default: ON for all native Windows AMD GPUs (RDNA 2/3/4); =0 forces placed.
-        assert!(alias_tiled_amd_for(None));
-        assert!(!alias_tiled_amd_for(Some(false)));
-        assert!(alias_tiled_amd_for(Some(true)));
+        // Default: ON for native Windows AMD GPUs without Ray Regeneration (or on tight <= 10 GiB cards);
+        // disabled by default when Ray Regeneration is requested on >= 10 GiB cards; explicit overrides win.
+        assert!(alias_tiled_amd_for(None, false, false));
+        assert!(alias_tiled_amd_for(None, false, true));
+        assert!(!alias_tiled_amd_for(None, true, false));
+        assert!(alias_tiled_amd_for(None, true, true));
+        assert!(!alias_tiled_amd_for(Some(false), false, true));
+        assert!(alias_tiled_amd_for(Some(true), true, false));
 
         // Native Windows AMD defaults to tiled when Tier 2+ and one_heap; =0 reverts.
-        assert!(alias_tiled_allowed(true, alias_tiled_amd_for(None), true, t2, true, false));
-        assert!(alias_tiled_allowed(true, alias_tiled_amd_for(None), true, t4, true, false));
-        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(Some(false)), true, t4, true, false));
-        assert!(alias_tiled_allowed(true, alias_tiled_amd_for(Some(true)), true, t4, true, false));
+        assert!(alias_tiled_allowed(true, alias_tiled_amd_for(None, false, false), true, t2, true, false));
+        assert!(alias_tiled_allowed(true, alias_tiled_amd_for(None, false, false), true, t4, true, false));
+        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(None, true, false), true, t4, true, false));
+        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(Some(false), false, false), true, t4, true, false));
+        assert!(alias_tiled_allowed(true, alias_tiled_amd_for(Some(true), true, false), true, t4, true, false));
         // Existing guards still apply.
-        assert!(!alias_tiled_allowed(false, alias_tiled_amd_for(None), true, t4, true, false));
-        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(None), false, t4, true, false));
-        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(None), true, t1, true, false));
-        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(None), true, t4, true, true));
+        assert!(!alias_tiled_allowed(false, alias_tiled_amd_for(None, false, false), true, t4, true, false));
+        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(None, false, false), false, t4, true, false));
+        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(None, false, false), true, t1, true, false));
+        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(None, false, false), true, t4, true, true));
         // Non-AMD unchanged.
         assert!(alias_tiled_allowed(true, false, true, t2, false, false));
         assert!(!alias_tiled_allowed(true, false, true, t2, false, true));
+    }
+
+    #[test]
+    fn split_tile_heaps_caps_chunks_and_never_splits_whole_members() {
+        let mib = 1u64 << 20;
+        let max_bytes = 512 * mib;
+        let top_1780 = 1780 * 16; // 1780 MiB in 64 KiB tiles
+
+        // max=0 keeps a single heap.
+        assert_eq!(split_tile_heaps(top_1780, &[], 1, 0), vec![(0, top_1780)]);
+        assert_eq!(split_tile_heaps(0, &[], 1, max_bytes), vec![(0, 1)]);
+
+        // 1780 MiB splits cleanly into 4 heaps <= 512 MiB.
+        let chunks = split_tile_heaps(top_1780, &[], 1, max_bytes);
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks.first().unwrap().0, 0);
+        assert_eq!(chunks.last().unwrap().1, top_1780);
+        for w in chunks.windows(2) {
+            assert_eq!(w[0].1, w[1].0);
+        }
+        for &(s, e) in &chunks {
+            assert!((e - s) * PAGE as u64 <= max_bytes);
+        }
+
+        // Straddling whole member pulls the boundary back and keeps 4 MiB (64-tile) alignment.
+        let align_4mb = 64u64;
+        let wholes = vec![(8100, 8300), (16000, 17000)];
+        let aligned = split_tile_heaps(top_1780, &wholes, align_4mb, max_bytes);
+        assert_eq!(aligned.first().unwrap().0, 0);
+        assert_eq!(aligned.last().unwrap().1, top_1780);
+        for &(s, e) in &aligned {
+            assert_eq!(s % align_4mb, 0, "chunk start {s} not aligned to {align_4mb}");
+            assert!(e == top_1780 || e % align_4mb == 0, "chunk end {e} not aligned to {align_4mb}");
+            for &(ws, we) in &wholes {
+                assert!(!(ws < e && e < we), "boundary {e} splits whole member [{ws}, {we})");
+            }
+        }
+
+        // Oversized single whole member starting at 0 extends past cap instead of looping.
+        let big = split_tile_heaps(20_000, &[(0, 10_000)], align_4mb, max_bytes);
+        assert_eq!(big[0], (0, 10_048));
+        assert_eq!(big[1], (10_048, 18_240));
+        assert_eq!(big[2], (18_240, 20_000));
+
+        // Overlapping whole members straddling a split boundary stay whole inside one heap.
+        let overlap_wholes = vec![(8000, 8250), (8150, 8400)];
+        let overlap = split_tile_heaps(top_1780, &overlap_wholes, align_4mb, max_bytes);
+        assert_eq!(overlap.first().unwrap().0, 0);
+        assert_eq!(overlap.last().unwrap().1, top_1780);
+        for &(s, e) in &overlap {
+            assert_eq!(s % align_4mb, 0);
+            assert!(e == top_1780 || e % align_4mb == 0);
+            for &(ws, we) in &overlap_wholes {
+                assert!(!(ws < e && e < we), "boundary {e} splits overlapping whole [{ws}, {we})");
+            }
+        }
+
+        // max_heap_bytes not divisible by align_tiles * PAGE still produces aligned chunks within cap.
+        let non_mult = split_tile_heaps(top_1780, &[], align_4mb, 513 * mib);
+        assert_eq!(non_mult.first().unwrap().0, 0);
+        assert_eq!(non_mult.last().unwrap().1, top_1780);
+        for &(s, e) in &non_mult {
+            assert_eq!(s % align_4mb, 0);
+            assert!(e == top_1780 || e % align_4mb == 0);
+            assert!((e - s) * PAGE as u64 <= 513 * mib);
+        }
+    }
+
+    #[test]
+    fn heap_mapping_batches_uses_fast_path_for_single_heap_and_skip_ranges_for_multi_heap() {
+        // Single-heap fast path: no SKIP flags, contiguous runs coalesced.
+        let single = heap_mapping_batches(&[(2, 10), (2, 11), (2, 12), (2, 20), (2, 21)]);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].heap_idx, 2);
+        assert!(!single[0].has_skips);
+        assert!(single[0].flags.is_empty());
+        assert_eq!(single[0].starts, vec![10, 20]);
+        assert_eq!(single[0].counts, vec![3, 2]);
+
+        // Multi-heap path: per-heap SKIP ranges summing to total tile count.
+        let tiles = vec![(0, 5), (0, 6), (1, 0), (1, 1), (0, 7)];
+        let multi = heap_mapping_batches(&tiles);
+        assert_eq!(multi.len(), 2);
+
+        let b0 = &multi[0];
+        assert_eq!(b0.heap_idx, 0);
+        assert!(b0.has_skips);
+        assert_eq!(b0.starts, vec![5, 0, 7]);
+        assert_eq!(b0.counts, vec![2, 2, 1]);
+        assert_eq!(b0.flags, vec![D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_SKIP, D3D12_TILE_RANGE_FLAG_NONE]);
+        assert_eq!(b0.counts.iter().sum::<u32>() as usize, tiles.len());
+
+        let b1 = &multi[1];
+        assert_eq!(b1.heap_idx, 1);
+        assert!(b1.has_skips);
+        assert_eq!(b1.starts, vec![0, 0, 0]);
+        assert_eq!(b1.counts, vec![2, 2, 1]);
+        assert_eq!(b1.flags, vec![D3D12_TILE_RANGE_FLAG_SKIP, D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_SKIP]);
+        assert_eq!(b1.counts.iter().sum::<u32>() as usize, tiles.len());
     }
 }

@@ -3640,12 +3640,18 @@ fn make_inner(
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
             let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+                .and_then(|twin| {
+                    let view = twin_uav(twin, desc.as_ref())?;
+                    crate::resource::touch_twin_colour(resource);
+                    Some((twin, view))
+                })
                 // A view of the depth plane of a texture with a stencil
                 // plane: of that plane's own twin.
                 .or_else(|| {
                     let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
+                    let view = twin_uav(twin, desc.as_ref())?;
+                    crate::resource::touch_twin_plane(resource);
+                    Some((twin, view))
                 });
             let texture = match twin {
                 Some((twin, view)) => {

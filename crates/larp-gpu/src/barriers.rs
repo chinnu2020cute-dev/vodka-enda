@@ -795,6 +795,10 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// Depth-twin sparse-page transitions (enter = `true`, leave = `false`)
+    /// covering every UAV/COMMON-with-UAV layout transition, including
+    /// `DISCARD` and `UNDEFINED` transitions that skip `twin_in`/`twin_out`.
+    twin_pages: Vec<(bool, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -825,6 +829,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
+    read.twin_pages.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -926,6 +931,31 @@ fn layout_touches_twin(layout: u32) -> bool {
         layout,
         LAYOUT_COMMON | LAYOUT_UNORDERED_ACCESS | 18 | 20 | 24 | 26
     )
+}
+
+/// Whether an initial resource layout is a UAV layout whose depth twin should
+/// start mapped when created.
+pub(crate) fn layout_is_uav_initial(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | 20 | 26)
+}
+
+/// Whether a barrier side's layout/access pair uses the depth twin's UAV pages.
+fn layout_uses_twin_uav(layout: u32, access: u32) -> bool {
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | 20 | 26)
+        || (matches!(layout, LAYOUT_COMMON | 18 | 24) && (access & ACCESS_UNORDERED_ACCESS) != 0)
+}
+
+/// Returns `Some(true)` when entering UAV access (pages must be mapped/held),
+/// `Some(false)` when leaving UAV access (pages may expire after idle grace),
+/// or `None` when the transition does not touch twin UAV pages.
+fn twin_page_transition(from: u32, to: u32, access_before: u32, access_after: u32) -> Option<bool> {
+    if layout_uses_twin_uav(to, access_after) {
+        Some(true)
+    } else if layout_uses_twin_uav(from, access_before) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Pure decision helper for a depth-twin texture barrier: returns
@@ -1196,6 +1226,9 @@ impl Read {
                 // entry does not name: its sync and access also as a global
                 // barrier when entering, leaving, or staying in a twin layout.
                 self.take(Global { sync: r.sync, access: r.access });
+            }
+            if let Some(enter) = twin_page_transition(from, to, r.access[0], r.access[1]) {
+                self.twin_pages.push((enter, twin.clone(), r.sub));
             }
             if let Some(into_twin) = copy {
                 self.twins.push((into_twin, at, twin, r.sub));
@@ -1859,7 +1892,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.invalidate_twin_contents();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+            if let Ok(spans) = twin.pin_pages(*sub) {
+                if !spans.is_empty() {
+                    list.hold(Box::new(spans));
+                }
+                list.twin_out(&read.copies[*at], twin, *sub);
+            }
+        }
+        for (_, twin, sub) in read.twin_pages.iter().filter(|t| !t.0) {
+            let spans = twin.hold_mapped_pages(*sub);
+            if !spans.is_empty() {
+                list.hold(Box::new(spans));
+            }
+            let twin_sub = twin.clone();
+            let sub_val = *sub;
+            list.defer_host(move || twin_sub.submit_leave_pages(sub_val));
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
@@ -1877,13 +1924,29 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if invalidates_twin {
             list.invalidate_twin_contents();
         }
+        for (_, twin, sub) in read.twin_pages.iter().filter(|t| t.0) {
+            if let Ok(spans) = twin.pin_pages(*sub)
+                && !spans.is_empty()
+            {
+                list.hold(Box::new(spans));
+            }
+            let twin_sub = twin.clone();
+            let sub_val = *sub;
+            list.defer_host(move || twin_sub.submit_enter_pages(sub_val));
+        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
+            if let Ok(spans) = twin.pin_pages(*sub) {
+                if !spans.is_empty() {
+                    list.hold(Box::new(spans));
+                }
+                list.twin_in(&read.copies[*at], twin, *sub);
+            }
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.twin_pages.clear();
         read.orders_indirect
     })
 }
@@ -2542,6 +2605,36 @@ mod tests {
         // UAV -> UAV keeps global barrier without redundant copy; queue-specific UAV emits global.
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
         assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+    }
+
+    #[test]
+    fn twin_page_transition_tracks_all_uav_and_common_uav_layouts() {
+        assert!(layout_is_uav_initial(LAYOUT_UNORDERED_ACCESS));
+        assert!(layout_is_uav_initial(20));
+        assert!(layout_is_uav_initial(26));
+        assert!(!layout_is_uav_initial(LAYOUT_DEPTH_STENCIL_WRITE));
+        assert!(!layout_is_uav_initial(LAYOUT_COMMON));
+
+        // Entering / staying in UAV (including UNDEFINED -> UAV and queue-specific UAV).
+        assert_eq!(twin_page_transition(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, 0, 0), Some(true));
+        assert_eq!(twin_page_transition(LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 0, 0), Some(true));
+        assert_eq!(twin_page_transition(LAYOUT_DEPTH_STENCIL_WRITE, 20, 0, 0), Some(true));
+        assert_eq!(twin_page_transition(LAYOUT_DEPTH_STENCIL_WRITE, 26, 0, 0), Some(true));
+        assert_eq!(twin_page_transition(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0, 0), Some(true));
+
+        // Leaving UAV (including UAV -> UNDEFINED).
+        assert_eq!(twin_page_transition(LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE, 0, 0), Some(false));
+        assert_eq!(twin_page_transition(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, 0, 0), Some(false));
+        assert_eq!(twin_page_transition(20, LAYOUT_SHADER_RESOURCE, 0, 0), Some(false));
+        assert_eq!(twin_page_transition(26, LAYOUT_SHADER_RESOURCE, 0, 0), Some(false));
+
+        // COMMON counts only when ACCESS_UNORDERED_ACCESS is present.
+        assert_eq!(twin_page_transition(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COMMON, 0, ACCESS_UNORDERED_ACCESS), Some(true));
+        assert_eq!(twin_page_transition(LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, 0), Some(false));
+        assert_eq!(twin_page_transition(18, LAYOUT_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, 0), Some(false));
+        assert_eq!(twin_page_transition(24, LAYOUT_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, 0), Some(false));
+        assert_eq!(twin_page_transition(LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, ACCESS_COMMON, 0), None);
+        assert_eq!(twin_page_transition(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE, 0, 0), None);
     }
 
     #[test]

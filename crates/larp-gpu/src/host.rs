@@ -741,6 +741,7 @@ fn sweep() {
     crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    crate::resource::twin_pages::sweep_idle(now);
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -14310,7 +14311,13 @@ impl HostList {
     pub(crate) fn held_spans(&self) -> Vec<crate::sparse::SpanRef> {
         let mut out = Vec::new();
         for thing in &self.deferred().held {
-            crate::rt::held_spans(thing.as_ref(), &mut out);
+            let r = thing.as_ref();
+            crate::rt::held_spans(r, &mut out);
+            if let Some(spans) = r.downcast_ref::<Vec<crate::sparse::Span>>() {
+                out.extend(spans.iter().map(crate::sparse::Span::chunks));
+            } else if let Some(span) = r.downcast_ref::<crate::sparse::Span>() {
+                out.push(span.chunks());
+            }
         }
         out
     }
