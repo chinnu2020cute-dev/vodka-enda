@@ -136,6 +136,10 @@ const GUARDED: [&str; 13] = [
     "f22a76fcb967ee59",
 ];
 
+/// Portable animation formula compute replacement built into the program (`src/guarded.rs`);
+/// active only on AMD + Wine + Wave64 matching the required descriptor heap layout.
+const FACE_RIG: [&str; 1] = ["0aa7934094794dbf"];
+
 /// Optimized strand-physics compute shaders built into the program (`src/guarded.rs`).
 const STRAND_SIM: [&str; 4] = [
     "4115dd63f99a09d7",
@@ -170,6 +174,7 @@ fn guarded() {
     newest_include(&sources, &mut include);
     let all: Vec<(&str, &str)> = GUARDED
         .iter()
+        .chain(FACE_RIG.iter())
         .chain(STRAND_SIM.iter())
         .map(|&hash| (hash, "compute"))
         .chain(RDNA_OPT.iter().copied())
@@ -201,6 +206,11 @@ fn guarded() {
         let dxil = out.join(format!("{hash}.compute.dxil"));
         let views = sources.join(format!("{hash}.compute.views"));
         table += &format!("    (\"{hash}.compute\", include_bytes!({dxil:?}), include_str!({views:?})),\n");
+    }
+    table += "];\nconst FACE_RIG: &[(&str, &[u8], &str)] = &[\n";
+    for hash in FACE_RIG {
+        let dxil = out.join(format!("{hash}.compute.dxil"));
+        table += &format!("    (\"{hash}.compute\", include_bytes!({dxil:?}), \"\"),\n");
     }
     table += "];\nconst STRAND_SIM: &[(&str, &[u8], &str)] = &[\n";
     for hash in STRAND_SIM {
@@ -258,7 +268,7 @@ fn replacements() {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
-        if GUARDED.iter().chain(STRAND_SIM.iter()).any(|hash| name.strip_prefix(hash) == Some(".compute"))
+        if GUARDED.iter().chain(FACE_RIG.iter()).chain(STRAND_SIM.iter()).any(|hash| name.strip_prefix(hash) == Some(".compute"))
             || RDNA_OPT.iter().any(|(hash, stage)| name == format!("{hash}.{stage}"))
         {
             continue;

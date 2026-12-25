@@ -252,7 +252,7 @@ const WAVE32_OPT_KEYS: [ReplacementKey; 6] = [
 ];
 
 fn is_opt_built_in(key: ReplacementKey) -> bool {
-    STRAND_SIM_KEYS.contains(&key) || RDNA_OPT_KEYS.contains(&key)
+    key == FACE_RIG || STRAND_SIM_KEYS.contains(&key) || RDNA_OPT_KEYS.contains(&key)
 }
 
 fn guarded_enabled() -> bool {
@@ -384,6 +384,15 @@ fn built_in_supported(key: ReplacementKey) -> bool {
             larp_shader::emit::heap_view_slot(),
         );
     }
+    if key == FACE_RIG {
+        return face_rig_supported(
+            larp_shader::emit::host_is_amd(),
+            crate::host::on_wine(),
+            larp_shader::emit::host_max_wave(),
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::heap_view_slot(),
+        );
+    }
     true
 }
 
@@ -498,6 +507,16 @@ fn identity_of_with_supported(
     guarded_on: bool,
     supported: impl Fn(ReplacementKey) -> bool,
 ) -> [u8; 32] {
+    identity_of_with_active_and_supported(own, files, guarded_on, active_key, supported)
+}
+
+fn identity_of_with_active_and_supported(
+    own: Option<&HashMap<ReplacementKey, File>>,
+    files: &HashMap<ReplacementKey, File>,
+    guarded_on: bool,
+    active: impl Fn(ReplacementKey) -> bool,
+    supported: impl Fn(ReplacementKey) -> bool,
+) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     // A replacement for another adapter must not change even the file count.
     let mut keys: Vec<&ReplacementKey> = files
@@ -506,7 +525,7 @@ fn identity_of_with_supported(
             own.into_iter()
                 .flat_map(|own| own.keys().filter(|k| (guarded_on || is_opt_built_in(**k)) && supported(**k))),
         )
-        .filter(|k| active_key(**k))
+        .filter(|k| active(**k))
         .collect();
     keys.sort_unstable_by_key(|k| (k.0.0, k.1));
     keys.dedup();
@@ -618,9 +637,34 @@ fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
+/// Legacy descriptor-table sidecar extensions emitted by older external shader packs.
+/// They are never read by this layer and are ignored quietly instead of logged as refusals.
+const LEGACY_SIDECARS: [&str; 4] = [".cbvs", ".srvs", ".tsrvs", ".tuavs"];
+
+/// Whether `name` (`<hash>.<stage>.<legacy-ext>`) is a known legacy sidecar file.
+fn legacy_sidecar(name: &str) -> bool {
+    LEGACY_SIDECARS.iter().any(|ext| key(name, ext).is_some())
+}
+
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
+    let (files, refused, ignored_sidecars) = read_with_stats(dir)?;
+    REFUSED.fetch_add(refused, Relaxed);
+    tracing::info!(
+        folder = %dir.display(),
+        usable = files.len(),
+        with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
+        with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        ignored_sidecars,
+        refused,
+        "shader replacements: folder read"
+    );
+    Ok(files)
+}
+
+fn read_with_stats(dir: &Path) -> Result<(HashMap<ReplacementKey, File>, u64, u64), String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
+    let mut ignored_sidecars = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -630,9 +674,16 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
-            tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
-            continue;
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if retired(name) {
+                tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
+                continue;
+            }
+            if legacy_sidecar(name) {
+                ignored_sidecars += 1;
+                tracing::debug!(file = %path.display(), "legacy shader replacement sidecar ignored");
+                continue;
+            }
         }
         match load(&path) {
             Ok((key, file)) => {
@@ -695,16 +746,7 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    REFUSED.fetch_add(refused, Relaxed);
-    tracing::info!(
-        folder = %dir.display(),
-        usable = files.len(),
-        with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
-        with_interface = files.values().filter(|f| f.interface.is_some()).count(),
-        refused,
-        "shader replacements: folder read"
-    );
-    Ok(files)
+    Ok((files, refused, ignored_sidecars))
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -829,7 +871,8 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
 fn load_bytes(name: &str, path: PathBuf, mut bytes: Vec<u8>) -> Result<(ReplacementKey, File), String> {
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views / .interface, a declaration)"
+                .to_owned(),
         );
     };
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
@@ -1491,5 +1534,62 @@ mod tests {
         let identity = |own, on: bool| super::identity_of_with_supported(own, &folder, true, |_| on);
         assert_eq!(identity(Some(&own), false), identity(None, true));
         assert_ne!(identity(Some(&own), true), identity(None, true));
+    }
+
+    #[test]
+    fn legacy_sidecar_matches_only_valid_hash_stage_companion_files() {
+        for ext in [".cbvs", ".srvs", ".tsrvs", ".tuavs"] {
+            assert!(super::legacy_sidecar(&format!("0000caed66eea3b1.compute{ext}")));
+            assert!(super::legacy_sidecar(&format!("0000caed66eea3b1.pixel{ext}")));
+            assert!(!super::legacy_sidecar(&format!("bad.compute{ext}")));
+            assert!(!super::legacy_sidecar(&format!("0000caed66eea3b1.hull{ext}")));
+        }
+        assert!(!super::legacy_sidecar("0000caed66eea3b1.compute.dxil"));
+        assert!(!super::legacy_sidecar("0000caed66eea3b1.compute.unknown"));
+    }
+
+    #[test]
+    fn read_ignores_legacy_sidecars_without_refusing_them() {
+        let dir = std::env::temp_dir().join(format!(
+            "vodka_legacy_sidecars_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ext in [".cbvs", ".srvs", ".tsrvs", ".tuavs"] {
+            std::fs::write(dir.join(format!("2dc364df5d3278b8.compute{ext}")), b"").unwrap();
+        }
+        std::fs::write(dir.join("bad.cbvs"), b"").unwrap();
+        let (files, refused, ignored) = super::read_with_stats(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(files.is_empty());
+        assert_eq!(ignored, 4);
+        assert_eq!(refused, 1);
+    }
+
+    #[test]
+    fn face_rig_built_in_is_opt_and_gated_by_host_support() {
+        assert!(super::is_opt_built_in(FACE_RIG));
+        let folder = HashMap::from([(FACE_RIG, dummy(1))]);
+        let own = HashMap::from([(FACE_RIG, dummy(2))]);
+        assert_eq!(super::preferred_with(Some(&own), &folder, &FACE_RIG, false).map(|f| f.bytes[0]), Some(2));
+        assert_eq!(
+            super::identity_of_with_active_and_supported(Some(&own), &folder, false, |_| true, |_| false),
+            super::identity_of_with_active_and_supported(None, &folder, false, |_| true, |_| true)
+        );
+        assert_ne!(
+            super::identity_of_with_active_and_supported(Some(&own), &folder, false, |_| true, |_| true),
+            super::identity_of_with_active_and_supported(None, &folder, false, |_| true, |_| true)
+        );
+        assert_eq!(
+            super::identity_of_with_active_and_supported(Some(&own), &folder, false, |_| false, |_| true),
+            super::identity_of_with_active_and_supported(None, &HashMap::new(), false, |_| false, |_| true)
+        );
+    }
+
+    #[test]
+    fn refusal_message_mentions_interface_sidecars() {
+        let err = super::load_bytes("bad.txt", PathBuf::from("bad.txt"), Vec::new()).err().expect("expected error");
+        assert!(err.contains(".views / .interface"), "{err}");
     }
 }

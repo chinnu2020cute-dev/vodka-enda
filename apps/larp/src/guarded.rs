@@ -12,11 +12,11 @@
 
 use larp_hle::modules::d3d12x::shader_replace;
 
-// GUARDED, STRAND_SIM, and RDNA_OPT: (`<hash>.<stage>`, the container, its `.views`), made by build.rs.
+// GUARDED, FACE_RIG, STRAND_SIM, and RDNA_OPT: (`<hash>.<stage>`, the container, its `.views`), made by build.rs.
 include!(concat!(env!("OUT_DIR"), "/guarded.rs"));
 
 fn built_in_all() -> Vec<(&'static str, &'static [u8], &'static str)> {
-    GUARDED.iter().chain(STRAND_SIM.iter()).chain(RDNA_OPT.iter()).copied().collect()
+    GUARDED.iter().chain(FACE_RIG.iter()).chain(STRAND_SIM.iter()).chain(RDNA_OPT.iter()).copied().collect()
 }
 
 /// Opens the replacement shaders: these, and the folder's.
@@ -32,10 +32,11 @@ mod tests {
     #[test]
     fn every_built_in_replacement_is_usable() {
         assert_eq!(GUARDED.len(), 13);
+        assert_eq!(FACE_RIG.len(), 1);
         assert_eq!(STRAND_SIM.len(), 4);
         assert_eq!(RDNA_OPT.len(), 11);
         let all = built_in_all();
-        assert_eq!(all.len(), 28);
+        assert_eq!(all.len(), 29);
         assert_eq!(shader_replace::built_in(&all), all.len());
     }
 
