@@ -1153,6 +1153,8 @@ mod tests {
         assert!(!is_newer("0.2.0", "not-a-version"));
         assert!(is_newer("0.5.5-rdna.9", "0.5.5-rdna.10"));
         assert!(is_newer("0.5.5-rdna.2", "v0.5.5-rdna.3"));
+        assert!(is_newer("1.5.0-pre.4", "v1.5.0-pre.4.1"));
+        assert!(is_newer("1.5.0-pre.4.1", "1.5.0-pre.5"));
         assert!(!is_newer("0.5.5-rdna.10", "0.5.5-rdna.9"));
         assert!(!is_newer("0.5.5-rdna.2", "0.5.5-rdna.2"));
         assert!(is_newer("0.5.5", "v1.0.0"));
