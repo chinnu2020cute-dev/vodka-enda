@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Benchmark graph selection:** the normal graph shows only the saved gameplay range. Editing restores the full chart, with excluded frames grayed out and the included range colored live as the handles move.
+
+- **Visual benchmark timeline editor:** drag start/end handles or click the expanded graph to select gameplay to **include**. Only whole frames inside that range count; outside frames and other settings segments are ignored. Floating readouts show endpoint time and chart-sample FPS while dragging; arrow keys fine-tune the selection. Restore original recording undoes the trim.
+
+- **Benchmark timeline buttons:** route edit, chart endpoint, include and restore clicks through the launcher's main dispatcher so the timeline controls respond.
+
+- **Manual benchmark trimming (launcher only):** new recordings retain original frame times so a gameplay range can be selected and restored. Statistics are recomputed from included frames; the normal chart shows the kept range and editing restores the full chart with ignored areas gray. Older recordings without frame times are not editable. Raw captures are local-only, capped at 256 MiB and removed with their history entries; expired captures leave their summaries intact.
+
 - **Replacement shaders come from git.gtahub.st.** The launcher and `get-runtimes.ps1` take them from its copy of skuza-oss/vodka and no longer ask GitHub. The other runtimes still come from their publishers.
 
 ## 1.5.0-pre.4 — faster AMD shaders and less CPU work on the GPU path, mod profiles, playtime, updates from git.gtahub.st

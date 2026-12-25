@@ -1308,6 +1308,8 @@ fn main() {
             playtime::reset_playtime,
             perf_history::perf_list,
             perf_history::perf_rename,
+            perf_history::perf_exclude,
+            perf_history::perf_include,
             perf_history::perf_delete,
             perf_history::perf_clear,
             perf_history::perf_export,

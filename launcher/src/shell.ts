@@ -940,6 +940,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'bench-pick':
     case 'bench-clear-selection':
     case 'bench-expand':
+    case 'bench-timeline':
+    case 'bench-range-start':
+    case 'bench-range-end':
+    case 'bench-include-range':
+    case 'bench-reset-ranges':
     case 'bench-segment':
     case 'bench-more':
     case 'bench-copy':

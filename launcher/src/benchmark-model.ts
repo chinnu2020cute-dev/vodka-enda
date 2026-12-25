@@ -45,7 +45,7 @@ function normalizeStats(value: unknown): BenchStats | null {
   if (!isObject(value)) return null
   const n = (key: string) => finite(value[key]) ?? 0
   return {
-    frames: n('frames'), measuredSeconds: n('measuredSeconds'), pausedSeconds: n('pausedSeconds'),
+    frames: n('frames'), measuredSeconds: n('measuredSeconds'), pausedSeconds: n('pausedSeconds'), excludedSeconds: n('excludedSeconds'),
     avgFps: n('avgFps'), peakFps: n('peakFps'), minFps: n('minFps'), low1Fps: n('low1Fps'), low01Fps: n('low01Fps'),
     low1PercentileFps: positive(value.low1PercentileFps), low01PercentileFps: positive(value.low01PercentileFps),
     frameTimeMedianMs: n('frameTimeMedianMs'), frameTimeP99Ms: n('frameTimeP99Ms'), longestFrameMs: n('longestFrameMs'),
@@ -100,6 +100,14 @@ export function normalizeSession(value: unknown): BenchSession {
     stats,
     series: list(raw.series).filter((item): item is number => typeof item === 'number'),
     seriesStepSeconds: finite(raw.seriesStepSeconds) ?? 1,
+    seriesBounds: list(raw.seriesBounds).filter((item): item is number => typeof item === 'number' && Number.isFinite(item)),
+    seriesSegmentIndex: finite(raw.seriesSegmentIndex) ?? stats?.segmentIndex ?? 0,
+    exclusions: list(raw.exclusions).filter(isObject).map(item => ({
+      segmentIndex: finite(item.segmentIndex) ?? 0,
+      startSeconds: finite(item.startSeconds) ?? 0,
+      endSeconds: finite(item.endSeconds) ?? 0,
+    })),
+    editable: raw.editable === true,
   }
 }
 
@@ -329,7 +337,8 @@ export function summaryText(session: BenchSession, language: string): string {
   const line = ['VODKA Benchmark', name, session.hardware.gpu, setup || null, fg, ...figures,
     `${compactDuration(session.durationSeconds)}, ${ended}`]
     .filter((part): part is string => !!part).join(' | ')
-  return changedMidSession(session) ? `${line} | settings changed mid-session` : line
+  const edited = session.exclusions.length ? `${line} | manually filtered timeline` : line
+  return changedMidSession(session) ? `${edited} | settings changed mid-session` : edited
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +504,7 @@ export function runChanges(from: BenchSession, to: BenchSession): DiffRow[] {
   return rows
 }
 
-export type Caveat = 'no-data' | 'gpu' | 'driver' | 'build' | 'frame-generation' | 'changed-previous' | 'changed-current' | 'short'
+export type Caveat = 'no-data' | 'gpu' | 'driver' | 'build' | 'frame-generation' | 'changed-previous' | 'changed-current' | 'short' | 'exclusions'
 
 const differs = (a: string | null, b: string | null) => a != null && b != null && a !== b
 
@@ -509,6 +518,7 @@ export function caveats(previous: BenchSession, current: BenchSession): Caveat[]
   if (fgSignature(previous) !== fgSignature(current)) found.push('frame-generation')
   if (changedMidSession(previous)) found.push('changed-previous')
   if (changedMidSession(current)) found.push('changed-current')
+  if (previous.exclusions.length || current.exclusions.length) found.push('exclusions')
   if (previous.durationSeconds < MIN_COMPARABLE_SECONDS || current.durationSeconds < MIN_COMPARABLE_SECONDS) found.push('short')
   return found
 }
@@ -551,6 +561,48 @@ export function exportFileName(format: BenchExportFormat, now: Date): string {
 // ---------------------------------------------------------------------------
 // Chart geometry
 
+export interface TimelineSelection {
+  start: number
+  end: number
+}
+
+export function keptTimelineRange(session: BenchSession): TimelineSelection | null {
+  const duration = session.seriesBounds.at(-1) ?? 0
+  if (duration <= 0) return null
+  const ranges = session.exclusions.filter(range => range.segmentIndex === session.seriesSegmentIndex)
+    .sort((a, b) => a.startSeconds - b.startSeconds)
+  const kept: TimelineSelection[] = []
+  let start = 0
+  for (const range of ranges) {
+    const end = Math.min(duration, range.startSeconds)
+    if (start < end) kept.push({ start, end })
+    start = Math.max(start, range.endSeconds)
+  }
+  if (start < duration) kept.push({ start, end: duration })
+  return kept.length === 1 ? kept[0] : null
+}
+
+export function moveTimelineEndpoint(range: TimelineSelection, duration: number, endpoint: 'start' | 'end', seconds: number): TimelineSelection {
+  const gap = Math.min(0.001, duration)
+  const value = Math.min(duration, Math.max(0, Math.round(seconds * 1000) / 1000))
+  return endpoint === 'start'
+    ? { start: Math.min(value, range.end - gap), end: range.end }
+    : { start: range.start, end: Math.max(value, range.start + gap) }
+}
+
+export function croppedTimelineChart(session: BenchSession): BenchSession {
+  const range = session.exclusions.length ? keptTimelineRange(session) : null
+  if (!range || session.seriesBounds.length !== session.series.length + 1) return session
+  const first = session.seriesBounds.findIndex((_, index) =>
+    index < session.series.length && session.seriesBounds[index + 1] > range.start)
+  const last = session.seriesBounds.findIndex(bound => bound >= range.end) - 1
+  if (first < 0 || last < first) return session
+  const bounds = session.seriesBounds.slice(first, last + 2)
+  bounds[0] = range.start
+  bounds[bounds.length - 1] = range.end
+  return { ...session, series: session.series.slice(first, last + 1), seriesBounds: bounds }
+}
+
 export interface Sparkline {
   line: string
   area: string
@@ -558,8 +610,41 @@ export interface Sparkline {
   high: number
 }
 
+/** The closest plotted bucket and its approximate midpoint on the counted-time axis. */
+export function sparkPoint(series: number[], step: number, fraction: number): { index: number, fps: number, seconds: number } | null {
+  const values = series.filter(Number.isFinite)
+  if (values.length < 2 || !Number.isFinite(step) || step <= 0 || !Number.isFinite(fraction)) return null
+  const index = Math.round(Math.max(0, Math.min(1, fraction)) * (values.length - 1))
+  return { index, fps: values[index], seconds: (index + 0.5) * step }
+}
+
+export function chartFraction(session: BenchSession, index: number): number {
+  const bounds = session.seriesBounds
+  const start = bounds[0] ?? 0
+  const duration = (bounds.at(-1) ?? 0) - start
+  return bounds.length === session.series.length + 1 && duration > 0
+    ? ((bounds[index] + bounds[index + 1]) / 2 - start) / duration
+    : index / Math.max(1, session.series.length - 1)
+}
+
+export function chartPoint(session: BenchSession, fraction: number): ReturnType<typeof sparkPoint> {
+  if (!Number.isFinite(fraction) || session.series.length === 0) return null
+  if (session.seriesBounds.length !== session.series.length + 1) {
+    return sparkPoint(session.series, session.seriesStepSeconds, fraction)
+  }
+  const start = session.seriesBounds[0]
+  const seconds = start + Math.max(0, Math.min(1, fraction)) * (session.seriesBounds.at(-1)! - start)
+  let index = 0
+  for (let i = 1; i < session.series.length; i++) {
+    const middle = (session.seriesBounds[i] + session.seriesBounds[i + 1]) / 2
+    const best = (session.seriesBounds[index] + session.seriesBounds[index + 1]) / 2
+    if (Math.abs(middle - seconds) < Math.abs(best - seconds)) index = i
+  }
+  return { index, fps: session.series[index], seconds: (session.seriesBounds[index] + session.seriesBounds[index + 1]) / 2 }
+}
+
 /** Fits the series into a width by height box. The vertical range hugs the data, padded so that a flat run stays mid-height. */
-export function sparkline(series: number[], width: number, height: number, pad = 2): Sparkline | null {
+export function sparkline(series: number[], width: number, height: number, pad = 2, fractions?: number[]): Sparkline | null {
   const values = series.filter(value => Number.isFinite(value))
   if (values.length < 2) return null
   const low = Math.min(...values)
@@ -567,7 +652,7 @@ export function sparkline(series: number[], width: number, height: number, pad =
   const span = Math.max(high - low, high * 0.2, 1)
   const floor = Math.max(0, low - span * 0.1)
   const ceiling = high + span * 0.1
-  const x = (index: number) => pad + index * (width - 2 * pad) / (values.length - 1)
+  const x = (index: number) => pad + (fractions?.[index] ?? index / (values.length - 1)) * (width - 2 * pad)
   const y = (value: number) => pad + (ceiling - value) * (height - 2 * pad) / (ceiling - floor)
   const round = (value: number) => Math.round(value * 100) / 100
   const points = values.map((value, index) => `${round(x(index))} ${round(y(value))}`)
@@ -603,7 +688,7 @@ export function sparkMarkers(session: BenchSession, width = 200, pad = 2): Spark
   const groups = groupChanges(session.changes)
   const markers: SparkMarker[] = []
   const boundaries = session.segments.slice(1)
-  const headlineIndex = shownSegmentIndex(session, undefined)
+  const headlineIndex = session.seriesSegmentIndex
   boundaries.forEach((segment, index) => {
     const before = session.segments[index] ?? null
     let fraction: number

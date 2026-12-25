@@ -39,7 +39,7 @@ use crate::{
 const DIR: &str = "performance";
 const PENDING: &str = "pending";
 const FILE: &str = "history.json";
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 /// Sessions kept; the oldest are dropped first.
 const MAX_SESSIONS: usize = 200;
 /// A session shorter than this is not worth keeping unless it crashed.
@@ -55,6 +55,7 @@ const MAX_NAME_CHARS: usize = 80;
 const MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_META_BYTES: u64 = 256 * 1024;
 const MAX_FRAMES_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 /// About fifteen hours at 150 fps; a longer run is summarized up to this point.
 const MAX_FRAMES: usize = 8_000_000;
 /// How often the settings file's modification time is looked at while the game runs.
@@ -111,6 +112,8 @@ pub(crate) struct Stats {
     frames: u64,
     measured_seconds: f64,
     paused_seconds: f64,
+    #[serde(default)]
+    excluded_seconds: f64,
     avg_fps: f64,
     peak_fps: f64,
     min_fps: f64,
@@ -179,6 +182,15 @@ pub(crate) struct Fg {
     multiplier: Option<u32>,
 }
 
+/// A reversible range on a segment's original counted-time axis.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Exclusion {
+    segment_index: u32,
+    start_seconds: f64,
+    end_seconds: f64,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Session {
@@ -215,6 +227,14 @@ pub(crate) struct Session {
     stats: Option<Stats>,
     series: Vec<f64>,
     series_step_seconds: f64,
+    #[serde(default)]
+    series_bounds: Vec<f64>,
+    #[serde(default)]
+    series_segment_index: u32,
+    #[serde(default)]
+    exclusions: Vec<Exclusion>,
+    #[serde(default)]
+    editable: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -254,9 +274,10 @@ fn load(path: &Path, recover: bool) -> Result<Option<History>> {
         if value["version"].as_u64().is_some_and(|v| v > VERSION) {
             return Ok(None);
         }
-        if let Ok(history) = serde_json::from_value::<History>(value)
-            && history.version == VERSION
+        if let Ok(mut history) = serde_json::from_value::<History>(value)
+            && (1..=VERSION).contains(&history.version)
         {
+            history.version = VERSION;
             return Ok(Some(history));
         }
     }
@@ -290,6 +311,7 @@ pub(crate) struct Summary {
     stats: Option<Stats>,
     series: Vec<f64>,
     step: f64,
+    bounds: Vec<f64>,
 }
 
 fn round(value: f64, places: i32) -> f64 {
@@ -328,6 +350,8 @@ struct Open {
     counted: Vec<u64>,
     counted_us: u64,
     paused_us: u64,
+    original_counted_us: u64,
+    excluded_us: u64,
     /// The last present mark inside this segment: counted time so far and the count.
     presents: Option<(u64, u64)>,
     present_delta: u64,
@@ -342,6 +366,8 @@ impl Open {
             counted: Vec::new(),
             counted_us: 0,
             paused_us: 0,
+            original_counted_us: 0,
+            excluded_us: 0,
             presents: None,
             present_delta: 0,
             present_us: 0,
@@ -364,6 +390,7 @@ struct Segmenter {
     straddling: bool,
     settings_marks: Vec<u64>,
     frames_read: usize,
+    exclusions: Vec<Exclusion>,
 }
 
 impl Segmenter {
@@ -376,6 +403,7 @@ impl Segmenter {
             straddling: false,
             settings_marks: Vec::new(),
             frames_read: 0,
+            exclusions: Vec::new(),
         }
     }
 
@@ -388,9 +416,24 @@ impl Segmenter {
         self.timeline_us += us;
         let pause = self.unfocused || self.straddling || us >= PAUSE_US;
         self.straddling = false;
+        let index = self.segments.len() as u32 - 1;
+        let start = self.current().original_counted_us as f64 / 1e6;
+        let end = (self.current().original_counted_us + us) as f64 / 1e6;
+        let excluded = !pause
+            && self.exclusions.iter().any(|range| {
+                range.segment_index == index
+                    && start < range.end_seconds
+                    && end > range.start_seconds
+            });
         let segment = self.current();
+        if !pause {
+            segment.original_counted_us += us;
+        }
         if pause {
             segment.paused_us += us;
+            segment.presents = None;
+        } else if excluded {
+            segment.excluded_us += us;
             segment.presents = None;
         } else {
             segment.counted.push(us);
@@ -450,12 +493,18 @@ impl Segmenter {
         let us = |value: u64| round(value as f64 / 1e6, 1);
         let mut segments = Vec::new();
         let mut headline: Option<(u64, Summary)> = None;
+        let counted_seconds = self
+            .segments
+            .iter()
+            .map(|open| open.original_counted_us as f64 / 1e6)
+            .collect();
         for (index, open) in self.segments.into_iter().enumerate() {
             let measured = open.counted_us;
             let present_us = open.present_us;
             let present_delta = open.present_delta;
             let mut summary = summarize_counted(open.counted, open.paused_us);
             if let Some(stats) = &mut summary.stats {
+                stats.excluded_seconds = round(open.excluded_us as f64 / 1e6, 3);
                 stats.segment_index = index as u32;
                 if present_delta > 0 && present_us >= MIN_PRESENT_US {
                     stats.displayed_fps =
@@ -480,11 +529,13 @@ impl Segmenter {
             }
         }
         Parsed {
+            counted_seconds,
             segments,
             headline: headline.map(|(_, summary)| summary).unwrap_or(Summary {
                 stats: None,
                 series: Vec::new(),
                 step: 1.0,
+                bounds: Vec::new(),
             }),
             settings_marks: self
                 .settings_marks
@@ -499,6 +550,7 @@ impl Segmenter {
 
 /// What a frame time file says.
 pub(crate) struct Parsed {
+    counted_seconds: Vec<f64>,
     segments: Vec<Segment>,
     headline: Summary,
     /// The frame timeline position of each `settings` mark, in seconds.
@@ -511,7 +563,12 @@ pub(crate) struct Parsed {
 /// starting with `#` are marks (unknown ones are skipped), anything else that is not
 /// a positive integer is ignored. Stops after [`MAX_FRAMES`] intervals.
 fn parse_file(reader: impl BufRead) -> Parsed {
+    parse_excluded(reader, &[])
+}
+
+fn parse_excluded(reader: impl BufRead, exclusions: &[Exclusion]) -> Parsed {
     let mut segmenter = Segmenter::new();
+    segmenter.exclusions = exclusions.to_vec();
     for line in reader.split(b'\n') {
         let Ok(line) = line else { break };
         let text = String::from_utf8_lossy(&line);
@@ -564,6 +621,7 @@ fn summarize_counted(counted: Vec<u64>, paused_us: u64) -> Summary {
             stats: None,
             series: Vec::new(),
             step: 1.0,
+            bounds: Vec::new(),
         };
     }
     let frames = counted.len();
@@ -591,6 +649,10 @@ fn summarize_counted(counted: Vec<u64>, paused_us: u64) -> Summary {
     let peak = rates.iter().copied().fold(f64::MIN, f64::max);
     let min = rates.iter().copied().fold(f64::MAX, f64::min);
 
+    if count > 0 && buckets.iter().map(|b| b.1).sum::<u64>() < measured_us {
+        // Keep the final partial second editable, without changing peak/min.
+        buckets.push((count, time));
+    }
     let group = buckets.len().div_ceil(MAX_POINTS);
     let series: Vec<f64> = buckets
         .chunks(group)
@@ -599,6 +661,12 @@ fn summarize_counted(counted: Vec<u64>, paused_us: u64) -> Summary {
             round(fps_of((count, time)), 1)
         })
         .collect();
+    let mut bounds = vec![0.0];
+    let mut elapsed = 0u64;
+    for chunk in buckets.chunks(group) {
+        elapsed += chunk.iter().map(|b| b.1).sum::<u64>();
+        bounds.push(elapsed as f64 / 1e6);
+    }
     let bucket_us: u64 = buckets.iter().map(|b| b.1).sum();
     let step = round(bucket_us as f64 / 1e6 / series.len() as f64, 2);
 
@@ -631,6 +699,7 @@ fn summarize_counted(counted: Vec<u64>, paused_us: u64) -> Summary {
             frames: frames as u64,
             measured_seconds: round(measured, 1),
             paused_seconds: round(paused_us as f64 / 1e6, 1),
+            excluded_seconds: 0.0,
             avg_fps: round(avg, 1),
             peak_fps: round(peak, 1),
             min_fps: round(min, 1),
@@ -646,6 +715,7 @@ fn summarize_counted(counted: Vec<u64>, paused_us: u64) -> Summary {
         }),
         series,
         step,
+        bounds,
     }
 }
 
@@ -1146,6 +1216,14 @@ fn build_session(
         mods: meta.mods,
         pipelines_compiling: pipelines,
         fg: meta.fg,
+        series_segment_index: parsed
+            .headline
+            .stats
+            .as_ref()
+            .map_or(0, |s| s.segment_index),
+        series_bounds: parsed.headline.bounds,
+        exclusions: Vec::new(),
+        editable: false,
         stats: parsed.headline.stats,
         series: parsed.headline.series,
         series_step_seconds: parsed.headline.step,
@@ -1158,8 +1236,24 @@ fn keep(session: &Session) -> bool {
 
 /// Appends a session, enforcing the retention cap. `recover` lets damaged data be
 /// quarantined (the runner only).
+#[cfg(test)]
 fn append(base: &Path, session: Session, recover: bool) -> Result<()> {
     let _guard = guard();
+    append_locked(base, session, recover)
+}
+
+fn append_recorded(base: &Path, session: Session, source: &Path, recover: bool) -> Result<()> {
+    let _guard = guard();
+    if let Err(error) = retain_capture(base, &session.id, source) {
+        eprintln!(
+            "Benchmark {} cannot be edited because frame retention failed: {error:#}",
+            session.id
+        );
+    }
+    append_locked(base, session, recover)
+}
+
+fn append_locked(base: &Path, session: Session, recover: bool) -> Result<()> {
     let path = history_path(base);
     let Some(mut history) = load(&path, recover)? else {
         bail!("Unsupported performance history file");
@@ -1172,7 +1266,87 @@ fn append(base: &Path, session: Session, recover: bool) -> Result<()> {
         let excess = history.sessions.len() - MAX_SESSIONS;
         history.sessions.drain(..excess);
     }
-    history.save(&path)
+    history.save(&path)?;
+    prune_saved_captures(base, &history.sessions);
+    Ok(())
+}
+
+fn capture_path(base: &Path, id: &str) -> Result<PathBuf> {
+    ensure!(
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+        "Invalid session id"
+    );
+    Ok(base.join(DIR).join("captures").join(format!("{id}.frames")))
+}
+
+fn retain_capture(base: &Path, id: &str, source: &Path) -> Result<()> {
+    let path = capture_path(base, id)?;
+    fs::create_dir_all(path.parent().context("Missing capture directory")?)?;
+    let file = File::open(source).context("Cannot retain benchmark frame times")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FRAMES_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_FRAMES_BYTES,
+        "Benchmark frame capture is too large to retain"
+    );
+    settings::atomic_write(&path, &bytes)
+}
+
+fn remove_capture(base: &Path, id: &str) -> Result<()> {
+    let path = capture_path(base, id)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn prune_saved_captures(base: &Path, sessions: &[Session]) {
+    if let Err(error) = prune_captures(base, sessions) {
+        eprintln!("Performance history saved, but capture cleanup failed: {error:#}");
+    }
+}
+
+fn prune_captures(base: &Path, sessions: &[Session]) -> Result<()> {
+    let entries = match fs::read_dir(base.join(DIR).join("captures")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "frames")
+            && let Some(id) = path.file_stem().and_then(|s| s.to_str())
+            && !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && !sessions.iter().any(|s| s.id == id)
+        {
+            remove_capture(base, id)?;
+        }
+    }
+    let mut captures = Vec::new();
+    for session in sessions {
+        let path = capture_path(base, &session.id)?;
+        match fs::metadata(&path) {
+            Ok(meta) => captures.push((session, meta.len())),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    captures.sort_by_key(|(session, _)| session.started_at);
+    let mut bytes: u64 = captures.iter().map(|(_, size)| size).sum();
+    for (session, size) in captures {
+        if bytes <= MAX_ARCHIVE_BYTES {
+            break;
+        }
+        eprintln!(
+            "Benchmark capture {} expired at the 256 MiB storage limit; its summary is kept",
+            session.id
+        );
+        remove_capture(base, &session.id)?;
+        bytes -= size;
+    }
+    Ok(())
 }
 
 /// Summarizes a pending session into the history and removes its raw file. Returns
@@ -1192,7 +1366,7 @@ fn finish(
         pending.remove_files();
         return Ok(false);
     }
-    append(&pending.base, session, recover)?;
+    append_recorded(&pending.base, session, &pending.frames_path(), recover)?;
     pending.remove_files();
     Ok(true)
 }
@@ -1423,7 +1597,13 @@ impl Recording {
             let found = watch.last(self.elapsed);
             self.log_changes(found);
         }
-        finish(&mut self.pending, seconds, outcome, code, true).unwrap_or(false)
+        match finish(&mut self.pending, seconds, outcome, code, true) {
+            Ok(changed) => changed,
+            Err(error) => {
+                eprintln!("Cannot save benchmark {}: {error:#}", self.pending.id);
+                false
+            }
+        }
     }
 }
 
@@ -1517,11 +1697,17 @@ pub(crate) fn recover(base: &Path) -> bool {
             remove(lock);
             continue;
         }
-        if append(base, session, false).is_ok() {
-            changed = true;
-            remove(lock);
-        } else if newest.is_none_or(|age| age > STALE) {
-            remove(lock);
+        match append_recorded(base, session, &frames, false) {
+            Ok(()) => {
+                changed = true;
+                remove(lock);
+            }
+            Err(error) => {
+                eprintln!("Cannot recover benchmark {id}: {error:#}");
+                if newest.is_none_or(|age| age > STALE) {
+                    remove(lock);
+                }
+            }
         }
     }
     changed
@@ -1549,6 +1735,10 @@ fn list_in(base: &Path) -> Vec<Session> {
         .map(|h| h.sessions)
         .unwrap_or_default();
     sessions.reverse();
+    for session in &mut sessions {
+        session.editable = session.series_bounds.len() == session.series.len() + 1
+            && capture_path(base, &session.id).is_ok_and(|p| p.is_file());
+    }
     sessions
 }
 
@@ -1561,6 +1751,9 @@ fn edit(base: &Path, change: impl FnOnce(&mut Vec<Session>) -> Result<bool>) -> 
     let changed = change(&mut history.sessions)?;
     if changed {
         history.save(&path)?;
+        prune_saved_captures(base, &history.sessions);
+    } else {
+        prune_captures(base, &history.sessions)?;
     }
     Ok(changed)
 }
@@ -1602,10 +1795,130 @@ fn clear_in(base: &Path, recover: bool) -> Result<bool> {
         bail!("Unsupported performance history file");
     };
     if history.sessions.is_empty() && path.exists() {
+        prune_captures(base, &[])?;
         return Ok(false);
     }
     History::empty().save(&path)?;
+    prune_saved_captures(base, &[]);
     Ok(true)
+}
+
+fn exclude_in(base: &Path, id: &str, ranges: Vec<Exclusion>) -> Result<bool> {
+    ensure!(
+        ranges.len() <= 100,
+        "At most 100 excluded ranges are allowed"
+    );
+    edit_frame_ranges(base, id, |_| Ok(ranges))
+}
+
+fn include_in(base: &Path, id: &str, selection: Exclusion) -> Result<bool> {
+    edit_frame_ranges(base, id, |original| {
+        let duration = *original
+            .counted_seconds
+            .get(selection.segment_index as usize)
+            .filter(|&&duration| duration > 0.0)
+            .context("Segment has no editable frame data")?;
+        ensure!(
+            selection.start_seconds.is_finite()
+                && selection.end_seconds.is_finite()
+                && selection.start_seconds >= 0.0
+                && selection.start_seconds < selection.end_seconds
+                && selection.end_seconds <= duration,
+            "Included range must have finite ordered times within the original measured time"
+        );
+        let mut ranges = Vec::new();
+        for (index, &end) in original.counted_seconds.iter().enumerate() {
+            if end <= 0.0 {
+                continue;
+            }
+            let index = index as u32;
+            if index != selection.segment_index {
+                ranges.push(Exclusion {
+                    segment_index: index,
+                    start_seconds: 0.0,
+                    end_seconds: end,
+                });
+            } else {
+                if selection.start_seconds > 0.0 {
+                    ranges.push(Exclusion {
+                        segment_index: index,
+                        start_seconds: 0.0,
+                        end_seconds: selection.start_seconds,
+                    });
+                }
+                if selection.end_seconds < end {
+                    ranges.push(Exclusion {
+                        segment_index: index,
+                        start_seconds: selection.end_seconds,
+                        end_seconds: end,
+                    });
+                }
+            }
+        }
+        Ok(ranges)
+    })
+}
+
+fn edit_frame_ranges(
+    base: &Path,
+    id: &str,
+    ranges: impl FnOnce(&Parsed) -> Result<Vec<Exclusion>>,
+) -> Result<bool> {
+    edit(base, |sessions| {
+        let session = sessions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .context("Session not found")?;
+        let mut file = File::open(capture_path(base, id)?)
+            .context("Original frame times are unavailable; this session cannot be edited")?;
+        ensure!(
+            file.metadata()?.len() <= MAX_FRAMES_BYTES,
+            "Benchmark frame capture is too large"
+        );
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let original = parse_file(bytes.as_slice());
+        let mut ranges = ranges(&original)?;
+        for range in &ranges {
+            ensure!(
+                range.start_seconds.is_finite()
+                    && range.end_seconds.is_finite()
+                    && range.start_seconds >= 0.0
+                    && range.start_seconds < range.end_seconds,
+                "Excluded range must have finite times with start before end"
+            );
+            let duration = original
+                .counted_seconds
+                .get(range.segment_index as usize)
+                .filter(|&&duration| duration > 0.0)
+                .context("Segment has no editable frame data")?;
+            ensure!(
+                range.end_seconds <= duration + 0.1,
+                "Excluded range extends beyond the original measured time"
+            );
+        }
+        ranges.sort_by(|a, b| {
+            a.segment_index
+                .cmp(&b.segment_index)
+                .then_with(|| a.start_seconds.total_cmp(&b.start_seconds))
+        });
+        let mut merged: Vec<Exclusion> = Vec::new();
+        for range in ranges {
+            if let Some(last) = merged.last_mut()
+                && last.segment_index == range.segment_index
+                && range.start_seconds <= last.end_seconds
+            {
+                last.end_seconds = last.end_seconds.max(range.end_seconds);
+            } else {
+                merged.push(range);
+            }
+        }
+        let parsed = parse_excluded(bytes.as_slice(), &merged);
+        session.segments = parsed.segments;
+        session.stats = parsed.headline.stats;
+        session.exclusions = merged;
+        Ok(true)
+    })
 }
 
 fn changed(app: &AppHandle, result: Result<bool>) -> Reply<()> {
@@ -1629,6 +1942,42 @@ pub(crate) async fn perf_rename(
     name: Option<String>,
 ) -> Reply<()> {
     changed(&app, rename_in(&state.base, &id, name))
+}
+
+#[tauri::command]
+pub(crate) async fn perf_include(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    id: String,
+    selection: Exclusion,
+) -> Reply<()> {
+    let base = state.base.clone();
+    let result =
+        tauri::async_runtime::spawn_blocking(move || include_in(&base, &id, selection)).await;
+    changed(
+        &app,
+        result
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result),
+    )
+}
+
+#[tauri::command]
+pub(crate) async fn perf_exclude(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    id: String,
+    exclusions: Vec<Exclusion>,
+) -> Reply<()> {
+    let base = state.base.clone();
+    let result =
+        tauri::async_runtime::spawn_blocking(move || exclude_in(&base, &id, exclusions)).await;
+    changed(
+        &app,
+        result
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result),
+    )
 }
 
 #[tauri::command]
@@ -1718,6 +2067,8 @@ const CSV_COLUMNS: &[&str] = &[
     "frames",
     "measuredSeconds",
     "pausedSeconds",
+    "excludedSeconds",
+    "exclusionCount",
     "avgFps",
     "peakFps",
     "minFps",
@@ -1771,6 +2122,8 @@ fn csv_cells(session: &Session) -> Vec<String> {
         count(stats.map(|s| s.frames)),
         number(stats.map(|s| s.measured_seconds)),
         number(stats.map(|s| s.paused_seconds)),
+        number(stats.map(|s| s.excluded_seconds)),
+        session.exclusions.len().to_string(),
         number(stats.map(|s| s.avg_fps)),
         number(stats.map(|s| s.peak_fps)),
         number(stats.map(|s| s.min_fps)),
@@ -1921,6 +2274,7 @@ const FIELD_DOCS: &[(&str, &str)] = &[
     ("stats.frames", "Game frames counted (pauses and loading are not counted)."),
     ("stats.measuredSeconds", "Seconds of the counted frames."),
     ("stats.pausedSeconds", "Seconds left out as pauses in this segment: the game without focus (alt-tab), and any single frame of 5 seconds or more."),
+    ("stats.excludedSeconds", "Seconds of frames ignored by manual timeline filtering, including frames outside a selected included range; separate from automatically detected paused time."),
     ("stats.avgFps", "Average Game FPS: counted frames divided by their time."),
     ("stats.peakFps", "Highest Game FPS of any full second."),
     ("stats.minFps", "Lowest Game FPS of any full second."),
@@ -1933,8 +2287,15 @@ const FIELD_DOCS: &[(&str, &str)] = &[
     ("stats.frameTimeP99Ms", "99th percentile frame time in milliseconds."),
     ("stats.longestFrameMs", "Slowest counted frame in milliseconds."),
     ("stats.stutters", "Frames slower than twice the median and 25 ms."),
-    ("series", "Game FPS over the headline segment, one value per step, at most 120 values."),
+    ("series", "Original unedited Game FPS over seriesSegmentIndex, at most 120 values. Excluded portions stay visible as context; stats are recalculated from retained frame times."),
     ("seriesStepSeconds", "Seconds of counted time each value of 'series' covers."),
+    ("seriesBounds", "Original counted-time bucket boundaries in seconds, one more boundary than series values. Empty in older records."),
+    ("seriesSegmentIndex", "Segment represented by the original chart; it can differ from the edited headline segment."),
+    ("exclusions", "Ignored ranges on each segment's original counted-time axis. Selecting a range to include stores its complement and ignores every other settings segment. Whole frames intersecting ignored ranges are removed from statistics."),
+    ("exclusions[].segmentIndex", "Segment to which the exclusion applies."),
+    ("exclusions[].startSeconds", "Start in original counted seconds within that segment."),
+    ("exclusions[].endSeconds", "End in original counted seconds within that segment."),
+    ("editable", "Whether retained original frame times are currently available locally. Raw captures are not included in exports."),
 ];
 
 /// What each CSV column of the one-row-per-run export holds (the column names are
@@ -1953,6 +2314,8 @@ const CSV_DOCS: &[(&str, &str)] = &[
     ("frames", "stats.frames"),
     ("measuredSeconds", "stats.measuredSeconds"),
     ("pausedSeconds", "stats.pausedSeconds"),
+    ("excludedSeconds", "stats.excludedSeconds"),
+    ("exclusionCount", "Number of ignored ranges in the run; an included selection can produce multiple ignored ranges."),
     ("avgFps", "stats.avgFps (Game FPS, before frame generation)."),
     ("peakFps", "stats.peakFps"),
     ("minFps", "stats.minFps"),
@@ -2239,6 +2602,10 @@ mod tests {
             stats: None,
             series: Vec::new(),
             series_step_seconds: 1.0,
+            series_bounds: Vec::new(),
+            series_segment_index: 0,
+            exclusions: Vec::new(),
+            editable: false,
         }
     }
 
@@ -2246,6 +2613,275 @@ mod tests {
         HardwareInfo::default()
     }
 
+    #[test]
+    fn manual_exclusions_recompute_frames_and_can_be_undone() {
+        let raw = "10000\n".repeat(200);
+        let original = parse_file(raw.as_bytes());
+        let ranges = vec![Exclusion {
+            segment_index: 0,
+            start_seconds: 0.0,
+            end_seconds: 1.0,
+        }];
+        let edited = parse_excluded(raw.as_bytes(), &ranges);
+        assert_eq!(edited.headline.stats.as_ref().unwrap().frames, 100);
+        assert_eq!(
+            edited.headline.stats.as_ref().unwrap().measured_seconds,
+            1.0
+        );
+        assert_eq!(
+            edited.headline.stats.as_ref().unwrap().excluded_seconds,
+            1.0
+        );
+        assert_eq!(
+            parse_excluded(raw.as_bytes(), &[]).headline.stats,
+            original.headline.stats
+        );
+    }
+
+    #[test]
+    fn manual_exclusions_use_original_counted_time_and_do_not_cross_segments() {
+        let raw = format!(
+            "{}# focus-lost\n5000000\n# focus-gained\n10000\n{}# settings\n{}",
+            "10000\n".repeat(100),
+            "10000\n".repeat(100),
+            "20000\n".repeat(100)
+        );
+        let ranges = vec![Exclusion {
+            segment_index: 0,
+            start_seconds: 1.0,
+            end_seconds: 2.0,
+        }];
+        let edited = parse_excluded(raw.as_bytes(), &ranges);
+        assert_eq!(edited.segments[0].stats.as_ref().unwrap().frames, 100);
+        assert_eq!(edited.segments[1].stats.as_ref().unwrap().frames, 100);
+        assert_eq!(edited.segments[1].stats.as_ref().unwrap().avg_fps, 50.0);
+    }
+
+    #[test]
+    fn manual_exclusions_persist_recompute_lows_and_restore_original_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("original.frames");
+        let raw = format!("{}500000\n{}", "10000\n".repeat(100), "10000\n".repeat(100));
+        fs::write(&source, &raw).unwrap();
+        let parsed = parse_file(raw.as_bytes());
+        let mut run = session(1, Outcome::Exited);
+        run.segments = parsed.segments;
+        run.stats = parsed.headline.stats.clone();
+        run.series = parsed.headline.series;
+        run.series_bounds = parsed.headline.bounds;
+        let original = run.stats.clone();
+        let chart = run.series.clone();
+        retain_capture(temp.path(), "1", &source).unwrap();
+        append(temp.path(), run, false).unwrap();
+        exclude_in(
+            temp.path(),
+            "1",
+            vec![
+                Exclusion {
+                    segment_index: 0,
+                    start_seconds: 1.0,
+                    end_seconds: 1.25,
+                },
+                Exclusion {
+                    segment_index: 0,
+                    start_seconds: 1.25,
+                    end_seconds: 1.5,
+                },
+            ],
+        )
+        .unwrap();
+        let edited = list_in(temp.path()).remove(0);
+        assert!(edited.editable);
+        assert_eq!(edited.exclusions.len(), 1);
+        let stats = edited.stats.unwrap();
+        assert_eq!(stats.frames, 200);
+        assert_eq!(stats.avg_fps, 100.0);
+        assert_eq!(stats.low1_fps, 100.0);
+        assert_eq!(stats.low01_fps, 100.0);
+        assert_eq!(stats.stutters, 0);
+        assert_eq!(stats.excluded_seconds, 0.5);
+        assert_eq!(
+            edited.series, chart,
+            "original chart remains available for undo"
+        );
+        assert_eq!(
+            fs::read(&source).unwrap(),
+            fs::read(capture_path(temp.path(), "1").unwrap()).unwrap()
+        );
+        exclude_in(temp.path(), "1", vec![]).unwrap();
+        assert_eq!(list_in(temp.path())[0].stats, original);
+        delete_in(temp.path(), &["1".into()]).unwrap();
+        assert!(!capture_path(temp.path(), "1").unwrap().exists());
+    }
+
+    #[test]
+    fn included_range_keeps_only_selected_frames_and_segment_and_is_reversible() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("original.frames");
+        let raw = format!(
+            "{}# settings\n{}",
+            "10000\n".repeat(200),
+            "20000\n".repeat(400)
+        );
+        fs::write(&source, &raw).unwrap();
+        let parsed = parse_file(raw.as_bytes());
+        let mut run = session(1, Outcome::Exited);
+        run.segments = parsed.segments;
+        run.stats = parsed.headline.stats.clone();
+        run.series = parsed.headline.series;
+        run.series_bounds = parsed.headline.bounds;
+        run.series_segment_index = 1;
+        let original = run.stats.clone();
+        retain_capture(temp.path(), "1", &source).unwrap();
+        append(temp.path(), run, false).unwrap();
+        include_in(
+            temp.path(),
+            "1",
+            Exclusion {
+                segment_index: 1,
+                start_seconds: 2.0,
+                end_seconds: 4.0,
+            },
+        )
+        .unwrap();
+        let kept = list_in(temp.path()).remove(0);
+        assert!(
+            kept.segments[0].stats.is_none(),
+            "other settings segments must not count"
+        );
+        let stats = kept.stats.unwrap();
+        assert_eq!(stats.segment_index, 1);
+        assert_eq!(stats.frames, 100);
+        assert_eq!(stats.measured_seconds, 2.0);
+        assert_eq!(stats.avg_fps, 50.0);
+        assert!(
+            include_in(
+                temp.path(),
+                "1",
+                Exclusion {
+                    segment_index: 1,
+                    start_seconds: 0.0,
+                    end_seconds: 8.01,
+                }
+            )
+            .is_err()
+        );
+        include_in(
+            temp.path(),
+            "1",
+            Exclusion {
+                segment_index: 1,
+                start_seconds: 0.0,
+                end_seconds: 8.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(list_in(temp.path())[0].stats.as_ref().unwrap().frames, 400);
+        exclude_in(temp.path(), "1", vec![]).unwrap();
+        assert_eq!(list_in(temp.path())[0].stats, original);
+        assert_eq!(
+            fs::read(source).unwrap(),
+            fs::read(capture_path(temp.path(), "1").unwrap()).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn included_selection_survives_locked_cleanup_and_restore_retries() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("original.frames");
+        fs::write(&source, "10000\n".repeat(200)).unwrap();
+        let parsed = read_parsed(&source);
+        let mut run = session(1, Outcome::Exited);
+        run.stats = parsed.headline.stats;
+        run.segments = parsed.segments;
+        retain_capture(temp.path(), "1", &source).unwrap();
+        append(temp.path(), run, false).unwrap();
+        let orphan = capture_path(temp.path(), "2").unwrap();
+        fs::write(&orphan, "10000\n").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&orphan)
+            .unwrap();
+        assert!(
+            include_in(
+                temp.path(),
+                "1",
+                Exclusion {
+                    segment_index: 0,
+                    start_seconds: 0.5,
+                    end_seconds: 1.5,
+                }
+            )
+            .unwrap()
+        );
+        assert_eq!(list_in(temp.path())[0].stats.as_ref().unwrap().frames, 100);
+        assert!(exclude_in(temp.path(), "1", vec![]).unwrap());
+        assert_eq!(list_in(temp.path())[0].stats.as_ref().unwrap().frames, 200);
+        drop(lock);
+        exclude_in(temp.path(), "1", vec![]).unwrap();
+        assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn manual_exclusions_reject_legacy_missing_and_invalid_ranges_without_editing() {
+        let temp = tempfile::tempdir().unwrap();
+        append(temp.path(), session(1, Outcome::Exited), false).unwrap();
+        assert!(!list_in(temp.path())[0].editable);
+        assert!(exclude_in(temp.path(), "1", vec![]).is_err());
+        assert!(capture_path(temp.path(), "..").is_err());
+        let source = temp.path().join("source.frames");
+        fs::write(&source, "10000\n".repeat(200)).unwrap();
+        retain_capture(temp.path(), "1", &source).unwrap();
+        for (start, end) in [
+            (f64::NAN, 1.0),
+            (0.0, f64::INFINITY),
+            (-1.0, 1.0),
+            (1.0, 1.0),
+            (0.0, 3.0),
+        ] {
+            assert!(
+                exclude_in(
+                    temp.path(),
+                    "1",
+                    vec![Exclusion {
+                        segment_index: 0,
+                        start_seconds: start,
+                        end_seconds: end,
+                    }]
+                )
+                .is_err()
+            );
+        }
+        assert!(list_in(temp.path())[0].exclusions.is_empty());
+    }
+
+    #[test]
+    fn failed_raw_retention_preserves_summary_and_cleanup_reconciles_orphans() {
+        let temp = tempfile::tempdir().unwrap();
+        append_recorded(
+            temp.path(),
+            session(1, Outcome::Exited),
+            &temp.path().join("missing"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(list_in(temp.path()).len(), 1);
+        assert!(!list_in(temp.path())[0].editable);
+        let orphan = capture_path(temp.path(), "2").unwrap();
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, "10000\n").unwrap();
+        delete_in(temp.path(), &["1".into()]).unwrap();
+        assert!(!orphan.exists());
+        fs::write(&orphan, "10000\n").unwrap();
+        clear_in(temp.path(), false).unwrap();
+        assert!(
+            !orphan.exists(),
+            "empty-history retries still remove orphan captures"
+        );
+    }
     #[test]
     fn retention_drops_the_oldest_sessions() {
         let temp = tempfile::tempdir().unwrap();
@@ -2260,6 +2896,27 @@ mod tests {
             "newest first"
         );
         assert_eq!(sessions.last().unwrap().id, "5");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_orphan_does_not_hide_saved_recording_and_cleanup_can_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let orphan = capture_path(temp.path(), "2").unwrap();
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, "10000\n").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&orphan)
+            .unwrap();
+        append(temp.path(), session(1, Outcome::Exited), false).unwrap();
+        assert_eq!(list_in(temp.path()).len(), 1);
+        assert!(orphan.exists());
+        drop(lock);
+        clear_in(temp.path(), false).unwrap();
+        assert!(!orphan.exists());
     }
 
     #[test]
@@ -2288,7 +2945,7 @@ mod tests {
         assert_eq!(fs::read(path.with_extension("json.bad")).unwrap(), b"{");
         assert_eq!(list_in(temp.path()).len(), 1);
 
-        let future = br#"{"version":2,"sessions":[{"different":true}]}"#;
+        let future = br#"{"version":3,"sessions":[{"different":true}]}"#;
         fs::write(&path, future).unwrap();
         assert!(load(&path, true).unwrap().is_none());
         assert!(append(temp.path(), session(2, Outcome::Exited), true).is_err());
@@ -3160,6 +3817,11 @@ mod tests {
             console: "series-x".into(),
         };
         full.pipelines_compiling = Some(true);
+        full.exclusions = vec![Exclusion {
+            segment_index: 0,
+            start_seconds: 0.0,
+            end_seconds: 0.5,
+        }];
         full.stats.as_mut().unwrap().displayed_fps = Some(1.0);
         let mut text = Vec::new();
         json_paths(&serde_json::to_value(&full).unwrap(), "", &mut text);

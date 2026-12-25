@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import ts from 'typescript'
 import {
-  PAGE_SIZE, caveats, changedMidSession, compareDifferences, compareFrameGenerationNote, compareMetrics, compactDuration,
+  PAGE_SIZE, caveats, changedMidSession, chartFraction, chartPoint, croppedTimelineChart, compareDifferences, compareFrameGenerationNote, compareMetrics, compactDuration,
   diffAgainstPrevious, exitCodeText, exportFileName, filterSessions, formatDelta, frameGeneration, groupChanges, headline,
-  normalizeSession, percentDelta, previousRun, runChanges, shownSegmentIndex, snapshotChanges, sortSessions,
-  sparkMarkers, sparkline, statsFor, summarize, summaryText, togglePick, valueText,
+  keptTimelineRange, moveTimelineEndpoint, normalizeSession, percentDelta, previousRun, runChanges, shownSegmentIndex, snapshotChanges, sortSessions,
+  sparkMarkers, sparkPoint, sparkline, statsFor, summarize, summaryText, togglePick, valueText,
 } from '../src/benchmark-model.ts'
 
 const stats = (avg, extra = {}) => ({
@@ -21,6 +22,41 @@ const session = (id, over = {}) => normalizeSession({
     { key: 'upscaler_mode', value: 'quality' }, { key: 'frame_generation', value: 'off' },
   ],
   stats: stats(87.4), series: [60, 62, 58, 64], seriesStepSeconds: 5, ...over,
+})
+
+test('the saved graph crops loading samples and hover stays on original included time', () => {
+  const run = session(1, {
+    series: [120, 20, 60, 65, 110], seriesBounds: [0, 2, 4, 6, 8, 10], seriesSegmentIndex: 0,
+    exclusions: [
+      { segmentIndex: 0, startSeconds: 0, endSeconds: 4 },
+      { segmentIndex: 0, startSeconds: 8, endSeconds: 10 },
+    ],
+  })
+  const chart = croppedTimelineChart(run)
+  assert.deepEqual(chart.series, [60, 65])
+  assert.deepEqual(chart.seriesBounds, [4, 6, 8])
+  assert.equal(chartPoint(chart, 0).seconds, 5)
+  assert.equal(chartPoint(chart, 1).seconds, 7)
+  assert.equal(chartFraction(chart, 0), 0.25)
+  assert.equal(chartFraction(chart, 1), 0.75)
+  assert.deepEqual(run.series, [120, 20, 60, 65, 110])
+  assert.deepEqual(run.seriesBounds, [0, 2, 4, 6, 8, 10])
+})
+
+test('cropping a narrow included range preserves its one sample and exact endpoints', () => {
+  const run = session(1, {
+    series: [120, 60, 110], seriesBounds: [0, 2, 4, 6], seriesSegmentIndex: 0,
+    exclusions: [
+      { segmentIndex: 0, startSeconds: 0, endSeconds: 2.4 },
+      { segmentIndex: 0, startSeconds: 3.6, endSeconds: 6 },
+    ],
+  })
+  const chart = croppedTimelineChart(run)
+  assert.deepEqual(chart.series, [60])
+  assert.deepEqual(chart.seriesBounds, [2.4, 3.6])
+  assert.equal(chartPoint(chart, 0).seconds, 3)
+  assert.equal(chartPoint(chart, 1).fps, 60)
+  assert.equal(croppedTimelineChart({ ...run, exclusions: [] }).series, run.series)
 })
 
 test('records from older builds get every newer field defaulted', () => {
@@ -302,12 +338,87 @@ test('sparkline fits its box, pads flat runs and refuses too little data', () =>
   assert.ok(points[1] > points[0] && points[1] < 46)
 })
 
+test('spark point follows the plotted samples and reports approximate counted time', () => {
+  const series = [60, 30, 90]
+  assert.deepEqual(sparkPoint(series, 5, 0), { index: 0, fps: 60, seconds: 2.5 })
+  assert.deepEqual(sparkPoint(series, 5, 0.5), { index: 1, fps: 30, seconds: 7.5 })
+  assert.deepEqual(sparkPoint(series, 5, 1.2), { index: 2, fps: 90, seconds: 12.5 })
+  assert.deepEqual(sparkPoint(series, 5, -1), { index: 0, fps: 60, seconds: 2.5 })
+  assert.deepEqual(sparkPoint([60, NaN, 90], 5, 1), { index: 1, fps: 90, seconds: 7.5 })
+  assert.equal(sparkPoint([60], 5, 0), null)
+  assert.equal(sparkPoint(series, 0, 0), null)
+  assert.equal(sparkPoint(series, 5, NaN), null)
+})
+
+test('editable charts use original bucket boundaries, not average steps or edited headline stats', () => {
+  const run = session(1, {
+    series: [60, 30, 90], seriesBounds: [0, 2, 5, 6], seriesSegmentIndex: 0, editable: true,
+    exclusions: [{ segmentIndex: 0, startSeconds: 2, endSeconds: 5 }],
+    stats: stats(100, { segmentIndex: 1, excludedSeconds: 3 }),
+  })
+
+  assert.equal(chartFraction(run, 1), 3.5 / 6)
+  assert.deepEqual(chartPoint(run, 3.5 / 6), { index: 1, fps: 30, seconds: 3.5 })
+  assert.deepEqual(chartPoint(run, 1), { index: 2, fps: 90, seconds: 5.5 })
+  assert.ok(caveats(session(2), run).includes('exclusions'))
+  assert.match(summaryText(run, 'en'), /manually filtered/)
+  assert.equal(normalizeSession({}).editable, false)
+})
+
+test('timeline handles move continuously and stay ordered inside the original duration', () => {
+  assert.deepEqual(moveTimelineEndpoint({ start: 0, end: 10 }, 10, 'start', 2.345), { start: 2.345, end: 10 })
+  assert.deepEqual(moveTimelineEndpoint({ start: 2, end: 8 }, 10, 'end', 6.789), { start: 2, end: 6.789 })
+  assert.deepEqual(moveTimelineEndpoint({ start: 2, end: 8 }, 10, 'start', -5), { start: 0, end: 8 })
+  assert.deepEqual(moveTimelineEndpoint({ start: 2, end: 8 }, 10, 'end', 50), { start: 2, end: 10 })
+  assert.deepEqual(moveTimelineEndpoint({ start: 2, end: 8 }, 10, 'start', 9), { start: 7.999, end: 8 })
+  assert.deepEqual(moveTimelineEndpoint({ start: 2, end: 8 }, 10, 'end', 1), { start: 2, end: 2.001 })
+  assert.deepEqual(moveTimelineEndpoint({ start: 0, end: 0.0005 }, 0.0005, 'end', 0), { start: 0, end: 0.0005 })
+})
+
+test('a single retained chart bucket still reports FPS at both timeline endpoints', () => {
+  const run = session(1, { series: [100], seriesBounds: [0, 0.6], editable: true })
+  assert.deepEqual(chartPoint(run, 0), { index: 0, fps: 100, seconds: 0.3 })
+  assert.deepEqual(chartPoint(run, 1), { index: 0, fps: 100, seconds: 0.3 })
+})
+
+test('the kept range is restored from saved outside-range filters, not from edited duration', () => {
+  const run = session(1, {
+    seriesBounds: [0, 2, 4, 6, 10], stats: stats(60, { measuredSeconds: 6 }),
+    exclusions: [
+      { segmentIndex: 0, startSeconds: 8, endSeconds: 10 },
+      { segmentIndex: 1, startSeconds: 0, endSeconds: 30 },
+      { segmentIndex: 0, startSeconds: 0, endSeconds: 2 },
+    ],
+  })
+  assert.deepEqual(keptTimelineRange(run), { start: 2, end: 8 })
+  assert.deepEqual(keptTimelineRange({ ...run, exclusions: [] }), { start: 0, end: 10 })
+  assert.equal(keptTimelineRange({ ...run, exclusions: [{ segmentIndex: 0, startSeconds: 0, endSeconds: 10 }] }), null)
+  assert.equal(keptTimelineRange({ ...run, exclusions: [{ segmentIndex: 0, startSeconds: 4, endSeconds: 5 }] }), null)
+})
+
 test('the page is wired to the contract commands and stays on theme tokens', () => {
   const css = readFileSync(new URL('../src/pages/benchmark.css', import.meta.url), 'utf8')
   assert.doesNotMatch(css.replace(/\/\*[\s\S]*?\*\//g, ''), /#[0-9a-f]{3,8}\b|rgba?\(|margin-left|padding-left|text-align:\s*(left|right)|\b(left|right)\s*:/i)
   const api = readFileSync(new URL('../src/api/benchmark.ts', import.meta.url), 'utf8')
   for (const command of ['perf_list', 'perf_rename', 'perf_delete', 'perf_clear', 'perf_export']) assert.ok(api.includes(`'${command}'`), command)
   assert.match(api, /'csv' \| 'changes-csv' \| 'json'/)
+})
+
+test('the shell forwards timeline clicks and their trigger to the benchmark page', async () => {
+  const source = readFileSync(new URL('../src/shell.ts', import.meta.url), 'utf8')
+  const parsed = ts.createSourceFile('shell.ts', source, ts.ScriptTarget.Latest, true)
+  const action = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'runAction')
+  assert.ok(action)
+  const compiled = ts.transpileModule(action.getText(parsed), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const calls = []
+  const run = new Function('runBenchmarkAction', `${compiled}\nreturn runAction`)((...args) => calls.push(args))
+  const button = { dataset: { id: '1' } }
+  for (const name of ['bench-timeline', 'bench-range-start', 'bench-range-end', 'bench-include-range', 'bench-reset-ranges']) {
+    await run(name, button)
+    assert.deepEqual(calls.at(-1), [name, button], `${name} was not dispatched`)
+  }
 })
 
 test('the recording chip follows the launch-time state and outside redraws spare a rename', () => {

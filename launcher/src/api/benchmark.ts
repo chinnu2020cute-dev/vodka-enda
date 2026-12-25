@@ -21,6 +21,7 @@ export interface BenchStats {
   frames: number
   measuredSeconds: number
   pausedSeconds: number
+  excludedSeconds: number
   avgFps: number
   peakFps: number
   minFps: number
@@ -72,6 +73,12 @@ export interface BenchFg {
   multiplier: number | null
 }
 
+export interface BenchExclusion {
+  segmentIndex: number
+  startSeconds: number
+  endSeconds: number
+}
+
 export interface BenchSession {
   id: string
   name: string | null
@@ -96,6 +103,10 @@ export interface BenchSession {
   stats: BenchStats | null
   series: number[]
   seriesStepSeconds: number
+  seriesBounds: number[]
+  seriesSegmentIndex: number
+  exclusions: BenchExclusion[]
+  editable: boolean
 }
 
 export type BenchExportFormat = 'csv' | 'changes-csv' | 'json'
@@ -105,6 +116,12 @@ export const benchList = () => invoke<unknown[]>('perf_list')
 
 export const benchRename = (id: string, name: string | null) =>
   invoke<void>('perf_rename', { id, name })
+
+export const benchExclude = (id: string, exclusions: BenchExclusion[]) =>
+  invoke<void>('perf_exclude', { id, exclusions })
+
+export const benchInclude = (id: string, selection: BenchExclusion) =>
+  invoke<void>('perf_include', { id, selection })
 
 export const benchDelete = (ids: string[]) => invoke<void>('perf_delete', { ids })
 
