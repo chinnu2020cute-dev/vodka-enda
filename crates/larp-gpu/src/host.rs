@@ -16575,11 +16575,13 @@ impl Host {
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                let result = p.swap_chain.Present(sync_interval, flags);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
-                if xefg {
-                    crate::xefg::after_present();
-                }
+                record_present(result, || {
+                    if xefg {
+                        crate::xefg::after_present();
+                    }
+                }, crate::overlay::perf::presented);
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -16940,10 +16942,11 @@ static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    record_present(result, crate::overlay::perf::presented);
+    record_present(result, || {}, crate::overlay::perf::presented);
 }
 
-fn record_present(result: windows::core::HRESULT, count: impl FnOnce()) {
+fn record_present(result: windows::core::HRESULT, feedback: impl FnOnce(), count: impl FnOnce()) {
+    feedback();
     // Match the frame-generation meter: positive DXGI statuses also pass
     // HRESULT::is_ok(), but only S_OK counts as an accepted picture for F9.
     if result.0 == 0 {
@@ -16975,9 +16978,21 @@ fn f9_counts_only_accepted_swap_chain_presents() {
         S_OK,
     ];
     for result in results {
-        record_present(result, || pictures += 1);
+        record_present(result, || {}, || pictures += 1);
     }
     assert_eq!(pictures, 2);
+}
+
+#[test]
+fn recorded_pictures_use_current_present_feedback() {
+    let each = std::cell::Cell::new(1);
+    let pictures = std::cell::Cell::new(0);
+    for current in [2, 1, 2] {
+        record_present(windows::core::HRESULT(0),
+            || each.set(current),
+            || pictures.set(pictures.get() + each.get()));
+    }
+    assert_eq!(pictures.get(), 5);
 }
 
 /// What a list notes as its last use of a texture for every use that
