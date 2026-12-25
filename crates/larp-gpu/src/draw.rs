@@ -4895,7 +4895,10 @@ impl State {
         }
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [mut x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        if p.dispatch_x_divisor > 1 && x > 0 {
+            x = x.div_ceil(p.dispatch_x_divisor);
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -7883,6 +7886,15 @@ impl State {
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // Ahead of the refresh, any rectangle expansion and the fetch. It
+        // advances `indirect_epoch`, so nothing cached of these arguments or
+        // the shaders' inputs from before it is reused.
+        if needs_window_mask_wait(
+            p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str())),
+            window_fence_enabled,
+        ) {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -7936,7 +7948,7 @@ impl State {
                 }
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                crate::indirect::bound_split(list, (&args.buffer, offset), p.dispatch_x_divisor)
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == DISPATCH
                 && max != 0
@@ -7947,12 +7959,50 @@ impl State {
                 // original compute root and pipeline after the clamp pass.
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 ran_compute = true;
-                crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, count_arg)
+                crate::indirect::bound_guarded(
+                    list,
+                    (&args.buffer, offset),
+                    stride,
+                    max,
+                    count_arg,
+                    p.dispatch_x_divisor,
+                )
                     .map(|(b, o)| {
                         static LOGGED: std::sync::Once = std::sync::Once::new();
                         LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
                         (Some(b), o, kind, stride)
                     })
+            } else if kind == DISPATCH && max != 0 && p.dispatch_x_divisor > 1 {
+                // Scale `ThreadGroupCountX` on GPU for repacked built-in compute
+                // replacements. If the scale pass cannot run (no clamp pipeline, no
+                // budget, or rejected layout), warn once and run unscaled rather than
+                // dropping the indirect dispatch; the repacked shaders guard every
+                // lane against the work-item count.
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                ran_compute = true;
+                match crate::indirect::scale_dispatch_x(
+                    list,
+                    (&args.buffer, offset),
+                    count_arg,
+                    stride,
+                    max,
+                    p.dispatch_x_divisor,
+                ) {
+                    Some((b, o)) => Some((Some(b), o, kind, stride)),
+                    None => {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::warn!(
+                                pipeline = %p.name,
+                                divisor = p.dispatch_x_divisor,
+                                stride,
+                                max,
+                                "indirect dispatch X scaling: a record set could not be scaled; it runs unscaled (said once)"
+                            );
+                        });
+                        Some((None, offset, kind, stride))
+                    }
+                }
             } else if kind == MESH && max != 0 && crate::indirect::mesh_guard_enabled() {
                 // `LARP_GUARD_MESH_INDIRECT=1`: the mesh records clamped first
                 // (`crate::indirect::bound_mesh`). Where the clamp cannot run
@@ -8106,6 +8156,37 @@ impl State {
         }
         true
     }
+}
+
+/// `PS_DistantWindowEmissivesDeferred`: its indirect draws read arguments
+/// and instances the distant window culling dispatch wrote (#3340).
+const WINDOW_MASK_PIXEL: &str = "a09dcf112c9345a7";
+
+/// Whether an indirect draw by `stages` (stage, title hash) needs
+/// [`crate::barriers::Wait::WindowMask`] ahead of it. The switch is asked
+/// only for the one program: every other execution compares and goes on.
+/// From #4360 by @BUZZARDGTA, the barrier's design by @Obuk0.
+#[inline]
+fn needs_window_mask_wait<'a>(
+    mut stages: impl Iterator<Item = (&'a str, &'a str)>,
+    enabled: impl FnOnce() -> bool,
+) -> bool {
+    stages.any(|(stage, hash)| stage == "pixel" && hash == WINDOW_MASK_PIXEL) && enabled()
+}
+
+fn window_fence_setting(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// `LARP_WINDOW_FENCE=0` leaves the distant windows to the title's barriers.
+#[cold]
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = window_fence_setting(std::env::var("LARP_WINDOW_FENCE").ok().as_deref());
+        tracing::info!(on, "distant windows: barrier before their indirect draws (LARP_WINDOW_FENCE)");
+        on
+    })
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -8838,6 +8919,38 @@ fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_fence_defaults_on_and_zero_disables_it() {
+        for on in [None, Some(""), Some("1"), Some("unknown")] {
+            assert!(window_fence_setting(on), "{on:?}");
+        }
+        for off in ["0", " 0 \n"] {
+            assert!(!window_fence_setting(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn window_mask_wait_is_only_for_the_distant_window_pixel_shader() {
+        for geometry in ["vertex", "mesh"] {
+            let target = [(geometry, "1111111111111111"), ("pixel", "a09dcf112c9345a7")];
+            assert!(needs_window_mask_wait(target.into_iter(), || true));
+            assert!(!needs_window_mask_wait(target.into_iter(), || false));
+        }
+        // Nothing else gets a barrier, or as much as asks the switch.
+        let others: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("compute", "2dc364df5d3278b8")],
+            &[("compute", "a09dcf112c9345a7")],
+            &[("mesh", "a09dcf112c9345a7"), ("pixel", "0000000000000000")],
+            &[("vertex", "1111111111111111"), ("pixel", "a09dcf112c9345a6")],
+            &[("vertex", "a09dcf112c9345a7")],
+        ];
+        for stages in others {
+            let wait = needs_window_mask_wait(stages.iter().copied(), || panic!("switch asked for {stages:?}"));
+            assert!(!wait, "{stages:?}");
+        }
+    }
 
     #[test]
     fn direct_dispatches_stay_within_the_group_limit() {

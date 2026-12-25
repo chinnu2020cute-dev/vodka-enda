@@ -92,8 +92,11 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
+    "LARP_WINDOW_STATS",
+    "LARP_WINDOW_STATS_METRICS",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
+    "LARP_NO_LETTERBOX",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
@@ -568,8 +571,33 @@ fn build_for_adapter(
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
     }
+    if play {
+        let metrics = [
+            (launch.window_stats_cpu, "cpu"),
+            (launch.window_stats_ram, "ram"),
+            (launch.window_stats_gpu, "gpu"),
+            (launch.window_stats_vram, "vram"),
+            (launch.window_stats_fps, "fps"),
+            (launch.window_stats_frame_time, "frame_time"),
+            (launch.window_stats_draws, "draws"),
+            (launch.window_stats_resolution, "resolution"),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, name)| enabled.then_some(name))
+        .collect::<Vec<_>>()
+        .join(",");
+        child
+            .env(
+                "LARP_WINDOW_STATS",
+                if launch.show_window_stats { "1" } else { "0" },
+            )
+            .env("LARP_WINDOW_STATS_METRICS", metrics);
+    }
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
+    }
+    if launch.no_letterbox {
+        child.env("LARP_NO_LETTERBOX", "1");
     }
     if !launch.allow_tearing {
         child.env("LARP_NO_TEARING", "1");

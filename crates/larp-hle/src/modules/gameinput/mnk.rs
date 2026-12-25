@@ -148,6 +148,13 @@ impl Wheel {
         if delta != 0 && self.rest != 0 && (delta < 0) != (self.rest < 0) {
             self.rest = 0;
         }
+        // Reversing also drops the presses of the direction just left.
+        if delta != 0 {
+            let dir = if delta > 0 { WHEEL_UP } else { WHEEL_DOWN };
+            if self.queue.front().is_some_and(|&queued| queued != dir) {
+                self.queue.clear();
+            }
+        }
         self.rest = self.rest.saturating_add(delta);
         let key = if self.rest > 0 { WHEEL_UP } else { WHEEL_DOWN };
         let n = (self.rest / WHEEL_DELTA).unsigned_abs() as usize;
@@ -166,7 +173,9 @@ impl Wheel {
                 return Some(key);
             }
             self.now = None;
-            self.free_at = until + WHEEL_GAP_MS;
+            // A late poll sees the release itself: the next notch waits for
+            // a later poll, or it would merge into this press.
+            self.free_at = (until + WHEEL_GAP_MS).max(ms + 1);
         }
         if ms >= self.free_at
             && let Some(key) = self.queue.pop_front()
@@ -181,6 +190,11 @@ impl Wheel {
 fn wheel() -> MutexGuard<'static, Wheel> {
     static WHEEL: OnceLock<Mutex<Wheel>> = OnceLock::new();
     WHEEL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear_wheel_inputs() {
+    *wheel() = Wheel::default();
+    crate::native_actions::clear_wheel();
 }
 
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
@@ -1601,8 +1615,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);
         *m = Mouse::default();
-        *wheel() = Wheel::default();
-        crate::native_actions::clear_wheel();
+        clear_wheel_inputs();
         return Some(PadState::default());
     }
     if m.window != hwnd as usize {
@@ -1621,8 +1634,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let was_ui = UI_WAS_ON.swap(ui != UiMode::None, Relaxed);
     if ui != UiMode::None && !was_ui {
         forget_buttons();
-        *wheel() = Wheel::default();
-        crate::native_actions::clear_wheel();
+        clear_wheel_inputs();
     } else if ui == UiMode::None && was_ui {
         SWALLOWED.store(physical, Relaxed);
         forget_buttons();
@@ -1999,7 +2011,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         wm::WM_KILLFOCUS => {
             forget_buttons();
             crate::mouselook::clear_motion();
-            crate::native_actions::clear_wheel();
+            clear_wheel_inputs();
         }
         wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT && hides_cursor() => {
             // SAFETY: a plain Win32 call on the window's thread.
@@ -2499,5 +2511,60 @@ mod tests {
         );
         assert_eq!(air_shoot.buttons & RIGHT_SHOULDER, RIGHT_SHOULDER);
         assert_eq!(air_shoot.buttons & A, 0);
+    }
+
+    /// Every key `poll` starts pressing, in order, over a monotonic clock.
+    fn presses(w: &mut Wheel) -> Vec<u8> {
+        let mut keys = Vec::new();
+        let mut held = None;
+        for ms in (0..1000).step_by(10) {
+            let next = w.poll(ms);
+            if let Some(key) = next.filter(|&key| held != Some(key)) {
+                keys.push(key);
+            }
+            held = next;
+        }
+        keys
+    }
+
+    #[test]
+    fn reversing_drops_queued_presses_from_the_previous_direction() {
+        let mut w = Wheel::default();
+        w.scroll(3 * WHEEL_DELTA);
+        w.scroll(-WHEEL_DELTA);
+        let keys = presses(&mut w);
+        assert_eq!(keys, [WHEEL_DOWN]);
+
+        let mut w = Wheel::default();
+        w.scroll(WHEEL_DELTA);
+        w.scroll(WHEEL_DELTA);
+        assert_eq!(presses(&mut w), [WHEEL_UP, WHEEL_UP]);
+    }
+
+    #[test]
+    fn a_late_poll_keeps_two_wheel_notches_apart() {
+        let mut w = Wheel::default();
+        w.scroll(2 * WHEEL_DELTA);
+        assert_eq!(w.poll(0), Some(WHEEL_UP));
+        // The poll thread stalls past both the press and its gap.
+        let late = WHEEL_PULSE_MS + WHEEL_GAP_MS;
+        assert_eq!(w.poll(late), None);
+        assert_eq!(w.poll(late + 1), Some(WHEEL_UP));
+        assert_eq!(w.poll(late + 1 + WHEEL_PULSE_MS), None);
+    }
+
+    #[test]
+    fn a_repeated_late_poll_still_shows_release_before_the_next_notch() {
+        let mut w = Wheel::default();
+        w.scroll(2 * WHEEL_DELTA);
+        assert_eq!(w.poll(0), Some(WHEEL_UP));
+        let late = WHEEL_PULSE_MS + WHEEL_GAP_MS;
+        // Two reads at the same late stamp both see the release.
+        assert_eq!(w.poll(late), None);
+        assert_eq!(w.poll(late), None);
+        // One millisecond on, exactly one queued notch appears.
+        assert_eq!(w.poll(late + 1), Some(WHEEL_UP));
+        assert_eq!(w.poll(late + 1 + WHEEL_PULSE_MS), None);
+        assert_eq!(w.poll(late + 1 + WHEEL_PULSE_MS + WHEEL_GAP_MS + 1), None);
     }
 }

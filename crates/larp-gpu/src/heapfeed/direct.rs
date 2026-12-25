@@ -224,15 +224,23 @@ pub(super) fn post_cut() -> bool {
     CUT.load(Acquire) != EXECUTED.load(Acquire)
 }
 
+/// Share the same cut decision and accounting with the small-write path.
+pub(super) fn defer_post_cut(bytes: usize) -> bool {
+    if !post_cut() {
+        return false;
+    }
+    COUNTS[4].fetch_add(1, Relaxed);
+    COUNTS[5].fetch_add(bytes as u64, Relaxed);
+    true
+}
+
 /// Heap offsets `[from, to)` (`from < to`): whether they may be written in
 /// place now. Under the feed's lock. Counted.
 pub(super) fn may(from: usize, to: usize) -> bool {
     let Some(m) = MARKS.get() else { return false };
     // P0: decided after a cut but before its execute, a write stamped
     // `CUT + 1` would land ahead of that submission's GPU reads.
-    if post_cut() {
-        COUNTS[4].fetch_add(1, Relaxed);
-        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+    if defer_post_cut(to - from) {
         return false;
     }
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
@@ -388,6 +396,26 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    #[test]
+    fn padding_extension_protects_the_next_stripe_until_its_copy_lands() {
+        let marks = Marks::new(3 * SPAN);
+        marks.sent(std::iter::once((0, (3 * SPAN) as u64)), 1);
+        let start = SPAN - 4097;
+        marks.queued(start, SPAN);
+        let mut len = 4097;
+        let off = super::super::extend_staged(start as u64, &mut len, 4112, start as u64 + 1, 4097, |lo, hi| {
+            assert_eq!((lo, hi), (SPAN, SPAN + 1));
+            marks.queued(lo, hi);
+        });
+        assert_eq!(off, Some(1));
+        assert_eq!(len, 4098);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 1, 2), Verdict::CopyPending);
+        assert_eq!(marks.check(2 * SPAN, 2 * SPAN + 1, 1, 2), Verdict::InPlace);
+        marks.sent(std::iter::once((start as u64, len)), 3);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 2, 3), Verdict::CopyPending);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 3, 3), Verdict::InPlace);
+    }
 
     #[test]
     fn a_pending_copy_keeps_the_stripe_queued() {

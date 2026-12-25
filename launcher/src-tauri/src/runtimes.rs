@@ -21,10 +21,9 @@ const NR_DLL: &str = "nvngx_dlssnr.dll";
 const NR_ARCHIVE_SIZE: u64 = 745_405_590;
 const NR_MAX_MEMBER: u64 = 276_162_560;
 
-const OG_VODKA_GITHUB_API: &str = "https://api.github.com/repos/skuza-oss/vodka/releases/latest";
-const OG_VODKA_LATEST_PAGE: &str = "https://github.com/skuza-oss/vodka/releases/latest";
-const OG_VODKA_TAG_PAGE: &str = "https://github.com/skuza-oss/vodka/releases/tag/";
-const OG_VODKA_DOWNLOADS: &str = "https://github.com/skuza-oss/vodka/releases/download";
+/// The newest release in git.gtahub.st's copy of upstream VODKA (Forgejo's API).
+const OG_VODKA_LATEST: &str =
+    "https://git.gtahub.st/api/v1/repos/github/skuza-oss--vodka/releases/latest";
 const OG_VODKA_ZIP_ASSET: &str = "vodka-win64.zip";
 const OG_VODKA_SUMS_ASSET: &str = "SHA256SUMS.txt";
 pub const SHADER_MANIFEST_NAME: &str = "shader-pack-manifest.json";
@@ -137,7 +136,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "shaders",
         title: "VODKA replacement shaders (latest)",
-        detail: "Latest fixed shaders pulled automatically from OG VODKA releases on GitHub (skuza-oss/vodka) on launch.",
+        detail: "Latest fixed shaders pulled automatically from OG VODKA releases on git.gtahub.st (skuza-oss/vodka) on launch.",
         folder: "shader-replace",
         source: Source::LatestOgVodkaShaders,
         members: include!(concat!(env!("OUT_DIR"), "/shader_pack.rs")),
@@ -1150,22 +1149,24 @@ pub fn has_local_shaders(dir: &Path) -> bool {
         })
 }
 
-fn allowed_shader_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split('/').next().unwrap_or("");
-    if host.contains('@') || host.contains(':') {
-        return false;
-    }
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "github.com"
-            | "api.github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "codeload.github.com"
-    )
+/// git.gtahub.st redirects a release file to its storage on lucia.st. The shaders
+/// come from nowhere else, GitHub included.
+fn shader_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() <= 10 && allowed_shader_redirect(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("Refusing a redirect away from git.gtahub.st")
+        }
+    })
+}
+
+fn allowed_shader_redirect(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("git.gtahub.st" | "lucia.st"))
 }
 
 fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
@@ -1219,63 +1220,21 @@ fn manifest_files_verified(dir: &Path, manifest: &ShaderManifest) -> bool {
         })
 }
 
-fn fetch_og_release(client: &reqwest::blocking::Client) -> Result<(OgRelease, &'static str)> {
-    let mut errors = Vec::new();
-    for (source, url) in [("GitHub", OG_VODKA_GITHUB_API)] {
-        let mut request = client
-            .get(url)
-            .header("Accept", "application/vnd.github+json");
-        if source == "GitHub" {
-            request = request.header("X-GitHub-Api-Version", "2022-11-28");
-        }
-        match request
-            .send()
-            .and_then(|resp| resp.error_for_status())
-            .and_then(|resp| resp.text())
-            .map_err(anyhow::Error::from)
-            .and_then(|body| serde_json::from_str::<OgRelease>(&body).map_err(anyhow::Error::from))
-        {
-            Ok(release) if !release.tag_name.trim().is_empty() => return Ok((release, source)),
-            Ok(_) => errors.push(format!("{source}: release response had no tag_name")),
-            Err(err) => errors.push(format!("{source}: {err}")),
-        }
-    }
-    // The API allows 60 calls an hour without a token (403 "rate limit exceeded" past
-    // that). The release page is not counted against it: its redirect names the tag, and
-    // the two assets are at fixed download URLs.
-    match og_release_from_page(client) {
-        Ok(release) => return Ok((release, "GitHub release page")),
-        Err(err) => errors.push(format!("GitHub release page: {err}")),
-    }
-    bail!(
-        "Could not check latest OG VODKA release (skuza-oss/vodka): {}",
-        errors.join("; ")
-    )
-}
-
-/// The latest release's tag from where `releases/latest` redirects, with the shader zip and
-/// its checksums at their download URLs.
-fn og_release_from_page(client: &reqwest::blocking::Client) -> Result<OgRelease> {
-    let resp = client.get(OG_VODKA_LATEST_PAGE).send()?.error_for_status()?;
-    let tag = og_tag_from_url(resp.url().as_str())
-        .ok_or_else(|| anyhow!("the release page did not lead to a tag ({})", resp.url()))?;
-    let asset = |name: &str| OgAsset {
-        name: name.to_owned(),
-        browser_download_url: format!("{OG_VODKA_DOWNLOADS}/{tag}/{name}"),
-    };
-    Ok(OgRelease {
-        assets: vec![asset(OG_VODKA_ZIP_ASSET), asset(OG_VODKA_SUMS_ASSET)],
-        tag_name: tag,
-    })
-}
-
-/// `…/releases/tag/<tag>` → `<tag>`, for a tag of the characters release tags use.
-fn og_tag_from_url(url: &str) -> Option<String> {
-    let tag = url.split('?').next()?.strip_prefix(OG_VODKA_TAG_PAGE)?.trim_end_matches('/');
-    (!tag.is_empty()
-        && tag.len() <= 64
-        && tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
-    .then(|| tag.to_owned())
+fn fetch_og_release(client: &reqwest::blocking::Client) -> Result<OgRelease> {
+    let body = client
+        .get(OG_VODKA_LATEST)
+        .header("Accept", "application/json")
+        .send()
+        .and_then(|resp| resp.error_for_status())
+        .and_then(|resp| resp.text())
+        .context("Could not check the latest OG VODKA release on git.gtahub.st")?;
+    let release: OgRelease =
+        serde_json::from_str(&body).context("Reading the latest OG VODKA release")?;
+    ensure!(
+        !release.tag_name.trim().is_empty(),
+        "The latest OG VODKA release has no tag"
+    );
+    Ok(release)
 }
 
 fn extract_og_shaders(
@@ -1519,7 +1478,7 @@ pub fn install_nr(root: &Path, mut on_progress: impl FnMut(&str, u64, Option<u64
     Ok(())
 }
 
-/// Checks the latest release on OG VODKA (`skuza-oss/vodka` on GitHub)
+/// Checks the latest release on OG VODKA (git.gtahub.st's copy of `skuza-oss/vodka`)
 /// and updates `root/shader-replace/` if a newer release is published or any
 /// local shader file is missing or modified.
 pub fn sync_latest_shaders(
@@ -1528,6 +1487,7 @@ pub fn sync_latest_shaders(
 ) -> Result<ShaderSyncOutcome> {
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
+        .redirect(shader_redirects())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300))
         .user_agent(format!(
@@ -1540,24 +1500,24 @@ pub fn sync_latest_shaders(
         0,
         None,
     );
-    let (release, source) = fetch_og_release(&client)?;
+    let release = fetch_og_release(&client)?;
     let tag = release.tag_name.trim().to_owned();
     let zip_asset = release
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(OG_VODKA_ZIP_ASSET))
-        .ok_or_else(|| anyhow!("OG VODKA {tag} ({source}) has no {OG_VODKA_ZIP_ASSET} asset"))?;
+        .ok_or_else(|| anyhow!("OG VODKA {tag} has no {OG_VODKA_ZIP_ASSET} asset"))?;
     let sums_asset = release
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(OG_VODKA_SUMS_ASSET))
-        .ok_or_else(|| anyhow!("OG VODKA {tag} ({source}) has no {OG_VODKA_SUMS_ASSET} asset"))?;
+        .ok_or_else(|| anyhow!("OG VODKA {tag} has no {OG_VODKA_SUMS_ASSET} asset"))?;
     ensure!(
-        allowed_shader_url(&zip_asset.browser_download_url),
+        crate::updater::allowed_update_url(&zip_asset.browser_download_url),
         "Refusing untrusted OG VODKA archive URL"
     );
     ensure!(
-        allowed_shader_url(&sums_asset.browser_download_url),
+        crate::updater::allowed_update_url(&sums_asset.browser_download_url),
         "Refusing untrusted OG VODKA checksums URL"
     );
 
@@ -1909,35 +1869,33 @@ mod tests {
     }
 
     #[test]
-    fn allowed_shader_url_accepts_only_trusted_https_hosts() {
-        assert!(allowed_shader_url(
-            "https://github.com/skuza-oss/vodka/releases/download/v0.7.1/vodka-win64.zip"
+    fn shaders_come_only_from_gtahub_and_its_storage() {
+        assert!(crate::updater::allowed_update_url(OG_VODKA_LATEST));
+        let allowed = |url: &str| allowed_shader_redirect(&reqwest::Url::parse(url).unwrap());
+        assert!(allowed("https://git.gtahub.st/attachments/0b5a598c"));
+        assert!(allowed(
+            "https://lucia.st/releases/skuza-oss--vodka/v0.9.0/vodka-win64.zip"
         ));
-        assert!(allowed_shader_url(
-            "https://release-assets.githubusercontent.com/abc/vodka-win64.zip"
-        ));
-        assert!(!allowed_shader_url(
-            "https://mirror.example/skuza/vodka/releases/download/v0.7.1/vodka-win64.zip"
-        ));
-        assert!(!allowed_shader_url(
-            "http://github.com/skuza-oss/vodka/releases/download/v0.7.1/vodka-win64.zip"
-        ));
-        assert!(!allowed_shader_url(
-            "https://github.com@evil.example/vodka-win64.zip"
-        ));
-        assert!(!allowed_shader_url("https://evil.example/vodka-win64.zip"));
+        for refused in [
+            "https://github.com/skuza-oss/vodka/releases/download/v0.9.0/vodka-win64.zip",
+            "https://release-assets.githubusercontent.com/abc/vodka-win64.zip",
+            "http://git.gtahub.st/x.zip",
+            "https://git.gtahub.st:8443/x.zip",
+            "https://git.gtahub.st@evil.example/x.zip",
+            "https://user:pass@lucia.st/x.zip",
+            "https://lucia.st.evil.example/x.zip",
+        ] {
+            assert!(!allowed(refused), "{refused}");
+        }
     }
 
     #[test]
-    fn the_release_page_redirect_names_the_tag() {
-        assert_eq!(
-            og_tag_from_url("https://github.com/skuza-oss/vodka/releases/tag/v0.8.1").as_deref(),
-            Some("v0.8.1")
-        );
-        assert_eq!(og_tag_from_url("https://github.com/skuza-oss/vodka/releases/tag/v0.8.1/?x=1").as_deref(), Some("v0.8.1"));
-        assert_eq!(og_tag_from_url("https://github.com/skuza-oss/vodka/releases"), None);
-        assert_eq!(og_tag_from_url("https://github.com/skuza-oss/vodka/releases/tag/../x"), None);
-        assert_eq!(og_tag_from_url("https://example.com/skuza-oss/vodka/releases/tag/v1"), None);
+    #[ignore = "downloads from git.gtahub.st"]
+    fn the_git_server_supplies_the_shaders() {
+        let temp = tempfile::tempdir().unwrap();
+        let sync = || sync_latest_shaders(temp.path(), |_, _, _| {}).unwrap();
+        assert!(matches!(sync(), ShaderSyncOutcome::Updated { count, .. } if count > 0));
+        assert!(matches!(sync(), ShaderSyncOutcome::UpToDate { .. }));
     }
 
     #[test]

@@ -107,7 +107,7 @@ $head = @(
     "Every ``LARP_*`` switch the source reads ($($sites.Count)), generated from commit $commit by",
     '`scripts/switch-list.ps1`. Search this file for a word of the symptom (ray, mesh, pipeline,',
     'stall, pacing...). Before using a switch, read what it says here and, if you can go online,',
-    "the line it is read at: https://github.com/VGLALALA/vodka-rdna/blob/$commit/<file>#L<line>.",
+    "the line it is read at: https://git.gtahub.st/VGLALALA/vodka-rdna/src/commit/$commit/<file>#L<line>.",
     '',
     'A player sets one in the launcher: Settings, Custom Environment Variables (or',
     '`switch.ps1 -Set NAME=value`). "launcher setting": the launcher sets it from one of',

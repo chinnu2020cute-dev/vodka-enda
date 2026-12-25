@@ -476,17 +476,32 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
 /// Blocks given back, by class (their addresses), and their bytes.
 struct Pool {
     free: [Vec<usize>; POOL_CLASSES],
+    /// Prefix that has stayed free throughout the current sampling window.
+    /// A take pops from the end. Returns never extend this prefix.
+    untouched: [usize; POOL_CLASSES],
+    /// Prefix that also survived the previous window, before any takes
+    /// this window. Only the intersection of both prefixes can be freed.
+    idle: [usize; POOL_CLASSES],
+    ticks_left: u8,
     bytes: usize,
 }
 
 impl Pool {
     const fn new() -> Pool {
-        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+        Pool {
+            free: [const { Vec::new() }; POOL_CLASSES],
+            untouched: [0; POOL_CLASSES],
+            idle: [0; POOL_CLASSES],
+            ticks_left: 0,
+            bytes: 0,
+        }
     }
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
-        let at = self.free.get_mut(class)?.pop()?;
+        let free = self.free.get_mut(class)?;
+        let at = free.pop()?;
+        self.untouched[class] = self.untouched[class].min(free.len());
         self.bytes -= cap;
         Some(at)
     }
@@ -502,9 +517,68 @@ impl Pool {
         self.bytes += cap;
         true
     }
+
+    fn retire_idle(&mut self, retired: &mut [usize]) -> Option<(usize, usize)> {
+        // Allow three pressure ticks for a burst to recur. The first tick
+        // only records the free lists. A busy pool skips the tick entirely.
+        if self.ticks_left == 0 {
+            self.idle = self.untouched;
+            self.untouched = self.free.each_ref().map(Vec::len);
+            self.ticks_left = 3;
+        }
+        self.ticks_left -= 1;
+        for i in (0..POOL_CLASSES).rev() {
+            let available = self.idle[i].min(self.untouched[i]);
+            if available == 0 {
+                continue;
+            }
+            let cap = 1usize << (POOL_MIN_SHIFT as usize + i);
+            let limit = ((16 << 20) / cap).max(1);
+            let count = available.min(retired.len()).min(limit);
+            retired[..count].copy_from_slice(&self.free[i][..count]);
+            self.free[i].drain(..count);
+            self.idle[i] -= count;
+            self.untouched[i] -= count;
+            self.bytes -= count * cap;
+            return Some((count, cap));
+        }
+        None
+    }
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+
+/// Under host RAM pressure, retire idle read blocks from the largest
+/// eligible class. Bound work on the present thread to 64 frees and
+/// 16 MiB per tick, or one block if that block alone exceeds 16 MiB.
+pub(crate) fn trim_read_pool() {
+    trim_read_pool_in(&POOL, |at, cap| {
+        let layout =
+            std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+        // SAFETY: for_read allocated this class with exactly this layout.
+        // Only the last Memory owner returns it, and it is out of POOL now.
+        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+    });
+}
+
+fn trim_read_pool_in(pool: &Mutex<Pool>, mut release: impl FnMut(usize, usize)) {
+    let mut retired = [0; 64];
+    let (count, cap) = {
+        let mut pool = match pool.try_lock() {
+            Ok(pool) => pool,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        let Some(batch) = pool.retire_idle(&mut retired) else {
+            return;
+        };
+        batch
+    };
+    for &at in &retired[..count] {
+        release(at, cap);
+    }
+}
+
 /// Buffers given a block from the pool, and given one of their own
 /// (diagnostics).
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
@@ -656,23 +730,71 @@ pub(crate) enum Op {
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
-    Shows { handle: u64, hosted: Arc<Hosted> },
+    /// `deferrable` is `true` when the handle already showed a ready texture
+    /// and `hosted` waits behind it in the registry.
+    Shows { handle: u64, hosted: Arc<Hosted>, deferrable: bool },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
+const MIPS_FRAME_MAX_DEFAULT: usize = usize::MAX;
+
+fn parse_mips_frame_max(raw: Option<&str>) -> usize {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(n) => n.clamp(1, 2048),
+        None => MIPS_FRAME_MAX_DEFAULT,
+    }
+}
+
+fn mips_frame_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| parse_mips_frame_max(std::env::var("LARP_MIPS_FRAME_MAX").ok().as_deref()))
+}
+
 use crate::host::mip_early::{Batch as UploadBatch, Ticket as UploadTicket};
-static OPS: Mutex<UploadBatch> = Mutex::new(UploadBatch::new());
+
+struct OpsQueue {
+    batch: UploadBatch,
+    frame: u64,
+    shows_taken: usize,
+}
+
+static OPS: Mutex<OpsQueue> = Mutex::new(OpsQueue {
+    batch: UploadBatch::new(),
+    frame: u64::MAX,
+    shows_taken: 0,
+});
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).batch.extend(ops);
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> (Vec<Op>, UploadTicket) {
-    let batch = OPS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let budget = mips_frame_max();
+    let frame = crate::frame::current();
+    let unlimited = budget == usize::MAX || crate::pipeline::startup_active();
+    let (ops, ticket) = {
+        let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.frame != frame {
+            q.frame = frame;
+            q.shows_taken = 0;
+        }
+        if unlimited {
+            let (taken, ticket) = q.batch.take();
+            let count = taken.iter().filter(|op| matches!(op, Op::Shows { .. })).count();
+            q.shows_taken = q.shows_taken.saturating_add(count);
+            (taken, ticket)
+        } else {
+            let max_shows = budget.saturating_sub(q.shows_taken);
+            let (taken, count, ticket) = q.batch.take_budgeted(max_shows);
+            q.shows_taken = q.shows_taken.saturating_add(count);
+            (taken, ticket)
+        }
+    };
     crate::host::mip_early::prepare();
-    batch
+    (ops, ticket)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1339,14 +1461,41 @@ pub fn landed(into: Destination, ok: bool) {
     });
 }
 
+fn parse_mips_ahead_pool(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether `larp-mips-textures` uses a bounded multi-worker pool (up to 2
+/// workers, queue cap 2048) instead of a single worker with cap 512
+/// (`LARP_MIPS_AHEAD_POOL`, default on; `0`/`off`/`false`/`no` reverts).
+fn mips_ahead_pool_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_mips_ahead_pool(std::env::var("LARP_MIPS_AHEAD_POOL").ok().as_deref()))
+}
+
+fn early_most() -> u64 {
+    if mips_ahead_pool_enabled() { EARLY_MOST } else { EARLY_MOST_LEGACY }
+}
+
 /// Has `hosted`'s host texture made ahead of the drain that records its
-/// upload (`Host::mips_send`), on one dedicated thread (`Ahead`).
+/// upload (`Host::mips_send`), on a bounded pool matching `LARP_TEXEVENT_THREADS`
+/// (or 1 worker when `LARP_MIPS_AHEAD_POOL=0`).
 fn made_ahead(hosted: &Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
     static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    let maker = MAKER.get_or_init(|| {
+        let workers = if mips_ahead_pool_enabled() {
+            crate::texevents::configured_worker_count().clamp(1, 2)
+        } else {
+            1
+        };
+        Ahead::start("larp-mips-textures", early_most() as usize, workers, make_early)
+    });
     let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
     if given != Given::Queued {
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
@@ -1361,12 +1510,14 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+    // With 2 workers, both may pass this check before either finishes, so the
+    // cap is approximate (may be exceeded by at most 1).
+    if crate::texevents::early_undrained().0 >= early_most() {
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
         return;
     }
-    let made = hosted.make_early();
+    let made = crate::texheap::in_early_maker(|| hosted.make_early());
     add(
         match made {
             MadeEarly::Made => EARLY_MADE,
@@ -1378,7 +1529,34 @@ fn make_early(hosted: Arc<Hosted>) {
     hosted.early_dealt_with();
 }
 
-const EARLY_MOST: u64 = 512;
+const EARLY_MOST_LEGACY: u64 = 512;
+const EARLY_MOST: u64 = 2048;
+/// Bounded early texture creation for `host::mip_early` workers: enforces
+/// [`early_most`], skips already-done/unmade/unheld textures, and updates the
+/// same counters as `make_early`.
+pub(crate) fn make_early_bounded(hosted: &Arc<Hosted>) -> Option<ID3D12Resource> {
+    use crate::texevents::MadeEarly;
+    if let Some(tex) = hosted.made() {
+        return Some(tex.clone());
+    }
+    if hosted.unmade() || hosted.early_done() || Arc::strong_count(hosted) <= 1 {
+        return None;
+    }
+    if crate::texevents::early_undrained().0 >= early_most() {
+        add(EARLY_HELD_BACK, 1);
+        return None;
+    }
+    let made = crate::texheap::in_early_maker(|| hosted.make_early());
+    add(
+        match made {
+            MadeEarly::Made => EARLY_MADE,
+            MadeEarly::NotMade => EARLY_NOT_MADE,
+            MadeEarly::Already => EARLY_ALREADY,
+        },
+        1,
+    );
+    hosted.made().cloned()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Given {
@@ -1387,50 +1565,118 @@ enum Given {
     Stopped,
 }
 
+struct AheadQueue<T> {
+    items: Mutex<std::collections::VecDeque<T>>,
+    more: std::sync::Condvar,
+    cap: usize,
+    alive: std::sync::atomic::AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
+}
+
 struct Ahead<T> {
-    to: std::sync::mpsc::SyncSender<T>,
+    queue: Arc<AheadQueue<T>>,
     name: &'static str,
     stop_said: std::sync::atomic::AtomicBool,
 }
 
+impl<T> Drop for Ahead<T> {
+    fn drop(&mut self) {
+        let _guard = self.queue.items.lock().unwrap_or_else(|e| e.into_inner());
+        self.queue.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.queue.more.notify_all();
+    }
+}
+
+struct AliveGuard<T>(Arc<AheadQueue<T>>);
+impl<T> Drop for AliveGuard<T> {
+    fn drop(&mut self) {
+        self.0.alive.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 impl<T: Send + 'static> Ahead<T> {
-    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
-        let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
-        let run = move || {
-            larp_tracy::thread_name(name);
-            let mut panics = 0u64;
-            while let Ok(thing) = from.recv() {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
-                    panics += 1;
-                    if panics == 1 {
-                        tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
+    fn start(
+        name: &'static str,
+        most: usize,
+        workers: usize,
+        work: impl Fn(T) + Send + Sync + 'static,
+    ) -> Option<Ahead<T>> {
+        let queue = Arc::new(AheadQueue {
+            items: Mutex::new(std::collections::VecDeque::with_capacity(most.min(64))),
+            more: std::sync::Condvar::new(),
+            cap: most,
+            alive: std::sync::atomic::AtomicUsize::new(0),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let work = Arc::new(work);
+        let mut started = 0usize;
+        for i in 0..workers.max(1) {
+            let q = queue.clone();
+            let w = work.clone();
+            let thread_name = format!("{name}-{i}");
+            let spawn_name = thread_name.clone();
+            q.alive.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let res = std::thread::Builder::new().name(spawn_name).spawn(move || {
+                let _alive = AliveGuard(q.clone());
+                larp_tracy::thread_name(&thread_name);
+                let mut panics = 0u64;
+                loop {
+                    let thing = {
+                        let mut items = q.items.lock().unwrap_or_else(|e| e.into_inner());
+                        while items.is_empty() {
+                            if q.closed.load(std::sync::atomic::Ordering::Acquire) {
+                                return;
+                            }
+                            items = q.more.wait(items).unwrap_or_else(|e| e.into_inner());
+                        }
+                        items.pop_front().expect("non-empty queue")
+                    };
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w(thing))).is_err() {
+                        panics += 1;
+                        if panics == 1 {
+                            tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
+                        }
+                        add(EARLY_PANICKED, 1);
                     }
-                    add(EARLY_PANICKED, 1);
+                }
+            });
+            match res {
+                Ok(_) => started += 1,
+                Err(e) => {
+                    q_dec(&queue);
+                    if started == 0 {
+                        tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
+                        return None;
+                    }
+                    tracing::warn!(worker = i, error = %e, "{name}: failed to spawn extra worker");
+                    break;
                 }
             }
-        };
-        match std::thread::Builder::new().name(name.into()).spawn(run) {
-            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
-            Err(e) => {
-                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
-                None
-            }
         }
+        Some(Ahead { queue, name, stop_said: Default::default() })
     }
 
     fn give(&self, thing: T) -> Given {
-        match self.to.try_send(thing) {
-            Ok(()) => Given::Queued,
-            Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                if !self.stop_said.swap(true, Relaxed) {
-                    let name = self.name;
-                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
-                }
-                Given::Stopped
+        if self.queue.alive.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            if !self.stop_said.swap(true, Relaxed) {
+                let name = self.name;
+                tracing::error!("{name}: its threads stopped: its work is left undone from here on (said once)");
             }
+            return Given::Stopped;
         }
+        let mut items = self.queue.items.lock().unwrap_or_else(|e| e.into_inner());
+        if items.len() >= self.queue.cap {
+            return Given::Full;
+        }
+        items.push_back(thing);
+        drop(items);
+        self.queue.more.notify_one();
+        Given::Queued
     }
+}
+
+fn q_dec<T>(q: &Arc<AheadQueue<T>>) {
+    q.alive.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1878,11 +2124,11 @@ fn complete(
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    let deferrable = crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone());
+    ops.push(Op::Shows { handle, hosted, deferrable });
+    queued.batch.extend(ops);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2399,13 +2645,37 @@ pub(crate) fn kept_bytes() -> u64 {
 /// resources — they are placed resources (`CreatePlacedResource` inside D3D12MA
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
+const TRIM_MAX_SKIP_FRAMES: u64 = 4;
+
+fn should_block_for_trim(pool_enabled: bool, frame: u64, last_trimmed: u64) -> bool {
+    !pool_enabled
+        || last_trimmed == u64::MAX
+        || frame.saturating_sub(last_trimmed) >= TRIM_MAX_SKIP_FRAMES
+}
+
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST_TRIMMED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
+    if should_block_for_trim(mips_ahead_pool_enabled(), frame, LAST_TRIMMED_FRAME.load(Relaxed)) {
+        with_mips(|m| m.store.trim());
+        LAST_TRIMMED_FRAME.store(frame, Relaxed);
+    } else {
+        match MIPS.try_lock() {
+            Ok(mut g) => {
+                g.get_or_insert_with(Mips::default).store.trim();
+                LAST_TRIMMED_FRAME.store(frame, Relaxed);
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                e.into_inner().get_or_insert_with(Mips::default).store.trim();
+                LAST_TRIMMED_FRAME.store(frame, Relaxed);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
     if compact_enabled() {
         check_compaction(frame);
     }
@@ -2836,7 +3106,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 // The entry and the inline detile's ops publish together.
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
+                queued.batch.extend(upload.into_iter().chain([Op::Shows { handle, hosted, deferrable: false }]));
             }
         }
         handle
@@ -2953,7 +3223,7 @@ fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, 
             loading.sent = upload.is_none();
             loading.unsent = unsent;
             loading.landing = None;
-            queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
+            queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone(), deferrable: false }]));
         }
     });
 }
@@ -3791,6 +4061,21 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
+mod mips_frame_max_tests {
+    use super::{MIPS_FRAME_MAX_DEFAULT, parse_mips_frame_max};
+
+    #[test]
+    fn parse_mips_frame_max_clamps_and_defaults() {
+        assert_eq!(parse_mips_frame_max(None), usize::MAX);
+        assert_eq!(parse_mips_frame_max(Some("bad")), usize::MAX);
+        assert_eq!(parse_mips_frame_max(None), MIPS_FRAME_MAX_DEFAULT);
+        assert_eq!(parse_mips_frame_max(Some("0")), usize::MAX);
+        assert_eq!(parse_mips_frame_max(Some("99999")), 2048);
+        assert_eq!(parse_mips_frame_max(Some("64")), 64);
+    }
+}
+
+#[cfg(test)]
 mod kept_limit_tests {
     use super::{compaction_pressure, kept_limit};
 
@@ -3850,6 +4135,88 @@ mod read_pool_tests {
         assert_eq!(pool.bytes, POOL_BYTES);
     }
 
+    #[test]
+    fn pressure_keeps_checked_out_and_recently_reused_blocks() {
+        let pool = std::sync::Mutex::new(Pool::new());
+        let (class, cap) = class_of(8192).unwrap();
+        for at in 1..=4 {
+            assert!(pool.lock().unwrap().give(class, cap, at));
+        }
+        super::trim_read_pool_in(&pool, |_, _| panic!("first sample"));
+        {
+            let mut p = pool.lock().unwrap();
+            assert_eq!(p.take(class, cap), Some(4));
+            assert_eq!(p.take(class, cap), Some(3));
+            assert!(p.give(class, cap, 3));
+            assert!(p.give(class, cap, 5));
+            super::trim_read_pool_in(&pool, |_, _| panic!("pool busy"));
+        }
+        for _ in 0..2 {
+            super::trim_read_pool_in(&pool, |_, _| panic!("too early"));
+        }
+        let mut released = Vec::new();
+        super::trim_read_pool_in(&pool, |at, size| {
+            assert_eq!(pool.try_lock().unwrap().bytes, 2 * cap);
+            released.push((at, size));
+        });
+        assert_eq!(released, [(1, cap), (2, cap)]);
+        let mut p = pool.lock().unwrap();
+        assert_eq!(p.take(class, cap), Some(5));
+        assert_eq!(p.take(class, cap), Some(3));
+        assert_eq!(p.bytes, 0);
+    }
+
+    #[test]
+    fn pressure_keeps_a_burst_that_recurs_every_third_tick() {
+        let pool = std::sync::Mutex::new(Pool::new());
+        assert!(pool.lock().unwrap().give(0, 4096, 1));
+        for tick in 1..=12 {
+            if tick % 3 == 0 {
+                let mut p = pool.lock().unwrap();
+                assert_eq!(p.take(0, 4096), Some(1));
+                assert!(p.give(0, 4096, 1));
+            }
+            super::trim_read_pool_in(&pool, |_, _| panic!("reused block"));
+        }
+    }
+
+    #[test]
+    fn pressure_bounds_frees_and_reopens_space_for_other_classes() {
+        let pool = std::sync::Mutex::new(Pool::new());
+        let mut p = pool.lock().unwrap();
+        for at in 1..=128 {
+            assert!(p.give(0, 4096, at));
+        }
+        for at in 513..=516 {
+            assert!(p.give(11, 8 << 20, at));
+        }
+        assert!(p.give(14, 64 << 20, 517));
+        assert!(!p.give(13, 32 << 20, 518));
+        drop(p);
+
+        for (blocks, cap) in [
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (1, 64 << 20),
+            (2, 8 << 20),
+            (2, 8 << 20),
+            (64, 4096),
+            (64, 4096),
+            (0, 0),
+        ] {
+            let mut count = 0;
+            super::trim_read_pool_in(&pool, |_, size| {
+                assert_eq!(size, cap);
+                count += 1;
+            });
+            assert_eq!(count, blocks);
+        }
+        let mut p = pool.lock().unwrap();
+        assert_eq!(p.bytes, 0);
+        assert!(p.give(13, 32 << 20, 518));
+    }
+
     /// A buffer's bytes outlive the map's reference while a request holds
     /// them, and go back to the pool only with the last.
     #[test]
@@ -3866,6 +4233,90 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+
+    #[test]
+    fn mips_ahead_pool_env_parsing() {
+        assert!(super::parse_mips_ahead_pool(None));
+        assert!(super::parse_mips_ahead_pool(Some("1")));
+        assert!(super::parse_mips_ahead_pool(Some("on")));
+        assert!(!super::parse_mips_ahead_pool(Some("0")));
+        assert!(!super::parse_mips_ahead_pool(Some("off")));
+        assert!(!super::parse_mips_ahead_pool(Some("false")));
+        assert!(!super::parse_mips_ahead_pool(Some("no")));
+        assert!(!super::parse_mips_ahead_pool(Some(" OFF ")));
+    }
+
+    #[test]
+    fn should_block_for_trim_respects_switch_and_skip_bound() {
+        assert!(super::should_block_for_trim(false, 10, 9));
+        assert!(super::should_block_for_trim(true, 10, u64::MAX));
+        assert!(!super::should_block_for_trim(true, 10, 9));
+        assert!(!super::should_block_for_trim(true, 10, 7));
+        assert!(super::should_block_for_trim(true, 10, 6));
+        assert!(super::should_block_for_trim(true, 10, 0));
+    }
+
+    #[test]
+    fn ahead_pool_drains_concurrently_and_enforces_cap() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct State {
+            open: bool,
+            active: usize,
+            max_active: usize,
+            done: usize,
+        }
+
+        let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let s_work = shared.clone();
+        let pool = super::Ahead::start("test-ahead", 4, 2, move |_v: usize| {
+            let mut st = s_work.0.lock().unwrap();
+            st.active += 1;
+            st.max_active = st.max_active.max(st.active);
+            s_work.1.notify_all();
+            st = s_work.1.wait_while(st, |s| !s.open).unwrap();
+            st.active -= 1;
+            st.done += 1;
+            s_work.1.notify_all();
+        })
+        .expect("pool starts");
+
+        // Enqueue 6 items (2 immediately taken by workers, up to 4 buffered).
+        let mut full_seen = false;
+        let mut queued = 0usize;
+        for i in 0..8 {
+            match pool.give(i) {
+                super::Given::Queued => queued += 1,
+                super::Given::Full => {
+                    full_seen = true;
+                    break;
+                }
+                super::Given::Stopped => panic!("worker stopped"),
+            }
+            if i == 1 {
+                let st = shared.0.lock().unwrap();
+                let (st, _) = shared
+                    .1
+                    .wait_timeout_while(st, Duration::from_secs(10), |s| s.active < 2)
+                    .unwrap();
+                assert_eq!(st.active, 2, "expected both workers active");
+            }
+        }
+        assert!(full_seen, "expected bounded queue to return Full");
+        assert_eq!(queued, 6, "2 active + 4 buffered = 6 queued");
+        assert_eq!(shared.0.lock().unwrap().max_active, 2, "expected both workers active");
+
+        let mut st = shared.0.lock().unwrap();
+        st.open = true;
+        shared.1.notify_all();
+        let (st, _) = shared
+            .1
+            .wait_timeout_while(st, Duration::from_secs(10), |s| s.done < queued)
+            .unwrap();
+        assert_eq!(st.done, queued);
     }
 }
 
