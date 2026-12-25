@@ -4644,6 +4644,16 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if jobs.is_empty() {
         return;
     }
+    static POLICY_LOG: OnceLock<()> = OnceLock::new();
+    POLICY_LOG.get_or_init(|| {
+        let rdna2 = larp_shader::emit::host_is_rdna2();
+        tracing::info!(
+            rdna2,
+            order_position_copies = order_position_copies(),
+            max_concurrent_builds = if rdna2 { 4 } else { 0 },
+            "ray tracing: Vodka 0.9 RDNA 2 policy"
+        );
+    });
     let ready = {
         let _z = larp_tracy::zone!("rt record: made");
         made()
@@ -5620,7 +5630,7 @@ fn record_prepared_chunk_on(
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
-        let mut batch = (descs.len() > 1).then(BuildBatch::default);
+        let mut batch = (descs.len() > 1).then(BuildBatch::configured);
         for ((desc, rec_idx, job_idx, slot), (scratch_gpu, scratch_size, result_size)) in
             descs.iter_mut().zip(build_memory)
         {
@@ -5730,9 +5740,19 @@ struct BuildBatch {
     top: Option<bool>,
     results: BTreeMap<u64, u64>,
     scratch: BTreeMap<u64, u64>,
+    max_concurrent_builds: u32,
 }
 
 impl BuildBatch {
+    /// Backport of Vodka 0.9's RDNA 2 policy (#4910/#4979): cap independent
+    /// structure builds on RDNA 2 and leave other GPUs unbounded.
+    fn configured() -> Self {
+        Self {
+            max_concurrent_builds: if larp_shader::emit::host_is_rdna2() { 4 } else { 0 },
+            ..Self::default()
+        }
+    }
+
     /// Adds a build and says whether a UAV barrier must precede it.
     fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
         let dest_end = dest.saturating_add(result_size.max(1));
@@ -5740,7 +5760,9 @@ impl BuildBatch {
         let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
             ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
         };
-        let barrier = self.top.is_some_and(|old| old != top)
+        let barrier = (self.max_concurrent_builds != 0
+                && self.results.len() >= self.max_concurrent_builds as usize)
+            || self.top.is_some_and(|old| old != top)
             || overlaps(&self.results, dest, dest_end)
             || overlaps(&self.scratch, scratch, scratch_end);
         if barrier {
@@ -5849,6 +5871,16 @@ mod build_batch_tests {
         assert!(batch.push(true, 0x2000, 0x100, 0xA000, 0x100));
         assert!(!batch.push(true, 0x2100, 0x100, 0xA100, 0x100));
         assert!(batch.push(false, 0x3000, 0x100, 0xB000, 0x100));
+    }
+
+    #[test]
+    fn rdna2_caps_four_independent_builds() {
+        let mut batch = BuildBatch { max_concurrent_builds: 4, ..BuildBatch::default() };
+        for i in 0..4u64 {
+            assert!(!batch.push(false, 0x1000 + i * 0x1000, 0x100, 0x10000 + i * 0x10000, 0x100));
+        }
+        assert!(batch.push(false, 0x5000, 0x100, 0x50000, 0x100));
+        assert!(!batch.push(false, 0x6000, 0x100, 0x60000, 0x100));
     }
 
     #[test]
@@ -6239,10 +6271,14 @@ fn scoped_rt_barriers() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_RT_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
 }
 
-/// Whether a global wait stands between the position copies and the builds: NVIDIA under Wine.
+/// Whether a global wait stands between the position copies and the builds:
+/// RDNA 2, and NVIDIA under Wine. Ported from Vodka 0.9's RDNA 2 RT policy (#4910/#4979).
 fn order_position_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_shader::emit::host_nvidia() && crate::host::on_wine())
+    *ON.get_or_init(|| {
+        larp_shader::emit::host_is_rdna2()
+            || (larp_shader::emit::host_nvidia() && crate::host::on_wine())
+    })
 }
 
 /// The UAV barriers that must precede a build whose batch cannot overlap
