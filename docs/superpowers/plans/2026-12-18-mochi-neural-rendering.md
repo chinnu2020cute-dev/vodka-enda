@@ -6,7 +6,7 @@
 
 **Architecture:** 把 Mochi（DLSSNR-AMD，MIT）的 D3D12 直通后端封装成独立的 `vodka_nr.dll`，只暴露一个小的 C ABI。vodka 在 `fsr::dispatch` 成功后、帧生成取输入之前，把同一条 host 命令列表交给它原地处理输出。Mochi 原本靠 MinHook 钩 D3D12Core 来跟踪命令列表；这里换成由 vodka 主动告知，不装任何钩子。
 
-**Tech Stack:** Rust 1.98.1（MSVC）、`windows` crate、C++17（mingw-w64 交叉编译）、D3D12、GitHub Actions（ubuntu-24.04）。
+**Tech Stack:** Rust 1.98.1（MSVC）、`windows` crate、C++17（mingw-w64 交叉编译）、D3D12、Forgejo Actions（ubuntu-24.04）。
 
 **Spec:** 没有单独的设计文档，需求和设计依据都在下面的"设计依据"一节。
 
@@ -70,7 +70,7 @@ RDNA3 的工作显存约是 RDNA4 的 3 倍，因为 Mochi 会多建一份两倍
 | `native/nr/stubs.cpp` | 菜单、插件入口等未链接部分的空实现 |
 | `native/nr/bench.cpp` | `nr_bench.exe`，脱离游戏测速 |
 | `native/nr/build.sh` | 取固定提交、编译、组装 `nr/` 目录 |
-| `.github/workflows/nr.yml` | 在 ubuntu-24.04 上跑 `build.sh` 并上传产物 |
+| `.forgejo/workflows/nr.yml` | 在 ubuntu-24.04 上跑 `build.sh` 并上传产物 |
 | `crates/larp-gpu/src/nr.rs` | 加载 DLL、开关、每帧调用、状态行 |
 
 ---
@@ -79,7 +79,7 @@ RDNA3 的工作显存约是 RDNA4 的 3 倍，因为 Mochi 会多建一份两倍
 
 **Files:**
 - Create: `native/nr/vodka_nr.h`、`vodka_nr.cpp`、`direct_state.cpp`、`stubs.cpp`、`bench.cpp`、`build.sh`
-- Create: `.github/workflows/nr.yml`
+- Create: `.forgejo/workflows/nr.yml`
 
 **Interfaces:**
 - Consumes: Mochi 的 `evaluate_backend`、`set_net_planner`、`plan_d3d12_network`、`d3d12_passthrough::start`、`backend_net_status`、`release_renodx_feature`、`abandon_at_exit`
@@ -156,12 +156,12 @@ void     vnr_abandon(void);                                /* 进程退出时，
   - 输出目录 `out/nr/`：`vodka_nr.dll`、`nr_bench.exe`、`dlssnr_extract_model.exe`、`dlssnr-amd/`、`licenses/`
   - 最后检查：`out/nr` 内若有 `CC_*.bin` 或 `nvngx*`，以非零码退出
 
-- [ ] **Step 7: 写 `nr.yml`**，触发条件为 `push` 且 `paths: [native/nr/**, .github/workflows/nr.yml]`，另加 `workflow_dispatch`。只用 `workflow_dispatch` 不行，它要求文件已在默认分支上。`runs-on: ubuntu-24.04`，`permissions: contents: read`，产物名 `vodka-nr`，保留 7 天。
+- [ ] **Step 7: 写 `nr.yml`**，触发条件为 `push` 且 `paths: [native/nr/**, .forgejo/workflows/nr.yml]`，另加 `workflow_dispatch`。只用 `workflow_dispatch` 不行，它要求文件已在默认分支上。`runs-on: ubuntu-24.04`，`permissions: contents: read`，产物名 `vodka-nr`，保留 7 天。
 
 - [ ] **Step 8: 提交，征得同意后推送分支并等待 CI**
 
 ```bash
-git add native/nr .github/workflows/nr.yml
+git add native/nr .forgejo/workflows/nr.yml
 git commit -m "Add vodka_nr: a C ABI over DLSSNR-AMD's D3D12 backend, with a bench"
 ```
 

@@ -22,7 +22,7 @@
     and a zip of it beside the folder, with the Windows user name replaced by <user>.
 
     -Bundle packs every record in that folder (and issue.md, if the AI wrote one
-    there) into one vodka-rdna-report-<time>.zip to attach to a GitHub issue.
+    there) into one vodka-rdna-report-<time>.zip to attach to an issue on git.gtahub.st.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File collect.ps1 -Label baseline
@@ -71,7 +71,7 @@ if ($Bundle) {
     Compress-Archive -Path $items -DestinationPath $zip -Force
     $mb = [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 1)
     Write-Host "Report: $zip ($mb MB, $($records.Count) records)"
-    if ($mb -gt 25) { Write-Host 'GitHub takes files up to 25 MB: delete the .dmp files of the records that are not needed, and bundle again.' }
+    if ($mb -gt 25) { Write-Host 'If the site refuses it as too large, delete the .dmp files of the records that are not needed, and bundle again.' }
     return
 }
 

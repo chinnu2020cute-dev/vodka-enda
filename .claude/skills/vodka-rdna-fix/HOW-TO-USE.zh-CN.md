@@ -22,7 +22,7 @@
 2. 告诉它出了什么问题，例如：
    > 读 `D:\vodka-rdna\vodka-rdna-fix\SKILL.md` 并照着做。我在 Frogswater 农场进红色房间时游戏崩溃，错误码 0x887A0006。
 3. 按它说的做。一般是：关掉启动器，再开游戏玩到问题出现，然后再关掉启动器。每试一次，AI 都会收集一份日志。
-4. 最后要么问题解决，要么得到 `issue.md` 和 `vodka-rdna-report-<时间>.zip`，发到 GitHub（见第四部分）。
+4. 最后要么问题解决，要么得到 `issue.md` 和 `vodka-rdna-report-<时间>.zip`，发到 git.gtahub.st（见第四部分）。
 
 ## 二、用聊天类 AI（ChatGPT、Claude.ai、DeepSeek、Kimi、豆包等）
 
@@ -50,9 +50,9 @@
 
 ## 四、要发给我们什么
 
-打开 [Bug 报告](https://github.com/VGLALALA/vodka-rdna/issues/new?template=bug_report.yml)。如果已经有人开了同样问题的 issue，就在那个 issue 下面回复。
+打开 [Bug 报告](https://git.gtahub.st/VGLALALA/vodka-rdna/issues/new?template=.forgejo/ISSUE_TEMPLATE/bug_report.yml)。如果已经有人开了同样问题的 issue，就在那个 issue 下面回复。
 
-- **zip 文件**：`vodka-rdna-report-<时间>.zip`（或启动器 Zip Logs for a Report 生成的那个）。直接拖进输入框。GitHub 单个文件最大 25 MB；超过的话，删掉较早几次尝试里的 `.dmp` 文件，再打包一次。
+- **zip 文件**：`vodka-rdna-report-<时间>.zip`（或启动器 Zip Logs for a Report 生成的那个）。直接拖进输入框。如果提示文件太大，删掉较早几次尝试里的 `.dmp` 文件，再打包一次。
 - **表单内容**：版本、显卡和显存、AMD 驱动版本、CPU 和内存、Windows 版本、Series X 还是 S、分辨率、超分和帧生成、在什么时候出问题。如果 AI 写了 `issue.md`，直接照着填。
 - **怎么复现**：具体步骤。附上存档会很有帮助（把存档压缩后上传）。
 - **已经试过什么**，以及每次的结果。

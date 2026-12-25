@@ -52,13 +52,15 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 85] = [
+const RUNTIME_ONLY: [&str; 119] = [
     // Which mips are streamed, the title's own order of work, which generator there is and the
     // pages of the title's memory.
     "LARP_MIP_REPAIR",
     "LARP_WATER_DISTURBER_ORDER",
     "LARP_MVFG_OFF",
     "LARP_GUEST_LARGE_PAGES",
+    "LARP_WINDOW_STATS",
+    "LARP_WINDOW_STATS_METRICS",
     // The wait after ray-tracing structure builds (`crate::rt`): recording only.
     "LARP_RT_SCOPED_BARRIERS",
     // Structure copy waits (`crate::barriers::rtas_copy_barrier`): recording only.
@@ -116,6 +118,10 @@ const RUNTIME_ONLY: [&str; 85] = [
     "LARP_SETTINGS_FILE",
     "LARP_WEATHER_FIX",
     "LARP_RAIN_FIX",
+    // Recovery from two null objects in the title's scripts: CPU only.
+    "LARP_SCRIPT_GUARD",
+    // A CPU patch of the title's letterbox height: no shader or pipeline changes.
+    "LARP_NO_LETTERBOX",
     "LARP_VSYNC",
     "LARP_TEARING",
     "LARP_MOUSE_RAW_THREAD",
@@ -144,6 +150,36 @@ const RUNTIME_ONLY: [&str; 85] = [
     "LARP_HDR_MAX_NITS",
     "LARP_HDR_REFRESH",
     "LARP_HITCH_DETAIL",
+    "LARP_DRIVER_CACHE_TRIM",
+    "LARP_PIPELINE_CLAIM_DIRECT",
+    "LARP_COPY_QUEUE_TILES",
+    "LARP_SPARSE_IDLE_MS",
+    "LARP_SPARSE_UNMAP_BATCH",
+    "LARP_DEFER_FSR",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_TEXHEAP_FAST_PLACE",
+    "LARP_FRAMETIMES",
+    "LARP_ANTI_LAG",
+    "LARP_SWAP_BUFFERS",
+    "LARP_MIPS_AHEAD_POOL",
+    "LARP_DETILE_WAVE_BATCH",
+    "LARP_REMAKE_PARALLEL",
+    "LARP_MIP_EARLY",
+    "LARP_MIPS_FRAME_MAX",
+    "LARP_HEAP_SMALL_SNAP",
+    "LARP_HEAP_PARALLEL_FILL",
+    "LARP_HEAP_WRITER_CV",
+    "LARP_BATCHED_RETIRE",
+    "LARP_ALLOC_ASYNC_RESET",
+    "LARP_ALLOC_PREWARM",
+    "LARP_COPY_BATCH",
+    "LARP_PENDING_CLOSE",
+    "LARP_LATE_MOST",
+    "LARP_RT_LARGE_BLOCKS",
+    "LARP_RT_REHYDRATE_FAST_BUILD",
+    "LARP_RT_PARALLEL_SIZING",
+    "LARP_RT_SPAN_CACHE",
+    "LARP_RT_DEFER_COALESCE",
 ];
 /// Startup allocation and retention policies never change shader input.
 const UPLOAD_RUNTIME_ONLY: &[&str] = &[
@@ -156,6 +192,8 @@ const UPLOAD_RUNTIME_ONLY: &[&str] = &[
 /// Card memory policies (placed texture eviction, ray tracing and geometry
 /// slabs) never change shader input either.
 const VRAM_RUNTIME_ONLY: &[&str] = &[
+    // A barrier before the distant windows' indirect draws.
+    "LARP_WINDOW_FENCE",
     "LARP_PLACED_UNMAP_EVICT",
     "LARP_TEXTURE_AT_CACHE",
     "LARP_LAZY_DEPTH_PLANES",
@@ -164,6 +202,7 @@ const VRAM_RUNTIME_ONLY: &[&str] = &[
     "LARP_GEOMETRY_CHUNK_MB",
     "LARP_GEOMETRY_FULLEST_FIRST",
     "LARP_ALIAS_HEAP_MAX_MB",
+    "LARP_LARGE_TILE_HEAPS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -810,7 +849,7 @@ mod tests {
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
-            "LARP_FG_PACING", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
+            "LARP_FG_PACING", "LARP_WINDOW_STATS", "LARP_WINDOW_STATS_METRICS", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
@@ -821,7 +860,13 @@ mod tests {
 
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+        let inputs = larp_shader::SWITCHES.iter().copied().chain([
+            "LARP_SHADER_REPLACE",
+            "LARP_PIPELINE_BLOBS",
+            "LARP_RDNA_OPT",
+            "LARP_SMH_OPT",
+            "LARP_GUARDED_SHADERS",
+        ]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");

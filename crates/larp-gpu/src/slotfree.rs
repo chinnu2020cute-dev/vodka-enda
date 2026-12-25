@@ -312,13 +312,15 @@ fn finish_send(push: usize, ready: Vec<u64>, waited_frames: u64) {
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for slot in ready {
-        // Before the push: once the pool has the slot, a view written there
-        // on another thread is made at once and must find no hold.
-        crate::texevents::slot_returning(slot);
-        crate::descriptor::view_slot_returning(slot);
-        push(slot);
-    }
+    crate::host::with_batched_retire(|| {
+        for slot in ready {
+            // Before the push: once the pool has the slot, a view written there
+            // on another thread is made at once and must find no hold.
+            crate::texevents::slot_returning(slot);
+            crate::descriptor::view_slot_returning(slot);
+            push(slot);
+        }
+    });
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
