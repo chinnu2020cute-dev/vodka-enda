@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 119] = [
+const RUNTIME_ONLY: [&str; 120] = [
     // Which mips are streamed, the title's own order of work, which generator there is and the
     // pages of the title's memory.
     "LARP_MIP_REPAIR",
@@ -103,6 +103,7 @@ const RUNTIME_ONLY: [&str; 119] = [
     "LARP_D3D12_DRED",
     "LARP_D3D12_DEBUG",
     "LARP_D3D12_GBV",
+    "LARP_FEED_WATCHDOG",
     "LARP_CARD_TIMES",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",

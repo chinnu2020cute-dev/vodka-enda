@@ -879,20 +879,62 @@ pub(crate) fn feed_watchdog_at(at: usize) {
     feeder();
 }
 
-/// Whether the watchdog is fed for the whole run and not only while a title
-/// thread waits for a pipeline: with GPU-based validation on
-/// (`LARP_D3D12_GBV` with the debug layer; `crate::host`). Validation
-/// patches every shader, a pipeline's first use then takes a third of a
-/// second to a second with no title thread in [`wait_for`], and the
-/// world's first frame outlasts the watchdog's 30 seconds (one run
-/// was ended by the watchdog). A frame's time under validation
-/// says nothing the watchdog should judge.
-fn feeds_always() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DEBUG").is_some()
-            && std::env::var_os("LARP_D3D12_GBV").is_some()
+/// Whether the watchdog should be fed for the whole run (not only while a
+/// title thread waits for a pipeline):
+/// - GPU-based validation (`LARP_D3D12_DEBUG` + `LARP_D3D12_GBV`): shader
+///   patching makes a pipeline's first use outlast the 30 s watchdog.
+/// - `LARP_FEED_WATCHDOG=1` (`on`/`true`/`yes`): opt-in override for capture
+///   and debugging sessions.
+/// - `LARP_PIX` set (and not `0`/`off`): PIX captures can stall frames past
+///   30 s.
+/// - `renderdoc.dll` loaded in-process (checked each tick in [`feeder`] so
+///   both launch-time injection and late attach are covered): serializing a
+///   multi-GB 4K DXR `.rdc` stalls `Present` past 30 s.
+fn parse_feed_watchdog_env(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+fn parse_pix_enabled(val: Option<&str>) -> bool {
+    val.map(str::trim).is_some_and(|v| {
+        !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
     })
+}
+
+fn env_feeds_always_reason() -> Option<&'static str> {
+    static REASON: OnceLock<Option<&'static str>> = OnceLock::new();
+    *REASON.get_or_init(|| {
+        if std::env::var_os("LARP_D3D12_DEBUG").is_some()
+            && std::env::var_os("LARP_D3D12_GBV").is_some()
+        {
+            Some("GPU-based validation is on")
+        } else if parse_feed_watchdog_env(std::env::var("LARP_FEED_WATCHDOG").ok().as_deref()) {
+            Some("LARP_FEED_WATCHDOG is on")
+        } else if parse_pix_enabled(std::env::var("LARP_PIX").ok().as_deref()) {
+            Some("LARP_PIX is set")
+        } else {
+            None
+        }
+    })
+}
+
+fn feeds_always_reason(env_reason: Option<&'static str>, renderdoc: bool) -> Option<&'static str> {
+    env_reason.or(renderdoc.then_some("renderdoc.dll is loaded"))
+}
+
+fn renderdoc_loaded() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        // SAFETY: plain module presence lookup; null-terminated ASCII literal.
+        unsafe { !GetModuleHandleA(c"renderdoc.dll".as_ptr().cast()).is_null() }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Title threads waiting in [`wait_for`] now.
@@ -1103,14 +1145,16 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            let mut logged_always: Option<&'static str> = None;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
+                let always_reason = feeds_always_reason(env_feeds_always_reason(), renderdoc_loaded());
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
-                        || feeds_always())
+                        || always_reason.is_some())
                 {
                     // SAFETY: the heartbeat of this build of the title
                     // (`larp_loader::watchdog_heartbeat`), an aligned
@@ -1118,13 +1162,15 @@ fn feeder() {
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
                     FEEDS.fetch_add(1, Ordering::Relaxed);
-                    if !fed {
-                        fed = true;
-                        if feeds_always() {
-                            tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
-                        } else {
-                            tracing::info!("title's watchdog: fed while pipelines are being made");
+                    if let Some(reason) = always_reason {
+                        if logged_always != Some(reason) {
+                            logged_always = Some(reason);
+                            fed = true;
+                            tracing::info!(reason, "title's watchdog: fed for the whole run");
                         }
+                    } else if !fed {
+                        fed = true;
+                        tracing::info!("title's watchdog: fed while pipelines are being made");
                     }
                 }
                 end_episode();
@@ -2745,5 +2791,33 @@ mod tests {
         assert_eq!(WAITING.load(Ordering::Relaxed), before + 1);
         WAITING.fetch_sub(1, Ordering::Relaxed);
         assert_eq!(WAITING.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn feed_watchdog_always_reasons() {
+        assert_eq!(feeds_always_reason(None, false), None);
+        assert_eq!(
+            feeds_always_reason(None, true),
+            Some("renderdoc.dll is loaded")
+        );
+        assert_eq!(
+            feeds_always_reason(Some("GPU-based validation is on"), false),
+            Some("GPU-based validation is on")
+        );
+        assert_eq!(
+            feeds_always_reason(Some("LARP_FEED_WATCHDOG is on"), true),
+            Some("LARP_FEED_WATCHDOG is on")
+        );
+        assert!(parse_feed_watchdog_env(Some("1")));
+        assert!(parse_feed_watchdog_env(Some(" true ")));
+        assert!(!parse_feed_watchdog_env(None));
+        assert!(!parse_feed_watchdog_env(Some("0")));
+        assert!(!parse_feed_watchdog_env(Some("off")));
+        assert!(parse_pix_enabled(Some("1")));
+        assert!(parse_pix_enabled(Some("gpu")));
+        assert!(!parse_pix_enabled(None));
+        assert!(!parse_pix_enabled(Some("")));
+        assert!(!parse_pix_enabled(Some("0")));
+        assert!(!parse_pix_enabled(Some("off")));
     }
 }
