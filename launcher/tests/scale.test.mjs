@@ -53,7 +53,7 @@ test('header tries compact text before icons and restores full labels as space r
     getBoundingClientRect: () => ({ width: available }),
     querySelectorAll: () => [
       { getBoundingClientRect: () => ({ left: 0, right: 80 }) },
-      { getBoundingClientRect: () => ({ left: 220, right: classes.has('compact-links') ? 290 : 360 }) },
+      { getBoundingClientRect: () => ({ left: 220, right: classes.has('tight-links') ? 200 : classes.has('compact-links') ? 290 : 360 }) },
     ],
   }
   const top = {
@@ -62,7 +62,7 @@ test('header tries compact text before icons and restores full labels as space r
   }
   const app = { app: { querySelector: () => top }, getComputedStyle: () => ({ paddingInlineStart: '5px' }) }
   runInNewContext(launcherScript(fn.getText()), app)
-  for (const [width, expected] of [[380, []], [300, ['compact-links']], [260, ['compact-links', 'icon-links']], [380, []]]) {
+  for (const [width, expected] of [[380, []], [300, ['compact-links']], [260, ['compact-links', 'icon-links', 'tight-links']], [380, []]]) {
     available = width
     app.fitTopBar()
     assert.deepEqual([...classes], expected)

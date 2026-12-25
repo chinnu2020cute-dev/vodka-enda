@@ -45,7 +45,7 @@ function fixture() {
     esc: String, tx: String, document: { querySelector: () => ({ focus: () => calls.push('focus row') }) },
     tab: 'Play', icons: {}, canvas, pane, calls,
     playPage: page('play'), settingsPage: page('settings'), savesPage: page('saves'),
-    modsPage: page('mods'), systemPage: page('system'), logsPage: page('logs'),
+    modsPage: page('mods'), systemPage: page('system'), benchmarkPage: page('benchmark'), logsPage: page('logs'),
     pathStates: { dataDir: { state: 'ok' } },
     el(id) {
       if (id === 'canvas') return canvas
@@ -59,13 +59,14 @@ function fixture() {
     refreshSettings() {},
     refreshRuntimes: () => calls.push('runtimes'),
     refreshSaveSources: () => calls.push('saves'),
+    refreshBenchmark: () => calls.push('benchmark'),
   }
   const ids = runInNewContext(script, state)
   const original = state.el
   state.badge = {}
   state.tabSystem = { ...original('tab-System'), setAttribute(k, v) { this[k] = v }, removeAttribute(k) { delete this[k] } }
   state.el = id => id === 'nav-badge-system' ? state.badge : id === 'tab-System' ? state.tabSystem : original(id)
-  assert.deepEqual([...ids], ['Play', 'Settings', 'Saves', 'Mods', 'System', 'Logs'])
+  assert.deepEqual([...ids], ['Play', 'Settings', 'Saves', 'Mods', 'System', 'Benchmark', 'Logs'])
   for (const id of ids) assert.equal(state.normalizeTab(id), id)
   return state
 }
@@ -174,4 +175,17 @@ test('the idle game file warning opens System Health even from a different Syste
   assert.equal(s.tab, 'System')
   assert.equal(s.subTab, 'Health')
   assert.ok(s.calls.includes('checks'))
+})
+
+test('Benchmark is a primary tab after System that refreshes its history when opened', () => {
+  const s = fixture()
+  s.selectTab('Benchmark', true)
+  assert.equal(s.tab, 'Benchmark')
+  assert.equal(s.pane.innerHTML, 'benchmark')
+  assert.equal(s.pane['aria-labelledby'], 'tab-Benchmark')
+  assert.deepEqual(s.calls.splice(0), ['benchmark', 'focus tab-Benchmark'])
+  assert.equal(s.primaryTab(), 'Benchmark')
+  assert.equal(s.normalizeTab('Benchmark'), 'Benchmark')
+  s.t = (text) => text
+  assert.match(s.getTopbarSubtitle(), /FPS/)
 })

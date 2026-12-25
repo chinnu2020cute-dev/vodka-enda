@@ -15,6 +15,7 @@ import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
 import { gameFileWarning, launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
+import { benchmarkPage, refreshBenchmark, runBenchmarkAction } from './pages/benchmark'
 import {
   drawSettingsTabContent,
   flushPendingWrites,
@@ -74,6 +75,7 @@ const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
   Saves: { label: 'Saves', icon: icons.folder, page: savesPage },
   Mods: { label: 'Mods', icon: icons.mods, page: modsPage },
   System: { label: 'System', icon: icons.setup, page: systemPage },
+  Benchmark: { label: 'Benchmark', icon: icons.gauge, page: benchmarkPage },
   Logs: { label: 'Logs', icon: icons.console, page: logsPage },
 }
 
@@ -154,6 +156,8 @@ function getTopbarSubtitle(): string {
       return t('Changes apply the next time you play.')
     case 'Saves':
       return t('VODKA backs up your saves before every import or update.')
+    case 'Benchmark':
+      return t('Game FPS and settings from your play sessions.')
     case 'Logs':
       return ''
   }
@@ -405,7 +409,7 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   scheduleColorSave()
 }
 
-const primary: Tab[] = ['Settings', 'Saves', 'Mods', 'System']
+const primary: Tab[] = ['Settings', 'Saves', 'Mods', 'System', 'Benchmark']
 const subTabs: Partial<Record<Tab, string[]>> = {
   System: ['Health', 'Runtimes', 'Logs'],
 }
@@ -484,7 +488,7 @@ function updateHints(): void {
 
 export function navigate(event: KeyboardEvent): boolean {
   if (event.isComposing || event.altKey || state.editingProfile) return false
-  if (event.ctrlKey && /^[1-4]$/.test(event.key)) {
+  if (event.ctrlKey && /^[1-5]$/.test(event.key)) {
     selectTab(primary[Number(event.key) - 1], true)
   } else if (!event.ctrlKey && !event.metaKey && !event.shiftKey && /^[qe]$/i.test(event.key) &&
       !(event.target as Element).closest('input:not([type=range],[type=checkbox]), textarea, select, [contenteditable], :popover-open')) {
@@ -612,6 +616,7 @@ function normalizeTab(value: string): Tab {
     case 'Saves':
     case 'Mods':
     case 'System':
+    case 'Benchmark':
     case 'Logs': return value
     default: return 'Settings'
   }
@@ -636,6 +641,7 @@ function selectTab(destination: string, focus = false): void {
     }
     if (state.tab === 'Saves') void refreshSaveSources()
     if (state.tab === 'Mods') void refreshMods()
+    if (state.tab === 'Benchmark') void refreshBenchmark()
   }
   if (focus) el('tab-' + primaryTab())?.focus()
   if (destination === 'Runtimes' && focus) el('runtime-section')?.scrollIntoView({ block: 'start' })
@@ -927,6 +933,26 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'saves-import':
       await runSaveAction(name, triggerBtn)
       break
+    case 'bench-refresh':
+    case 'bench-filter':
+    case 'bench-sort':
+    case 'bench-compare':
+    case 'bench-pick':
+    case 'bench-clear-selection':
+    case 'bench-expand':
+    case 'bench-segment':
+    case 'bench-more':
+    case 'bench-copy':
+    case 'bench-copy-all':
+    case 'bench-rename':
+    case 'bench-rename-cancel':
+    case 'bench-delete':
+    case 'bench-clear':
+    case 'bench-export-csv':
+    case 'bench-export-changes':
+    case 'bench-export-json':
+      await runBenchmarkAction(name, triggerBtn)
+      break
     case 'previous-versions':
       await showPreviousVersions()
       break
@@ -973,10 +999,13 @@ function fitTopBar(): void {
     const padding = parseFloat(getComputedStyle(nav).paddingInlineStart)
     return span + 2 * padding > nav.getBoundingClientRect().width + 0.5
   }
-  top.classList.remove('compact-links', 'icon-links')
+  top.classList.remove('compact-links', 'icon-links', 'tight-links')
   if (!overflows()) return
   top.classList.add('compact-links')
-  if (overflows()) top.classList.add('icon-links')
+  if (!overflows()) return
+  top.classList.add('icon-links')
+  // Five tabs (with Benchmark) still overflow at the minimum window width, so last of all the tabs themselves shrink.
+  if (overflows()) top.classList.add('tight-links')
 }
 
 function fitShell(): void {

@@ -235,6 +235,11 @@
   width: 36px;
   justify-content: center;
 }
+.top.tight-links .nv {
+  font-size: 14px;
+  padding-inline: 7px;
+  font-stretch: 100%;
+}
 
 /* ------------------------------------------------------------------ tabs */
 .tabs {

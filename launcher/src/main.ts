@@ -29,6 +29,7 @@ import {
   updateShaderDrawer,
 } from './pages/play'
 import { refreshPlaytime, refreshSaveSources } from './pages/saves'
+import { noteProcessStatus, redrawBenchmark, refreshBenchmark, setRecording } from './pages/benchmark'
 import {
   selectSettingsSection,
   drawSettingsTabContent,
@@ -283,6 +284,8 @@ function wireEvents(): void {
       const action: ModChange = JSON.parse(decodeURIComponent(target.dataset.mod))
       const checked = target.checked
       void changeMods(() => setMod(action, checked))
+    } else if (target.dataset.bench === 'record' && target instanceof HTMLInputElement) {
+      setRecording(target.checked)
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
     } else if (target.dataset.launcher === 'rememberWindowState' && target instanceof HTMLInputElement) {
@@ -533,7 +536,11 @@ async function refreshSetup(): Promise<void> {
 function handleProcessStatus(payload: DiagnosticStatus): void {
   const wasActive = !!state.process?.active
   state.process = payload
-  if (state.tab === 'Mods' && wasActive !== state.process.active) renderPane()
+  noteProcessStatus(!!state.process.active, wasActive, state.process.kind)
+  if (wasActive !== state.process.active) {
+    if (state.tab === 'Mods') renderPane()
+    else if (state.tab === 'Benchmark') redrawBenchmark()
+  }
   if (state.process.active && !wasActive) {
     resetLiveMetrics(state.process.kind)
     if (state.process.kind === 'shaders') beginPreparation()
@@ -583,6 +590,8 @@ async function main(): Promise<void> {
 
   await Promise.all([
     listen('playtime-changed', () => { void refreshPlaytime() }),
+    // The backend still calls the history "perf": its event, commands and config key keep those names.
+    listen('perf-changed', () => { void refreshBenchmark() }),
     listen<DiagnosticLogLine[]>('process-log', ({ payload }) => {
       for (const line of payload) ingestLogMetrics(line)
       appendLogs(payload, formatTimestamp())
