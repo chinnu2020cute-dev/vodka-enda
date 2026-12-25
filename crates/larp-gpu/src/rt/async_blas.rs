@@ -30,7 +30,7 @@
 //! - **Rank 8**: `async_blas::STATE` (strict leaf mutex: NO D3D12 `Wait` or
 //!   `ExecuteCommandLists`, NO COM or `DualRetired` `Drop` inside the lock,
 //!   and NO callbacks into `rt`, `host`, or `sparse`).
-//! - **Rank 9**: `Host::RETIRED` / `Host::RELAY_MOVED` (leaf retirement queues).
+//! - **Rank 9**: `Host::RETIRED` (leaf retirement queue).
 //!
 //! Diagnostic slot inspection (`dred_summary_from`) uses `try_lock()` only so
 //! crash reporting can never block if another thread holds the slot mutex.
@@ -326,6 +326,13 @@ pub(super) struct SlotRing {
     pub(super) completed: u64,
 }
 
+/// Normalizes a D3D12 `ID3D12Fence::GetCompletedValue()` readback: `u64::MAX`
+/// signals `DXGI_ERROR_DEVICE_REMOVED` and never represents completed work.
+#[inline]
+pub(super) fn valid_completed(raw: u64, signalled: u64) -> Option<u64> {
+    (raw != u64::MAX).then(|| raw.min(signalled))
+}
+
 impl SlotRing {
     pub(super) fn new(cap: usize) -> Self {
         Self {
@@ -337,9 +344,13 @@ impl SlotRing {
     }
 
     /// Reclaims every in-flight slot whose fence has completed on the GPU.
-    /// `completed` is strictly monotonic and never rewinds.
+    /// `completed` is strictly monotonic, clamps to `signalled`, and ignores
+    /// `u64::MAX` (D3D12 device removal).
     pub(super) fn reclaim(&mut self, completed_hw: u64) -> Vec<usize> {
-        self.completed = self.completed.max(completed_hw);
+        let Some(hw) = valid_completed(completed_hw, self.signalled) else {
+            return Vec::new();
+        };
+        self.completed = self.completed.max(hw);
         let mut freed = Vec::new();
         for (i, st) in self.states.iter_mut().enumerate() {
             if let SlotState::InFlight { fence } = *st
@@ -360,22 +371,29 @@ impl SlotRing {
     }
 
     /// Assigns the next monotonic fence to a `Recording` slot and transitions
-    /// it to `InFlight`. Callers hold `SUBMIT_LOCK` (rank 6) across
-    /// `ExecuteCommandLists` + `Signal` so `signalled` stays strictly ordered.
-    pub(super) fn commit_signal(&mut self, idx: usize) -> u64 {
-        debug_assert_eq!(self.states[idx], SlotState::Recording);
+    /// it to `InFlight`. Returns `None` if `idx` is not `Recording` or if
+    /// `next_fence` would reach `u64::MAX` (the D3D12 device-removed sentinel).
+    /// Callers hold `SUBMIT_LOCK` (rank 6) across `ExecuteCommandLists` + `Signal`
+    /// so `signalled` stays strictly ordered.
+    pub(super) fn commit_signal(&mut self, idx: usize) -> Option<u64> {
+        if !matches!(self.states.get(idx), Some(SlotState::Recording)) || self.next_fence == u64::MAX {
+            return None;
+        }
         let f = self.next_fence;
         self.next_fence += 1;
         self.states[idx] = SlotState::InFlight { fence: f };
         self.signalled = f;
-        f
+        Some(f)
     }
 
     /// Returns a failed `Recording` slot to `Idle` without consuming or
-    /// rewinding `next_fence`.
-    pub(super) fn abort_recording(&mut self, idx: usize) {
-        debug_assert_eq!(self.states[idx], SlotState::Recording);
+    /// rewinding `next_fence`. Returns `false` if `idx` is not `Recording`.
+    pub(super) fn abort_recording(&mut self, idx: usize) -> bool {
+        if !matches!(self.states.get(idx), Some(SlotState::Recording)) {
+            return false;
+        }
         self.states[idx] = SlotState::Idle;
+        true
     }
 
     /// Count of slots currently in `Recording` or `InFlight`.
@@ -396,7 +414,8 @@ pub(super) struct DualRetired<T> {
     pub(super) item: T,
 }
 
-/// True iff both timelines have reached the retirement tags. When
+/// True iff both timelines have reached the retirement tags. Returns `false`
+/// when a required timeline reports `u64::MAX` (D3D12 device removal). When
 /// `async_tag == 0`, the item is released as soon as `host_finished >= host_tag`.
 #[inline]
 pub(super) fn ready_to_drop(
@@ -405,6 +424,9 @@ pub(super) fn ready_to_drop(
     host_finished: u64,
     async_completed: u64,
 ) -> bool {
+    if host_finished == u64::MAX || (async_tag != 0 && async_completed == u64::MAX) {
+        return false;
+    }
     host_finished >= host_tag && (async_tag == 0 || async_completed >= async_tag)
 }
 
@@ -476,8 +498,11 @@ pub(super) struct GpuWaitTracker {
 }
 
 impl GpuWaitTracker {
+    /// Non-mutating wait decision. Call [`Self::record_emitted`] only after
+    /// `Queue::Wait(&fence, req)` succeeds so a failed wait never advances the
+    /// high-water mark.
     pub(super) fn plan_wait(
-        &mut self,
+        &self,
         req: u64,
         completed_hw: u64,
         signalled: u64,
@@ -485,17 +510,27 @@ impl GpuWaitTracker {
         if req == 0 {
             return WaitDecision::Elide;
         }
-        if req > signalled {
-            self.unsignalled_wait_attempts += 1;
+        if req == u64::MAX || req > signalled {
             return WaitDecision::RefuseUnsignalled { req, signalled };
         }
-        if req <= self.already_waited || req <= completed_hw {
-            self.elided += 1;
+        let completed = valid_completed(completed_hw, signalled);
+        if req <= self.already_waited || completed.is_some_and(|hw| req <= hw) {
             return WaitDecision::Elide;
         }
-        self.already_waited = req;
-        self.emitted += 1;
         WaitDecision::Emit(req)
+    }
+
+    pub(super) fn record_emitted(&mut self, req: u64) {
+        self.already_waited = self.already_waited.max(req);
+        self.emitted += 1;
+    }
+
+    pub(super) fn record_elided(&mut self) {
+        self.elided += 1;
+    }
+
+    pub(super) fn record_refused(&mut self) {
+        self.unsignalled_wait_attempts += 1;
     }
 
     #[inline]
@@ -526,7 +561,7 @@ pub(super) enum AsyncBuildState {
     #[default]
     Sync,
     /// Prepared for async compute, but `Signal(N)` has not returned yet.
-    Pending,
+    Pending { epoch: u64 },
     /// `Signal(fence)` has returned on the async compute queue (`fence > 0`).
     Signalled { fence: u64 },
 }
@@ -539,6 +574,7 @@ pub(super) struct VisibilityGate<V> {
     prev_fence: u64,
     current: Option<V>,
     state: AsyncBuildState,
+    next_gen: u64,
 }
 
 impl<V: Clone> VisibilityGate<V> {
@@ -549,12 +585,17 @@ impl<V: Clone> VisibilityGate<V> {
             prev_fence: 0,
             current: existing,
             state: AsyncBuildState::Sync,
+            next_gen: 1,
         }
     }
 
     /// Transitions the entry to an `UNRECORDED` async replacement while
-    /// retaining the previously visible baseline (if any).
-    pub(super) fn begin_async_replace(&mut self, pending_new: V) {
+    /// retaining the previously visible baseline (if any). Rejects overlapping
+    /// replacements while already `Pending`, returning the unaccepted value.
+    pub(super) fn begin_async_replace(&mut self, pending_new: V) -> Result<u64, V> {
+        if matches!(self.state, AsyncBuildState::Pending { .. }) {
+            return Err(pending_new);
+        }
         if let Some((vis, vis_fence)) = self.visible() {
             self.prev_live = Some(vis);
             self.prev_fence = vis_fence;
@@ -562,17 +603,40 @@ impl<V: Clone> VisibilityGate<V> {
             self.prev_live = None;
             self.prev_fence = 0;
         }
+        let epoch = self.next_gen;
+        self.next_gen = self.next_gen.saturating_add(1);
         self.current = Some(pending_new);
-        self.state = AsyncBuildState::Pending;
+        self.state = AsyncBuildState::Pending { epoch };
+        Ok(epoch)
     }
 
-    /// Publishes the pending replacement after `Signal(fence)` has returned.
-    pub(super) fn commit_signal(&mut self, fence: u64) {
-        debug_assert!(fence > 0);
-        debug_assert_eq!(self.state, AsyncBuildState::Pending);
+    /// Publishes the pending replacement matching `epoch` after `Signal(fence)`
+    /// has returned. Enforces `0 < fence < u64::MAX` in release builds.
+    pub(super) fn commit_signal(&mut self, epoch: u64, fence: u64) -> bool {
+        if fence == 0 || fence == u64::MAX || self.state != (AsyncBuildState::Pending { epoch }) {
+            return false;
+        }
         self.state = AsyncBuildState::Signalled { fence };
         self.prev_live = None;
         self.prev_fence = 0;
+        true
+    }
+
+    /// Cancels a `Pending { epoch }` replacement, restoring `prev_live` with its
+    /// prior `Sync`/`Signalled` state and returning the cancelled entry.
+    pub(super) fn abort_async_replace(&mut self, epoch: u64) -> Option<V> {
+        if self.state != (AsyncBuildState::Pending { epoch }) {
+            return None;
+        }
+        let cancelled = self.current.take();
+        self.current = self.prev_live.take();
+        self.state = if self.prev_fence == 0 {
+            AsyncBuildState::Sync
+        } else {
+            AsyncBuildState::Signalled { fence: self.prev_fence }
+        };
+        self.prev_fence = 0;
+        cancelled
     }
 
     /// Returns the currently visible entry and the async fence that must be
@@ -580,7 +644,7 @@ impl<V: Clone> VisibilityGate<V> {
     pub(super) fn visible(&self) -> Option<(V, u64)> {
         match self.state {
             AsyncBuildState::Sync => self.current.clone().map(|v| (v, 0)),
-            AsyncBuildState::Pending => self.prev_live.clone().map(|v| (v, self.prev_fence)),
+            AsyncBuildState::Pending { .. } => self.prev_live.clone().map(|v| (v, self.prev_fence)),
             AsyncBuildState::Signalled { fence } => self.current.clone().map(|v| (v, fence)),
         }
     }
@@ -605,15 +669,15 @@ impl<V: Clone> VisibilityGate<V> {
 }
 
 /// Zero-stall compaction admission helper for prebuilt-BLAS compaction:
-/// skips any candidate with an in-flight async build or an unsignalled /
-/// incomplete async ready fence.
+/// skips any candidate with an in-flight async build, an unsignalled /
+/// incomplete async ready fence, or a device-removed sentinel (`u64::MAX`).
 #[inline]
 pub(super) fn can_compact_candidate(
     async_pending: bool,
     async_ready_fence: u64,
     async_completed: u64,
 ) -> bool {
-    if async_pending {
+    if async_pending || async_completed == u64::MAX {
         return false;
     }
     if async_ready_fence > 0 && async_completed < async_ready_fence {
@@ -982,33 +1046,48 @@ mod tests {
         assert_eq!(ring.in_flight_count(), 4);
 
         // Abort slot 2 out of order; fence sequence remains untouched and slot 2 becomes Idle.
-        ring.abort_recording(2);
+        assert!(ring.abort_recording(2));
+        assert!(!ring.abort_recording(2));
+        assert!(!ring.abort_recording(99));
         assert_eq!(ring.states[2], SlotState::Idle);
         assert_eq!(ring.next_fence, 1);
         assert_eq!(ring.in_flight_count(), 3);
 
         let reacquired = ring.acquire_idle().unwrap();
         assert_eq!(reacquired, 2);
-        assert_eq!(ring.commit_signal(0), 1);
-        assert_eq!(ring.commit_signal(1), 2);
-        assert_eq!(ring.commit_signal(2), 3);
-        assert_eq!(ring.commit_signal(3), 4);
+        assert_eq!(ring.commit_signal(0), Some(1));
+        // Committing or aborting an InFlight slot is rejected without corrupting state.
+        assert_eq!(ring.commit_signal(0), None);
+        assert!(!ring.abort_recording(0));
+        assert_eq!(ring.commit_signal(1), Some(2));
+        assert_eq!(ring.commit_signal(2), Some(3));
+        assert_eq!(ring.commit_signal(3), Some(4));
         assert_eq!(ring.signalled, 4);
         assert_eq!(ring.next_fence, 5);
         assert_eq!(ring.in_flight_count(), 4);
 
-        // Partial reclaim frees only fences <= 2.
-        assert_eq!(ring.reclaim(2), vec![0, 1]);
-        assert_eq!(ring.completed, 2);
-        assert_eq!(ring.in_flight_count(), 2);
-
-        // Rewinding hardware readback must never rewind completed.
-        assert!(ring.reclaim(1).is_empty());
-        assert_eq!(ring.completed, 2);
-
-        assert_eq!(ring.reclaim(4), vec![2, 3]);
+        // Device-removed sentinel (u64::MAX) and values past signalled are rejected/clamped.
+        assert!(ring.reclaim(u64::MAX).is_empty());
+        assert_eq!(ring.completed, 0);
+        assert_eq!(ring.reclaim(99), vec![0, 1, 2, 3]);
         assert_eq!(ring.completed, 4);
         assert_eq!(ring.in_flight_count(), 0);
+
+        // Fresh check: partial reclaim, clamping, and monotonic completed.
+        let mut ring2 = SlotRing::new(4);
+        for _ in 0..4 {
+            let i = ring2.acquire_idle().unwrap();
+            assert!(ring2.commit_signal(i).is_some());
+        }
+        assert_eq!(ring2.reclaim(2), vec![0, 1]);
+        assert_eq!(ring2.completed, 2);
+        assert!(ring2.reclaim(1).is_empty());
+        assert_eq!(ring2.completed, 2);
+        assert!(ring2.reclaim(u64::MAX).is_empty());
+        assert_eq!(ring2.completed, 2);
+        assert_eq!(ring2.reclaim(4), vec![2, 3]);
+        assert_eq!(ring2.completed, 4);
+        assert_eq!(ring2.in_flight_count(), 0);
     }
 
     #[test]
@@ -1017,10 +1096,15 @@ mod tests {
         assert!(!ready_to_drop(10, 5, 9, 5));
         assert!(ready_to_drop(10, 5, 10, 5));
         assert!(ready_to_drop(10, 5, 12, 7));
+        // Device-removed sentinel never authorizes dropping live objects.
+        assert!(!ready_to_drop(10, 5, u64::MAX, 5));
+        assert!(!ready_to_drop(10, 5, 10, u64::MAX));
+        assert!(!ready_to_drop(10, 0, u64::MAX, 0));
 
         // Fast-path async_tag == 0 ignores async_completed.
         assert!(!ready_to_drop(10, 0, 9, 99));
         assert!(ready_to_drop(10, 0, 10, 0));
+        assert!(ready_to_drop(10, 0, 10, u64::MAX));
 
         let mut q = DualRetireQueue::default();
         q.push(10, 5, "dual");
@@ -1039,8 +1123,20 @@ mod tests {
         assert_eq!(tracker.hwm(), 0);
         assert_eq!(tracker.elided(), 0);
 
+        // Device-removed sentinel (u64::MAX) is never treated as completed.
+        assert_eq!(tracker.plan_wait(3, u64::MAX, 10), WaitDecision::Emit(3));
+        assert_eq!(tracker.hwm(), 0);
+        assert_eq!(
+            tracker.plan_wait(u64::MAX, 4, u64::MAX),
+            WaitDecision::RefuseUnsignalled {
+                req: u64::MAX,
+                signalled: u64::MAX,
+            }
+        );
+
         // Already completed on GPU -> elide without raising HWM.
         assert_eq!(tracker.plan_wait(3, 4, 10), WaitDecision::Elide);
+        tracker.record_elided();
         assert_eq!(tracker.elided(), 1);
         assert_eq!(tracker.hwm(), 0);
 
@@ -1052,22 +1148,29 @@ mod tests {
                 signalled: 10,
             }
         );
+        tracker.record_refused();
         assert_eq!(tracker.unsignalled_wait_attempts(), 1);
         assert_eq!(tracker.hwm(), 0);
 
-        // Completed < req <= signalled -> emit exact req and advance HWM.
+        // Failed Queue::Wait does not advance HWM when record_emitted is not called.
         assert_eq!(tracker.plan_wait(7, 4, 10), WaitDecision::Emit(7));
+        assert_eq!(tracker.hwm(), 0);
+        assert_eq!(tracker.plan_wait(7, 4, 10), WaitDecision::Emit(7));
+        tracker.record_emitted(7);
         assert_eq!(tracker.hwm(), 7);
         assert_eq!(tracker.emitted(), 1);
 
         // Covered by already_waited -> elide.
         assert_eq!(tracker.plan_wait(6, 4, 10), WaitDecision::Elide);
+        tracker.record_elided();
         assert_eq!(tracker.plan_wait(7, 4, 10), WaitDecision::Elide);
+        tracker.record_elided();
         assert_eq!(tracker.elided(), 3);
         assert_eq!(tracker.hwm(), 7);
 
         // Newer signalled fence -> emit exact req and advance HWM.
         assert_eq!(tracker.plan_wait(10, 4, 10), WaitDecision::Emit(10));
+        tracker.record_emitted(10);
         assert_eq!(tracker.hwm(), 10);
         assert_eq!(tracker.emitted(), 2);
         assert_eq!(tracker.unsignalled_wait_attempts(), 1);
@@ -1075,31 +1178,49 @@ mod tests {
 
     #[test]
     fn visibility_never_exposes_unsignalled_async_blas() {
-        // Brand-new BLAS stays omitted until Signal(N) commits.
+        // Brand-new BLAS stays omitted until Signal(N) commits with matching gen and valid fence.
         let mut fresh = VisibilityGate::new_sync(None);
-        fresh.begin_async_replace("new_blas_v1");
+        let g1 = fresh.begin_async_replace("new_blas_v1").unwrap();
         assert_eq!(fresh.visible(), None);
-        fresh.commit_signal(7);
+        // Reject overlapping Pending replacement, fence == 0, u64::MAX, and wrong gen.
+        assert_eq!(fresh.begin_async_replace("dup"), Err("dup"));
+        assert!(!fresh.commit_signal(g1, 0));
+        assert!(!fresh.commit_signal(g1, u64::MAX));
+        assert!(!fresh.commit_signal(g1 + 1, 7));
+        assert_eq!(fresh.visible(), None);
+        assert!(fresh.commit_signal(g1, 7));
         assert_eq!(fresh.visible(), Some(("new_blas_v1", 7)));
 
-        // Replacement over an existing sync BLAS keeps exposing prev_live until Signal(N).
+        // Abort fresh Pending rolls back to None.
+        let mut aborted_fresh = VisibilityGate::new_sync(None);
+        let ga = aborted_fresh.begin_async_replace("cancelled_v1").unwrap();
+        assert_eq!(aborted_fresh.abort_async_replace(ga + 1), None);
+        assert_eq!(aborted_fresh.abort_async_replace(ga), Some("cancelled_v1"));
+        assert_eq!(aborted_fresh.visible(), None);
+
+        // Replacement over an existing sync BLAS keeps exposing prev_live until Signal(N) or abort.
         let mut replaced = VisibilityGate::new_sync(Some("old_sync_blas"));
         assert_eq!(replaced.visible(), Some(("old_sync_blas", 0)));
-        replaced.begin_async_replace("new_blas_v2");
+        let gs = replaced.begin_async_replace("cancelled_sync_rep").unwrap();
+        assert_eq!(replaced.abort_async_replace(gs), Some("cancelled_sync_rep"));
+        assert_eq!(replaced.visible(), Some(("old_sync_blas", 0)));
+        let g2 = replaced.begin_async_replace("new_blas_v2").unwrap();
         assert_eq!(replaced.visible(), Some(("old_sync_blas", 0)));
 
         let (entries, max_fence) = VisibilityGate::snapshot_live([&fresh, &replaced]);
         assert_eq!(entries, vec!["new_blas_v1", "old_sync_blas"]);
         assert_eq!(max_fence, 7);
 
-        replaced.commit_signal(12);
+        assert!(replaced.commit_signal(g2, 12));
         assert_eq!(replaced.visible(), Some(("new_blas_v2", 12)));
         let (entries, max_fence) = VisibilityGate::snapshot_live([&fresh, &replaced]);
         assert_eq!(entries, vec!["new_blas_v1", "new_blas_v2"]);
         assert_eq!(max_fence, 12);
 
-        // Second async replacement over an already-signalled async BLAS keeps fence 12.
-        replaced.begin_async_replace("new_blas_v3");
+        // Second async replacement over an already-signalled async BLAS keeps fence 12 on abort too.
+        let g3 = replaced.begin_async_replace("new_blas_v3").unwrap();
+        assert_eq!(replaced.visible(), Some(("new_blas_v2", 12)));
+        assert_eq!(replaced.abort_async_replace(g3), Some("new_blas_v3"));
         assert_eq!(replaced.visible(), Some(("new_blas_v2", 12)));
     }
 
@@ -1109,6 +1230,8 @@ mod tests {
         assert!(!can_compact_candidate(true, 0, 100));
         assert!(!can_compact_candidate(true, 9, 100));
         assert!(!can_compact_candidate(false, 9, 8));
+        assert!(!can_compact_candidate(false, 9, u64::MAX));
+        assert!(!can_compact_candidate(false, 0, u64::MAX));
         assert!(can_compact_candidate(false, 9, 9));
         assert!(can_compact_candidate(false, 9, 15));
     }
@@ -1371,7 +1494,7 @@ mod tests {
                     // Simulate recording outside the state lock.
                     let to_drop = with_state_lock(&worker_shared, |st| {
                         assert!(job.deps.all_signalled(st.signalled_deps));
-                        let fence = st.ring.commit_signal(idx);
+                        let fence = st.ring.commit_signal(idx).expect("slot acquired as Recording");
                         assert!(st.ring.completed <= st.ring.signalled);
                         assert!(st.ring.signalled < st.ring.next_fence);
                         if st.hw_completed < fence {
