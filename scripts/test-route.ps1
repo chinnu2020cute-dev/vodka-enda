@@ -203,6 +203,9 @@ function Restore-Env($saved) {
 # written), for the game to end, or for the time limit. Returns how it ended.
 function Invoke-Game([string]$gameExe, [string]$out, [int]$limit, [bool]$waitForDone) {
     $arguments = @('run', "`"$gameExe`"", '--execute', '--console', $Console)
+    if (($env:LARP_SKIP_BINK -as [string]).Trim() -ne '0' -and ($env:LARP_SKIP_INTRO -as [string]).Trim() -notin @('0', 'off', 'false', 'no')) {
+        $arguments += @('--', '-skipToIIS')
+    }
     $p = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $here -PassThru `
         -RedirectStandardError (Join-Path $out 'log.txt') -RedirectStandardOutput (Join-Path $out 'stdout.txt')
     $started = Get-Date
@@ -250,6 +253,7 @@ $base = [ordered]@{
     LARP_CACHE_DIR       = $folders.Cache
     LARP_CROWD_DENSITY   = '0'
     LARP_TRAFFIC_DENSITY = '0'
+    LARP_SKIP_INTRO      = '1'
     LARP_INPUT_RECORD    = ''
 }
 if ($Resolution) { $base['LARP_RESOLUTION'] = $Resolution }

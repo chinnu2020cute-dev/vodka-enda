@@ -15,6 +15,8 @@ series-x (default) or series-s. Series S needs less card memory.
 The output size, such as 1920x1080 or 2560x1440. Default: the game's own (4K on Series X).
 .PARAMETER FrameRate
 The frame rate cap. Default 60 (the game's own is 30).
+.PARAMETER KeepIntro
+Play the opening startup logos and boot splash cinematic instead of skipping them.
 .NOTES
 Saves, settings and caches are the launcher's (vodka-launcher.exe): %APPDATA%\app.vglalala.vodka-rdna\data
 and \cache, or the folders its launcher-config.json names. LARP_DATA_DIR and LARP_CACHE_DIR override them.
@@ -26,7 +28,8 @@ param(
     [string]$Game,
     [ValidateSet('series-x', 'series-s')] [string]$Console = 'series-x',
     [string]$Resolution,
-    [ValidateRange(20, 240)] [int]$FrameRate = 60
+    [ValidateRange(20, 240)] [int]$FrameRate = 60,
+    [switch]$KeepIntro
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -84,7 +87,7 @@ $dataDir = if ($paths -and $paths.dataDir) { $paths.dataDir } elseif (Test-Path 
 $cacheDir = if ($paths -and $paths.cacheDir) { $paths.cacheDir } else { Join-Path $base 'cache' }
 
 # Set for this run only: a window that runs the script again starts clean.
-$names = 'LARP_FSR_PATH', 'LARP_RESOLUTION', 'LARP_FRAME_RATE', 'LARP_DATA_DIR', 'LARP_CACHE_DIR'
+$names = 'LARP_FSR_PATH', 'LARP_RESOLUTION', 'LARP_FRAME_RATE', 'LARP_DATA_DIR', 'LARP_CACHE_DIR', 'LARP_SKIP_INTRO'
 $saved = @{}
 foreach ($k in $names) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
 try {
@@ -93,11 +96,17 @@ try {
     if ($PSBoundParameters.ContainsKey('FrameRate') -or -not $env:LARP_FRAME_RATE) { $env:LARP_FRAME_RATE = "$FrameRate" }
     if (-not $env:LARP_DATA_DIR) { $env:LARP_DATA_DIR = $dataDir }
     if (-not $env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR = $cacheDir }
+    if ($KeepIntro) { $env:LARP_SKIP_INTRO = '0' }
+    elseif ([string]::IsNullOrWhiteSpace($env:LARP_SKIP_INTRO)) { $env:LARP_SKIP_INTRO = '1' }
     New-Item -ItemType Directory -Force -Path $env:LARP_DATA_DIR, $env:LARP_CACHE_DIR | Out-Null
     Write-Host "Saves and settings: $env:LARP_DATA_DIR"
     Write-Host 'Starting. The first start compiles shaders and pipelines: 10 to 25 minutes at the start screen.'
     Write-Host 'If the game closes during that first start, run this again: what was compiled is kept.'
-    & $exe run $Game --execute --console $Console
+    $argsList = @('run', $Game, '--execute', '--console', $Console)
+    if (-not $KeepIntro -and ($env:LARP_SKIP_BINK -as [string]).Trim() -ne '0' -and ($env:LARP_SKIP_INTRO -as [string]).Trim() -notin @('0', 'off', 'false', 'no')) {
+        $argsList += @('--', '-skipToIIS')
+    }
+    & $exe @argsList
     $code = $LASTEXITCODE
 } finally {
     foreach ($k in $names) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
