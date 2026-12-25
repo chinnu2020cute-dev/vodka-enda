@@ -373,7 +373,7 @@ fn cpu_percent() -> Option<Cpu> {
     last.1
 }
 
-pub(crate) use sampler::frame;
+pub(crate) use sampler::{displayed, frame};
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Uses
 /// `select_nth_unstable_by` for the mean duration of the slowest fraction.
@@ -566,6 +566,15 @@ mod sampler {
                 work.spare = Some(figures);
             }
         }
+    }
+
+    /// The pictures shown so far (`LARP_FRAMETIMES`'s `# presents` line):
+    /// the presents counted, times the pictures XeSS or the FSR proxy show
+    /// for each (DLSS's generated ones are counted already), at the
+    /// multiplier of now.
+    pub(crate) fn displayed() -> u64 {
+        let each = u64::from(FrameGen::now().shown_each().max(1));
+        PRESENTS.load(Ordering::Relaxed).saturating_mul(each)
     }
 
     /// One of the title's frames reached the host's present (on either

@@ -18,6 +18,7 @@ pub fn ticked() {
     }
     if FIRST.set(Instant::now()).is_ok() {
         tracing::info!("world: first in-game tick; the input script's w times count from here");
+        larp_gpu::frametimes::mark("world-up");
     }
 }
 
