@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 118] = [
+const RUNTIME_ONLY: [&str; 122] = [
     // Which mips are streamed, the title's own order of work, which generator there is and the
     // pages of the title's memory.
     "LARP_MIP_REPAIR",
@@ -179,6 +179,11 @@ const RUNTIME_ONLY: [&str; 118] = [
     "LARP_RT_PARALLEL_SIZING",
     "LARP_RT_SPAN_CACHE",
     "LARP_RT_DEFER_COALESCE",
+    // Dedicated async-compute BLAS builder (`crate::rt::async_blas`): scheduling only.
+    "LARP_RT_ASYNC_BLAS",
+    "LARP_RT_ASYNC_BLAS_INFLIGHT",
+    "LARP_RT_ASYNC_BLAS_MAX_PENDING",
+    "LARP_RT_ASYNC_BLAS_SCRATCH_MB",
 ];
 /// Startup allocation and retention policies never change shader input.
 const UPLOAD_RUNTIME_ONLY: &[&str] = &[
