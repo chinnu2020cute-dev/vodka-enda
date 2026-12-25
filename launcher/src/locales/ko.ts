@@ -1,6 +1,12 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "NVIDIA runtimes": "NVIDIA 런타임",
+  "No NVIDIA card found": "NVIDIA 그래픽 카드를 찾을 수 없습니다",
+  "Selected GPU is not NVIDIA": "선택한 GPU는 NVIDIA 제품이 아닙니다",
+  "GPU not reported": "GPU가 감지되지 않았습니다",
+  "Enable anyway": "그래도 활성화",
+  "Disable override": "강제 활성화 해제",
   "Launcher and core builds differ. Shader preparation may fail.": "런처와 코어의 빌드가 다릅니다. 셰이더 준비에 실패할 수 있습니다.",
   "No matching bundled vodka.exe found.": "빌드가 일치하는 동봉된 vodka.exe를 찾지 못했습니다.",
   "Use bundled vodka.exe": "동봉된 vodka.exe 사용",

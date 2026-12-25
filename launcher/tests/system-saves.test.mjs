@@ -6,7 +6,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 import { t } from '../src/i18n.ts'
 
 const names = ['esc', 'tx', 'renderSetup', 'renderHardware', 'renderSetupRow', 'renderRuntimeRow', 'renderRuntimes',
-  'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
+  'renderRuntimeBadgeHtml', 'runtimeDot', 'vendor', 'isNvidiaRuntime', 'nvidiaRuntimeLocked', 'drawRuntimeProgress', 'runRuntimeAction', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
   'isBulkSetupFix', 'confirmSaveImport', 'confirmSaveRestore', 'slotCount', 'saveDate']
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
 assert.equal(functions.length, names.length)
@@ -94,6 +94,93 @@ test('components group by plan and preserve each secondary action and inline pro
   }
   s.runtimeBusy = true
   assert.match(s.renderRuntimes(), /data-action="refresh-runtimes" disabled/)
+})
+
+test('AMD keeps NVIDIA runtimes separate and locked until explicitly enabled', async () => {
+  const s = fixture()
+  s.hardware = { vendorId: 0x1002, gpu: 'AMD Radeon RX 9070 XT' }
+  const nr = { id: 'nr', title: 'Neural Rendering', detail: '', status: 'Missing', missing: [], mismatched: [] }
+  const dlss = { id: 'dlss', title: 'NVIDIA DLSS', detail: '', status: 'Missing', missing: ['nvngx_dlss.dll'], mismatched: [] }
+  s.packages = [nr, dlss]
+  s.selectedRuntimes = () => ({ recommended: [], optional: s.packages, pending: [], verified: 0 })
+  s.renderPane = () => {}
+
+  let html = s.renderRuntimes()
+  assert.match(html, /Optional[^]*package-nr[^]*NVIDIA runtimes[^]*No NVIDIA card found[^]*Enable anyway[^]*package-dlss/)
+  const locked = html.split('id="package-dlss"')[1].split('</article>')[0]
+  assert.doesNotMatch(locked, /Missing:|Not installed|nvngx_dlss\.dll/)
+  assert.match(locked, /data-runtime="dlss"[^>]*data-unavailable="true"[^>]*disabled/)
+  assert.match(locked, /id="more-dlss"[^>]*disabled/)
+
+  await s.runSetupAction('nvidia-runtime-override')
+  html = s.renderRuntimes()
+  const enabled = html.split('id="package-dlss"')[1].split('</article>')[0]
+  assert.match(html, /Disable override/)
+  assert.match(enabled, /Missing: nvngx_dlss\.dll[^]*Not installed[^]*data-runtime="dlss"[^>]*data-unavailable="false"/)
+  await s.runSetupAction('nvidia-runtime-override')
+  assert.doesNotMatch(s.renderRuntimes().split('id="package-dlss"')[1].split('</article>')[0], /nvngx_dlss\.dll/)
+
+  const badge = { dataset: { status: 'Missing' }, innerHTML: 'Not installed' }
+  const slot = { hidden: false }
+  const dot = { className: 'dot warn' }
+  s.el = id => ({ 'badge-dlss': badge, 'progress-dlss': slot, 'rt-dot-dlss': dot })[id]
+  s.drawRuntimeProgress()
+  assert.equal(badge.innerHTML, '')
+  assert.equal(badge.dataset.status, '')
+  assert.equal(slot.hidden, true)
+  assert.equal(dot.className, 'dot hollow')
+
+  let dialogs = 0
+  s.isBusyProcess = () => false
+  s.open = async () => { dialogs++; return null }
+  await s.runRuntimeAction('import', 'dlss')
+  assert.equal(dialogs, 0)
+  await s.runSetupAction('nvidia-runtime-override')
+  await s.runRuntimeAction('import', 'dlss')
+  assert.equal(dialogs, 1)
+  s.isBusyProcess = () => true
+  await s.runRuntimeAction('import', 'dlss')
+  assert.equal(dialogs, 1)
+})
+
+test('NVIDIA runtimes remain usable on NVIDIA and unknown hardware is not reported as absent', () => {
+  const s = fixture()
+  const dlss = { id: 'dlss', title: 'NVIDIA DLSS', detail: '', status: 'Missing', missing: ['nvngx_dlss.dll'], mismatched: [] }
+  s.packages = [dlss]
+  s.selectedRuntimes = () => ({ recommended: [], optional: s.packages, pending: [], verified: 0 })
+  s.hardware = { vendorId: 0x10de, gpu: 'NVIDIA RTX 4080' }
+  let html = s.renderRuntimes()
+  assert.match(html, /NVIDIA runtimes[^]*package-dlss[^]*Not installed[^]*data-unavailable="false"/)
+  assert.doesNotMatch(html, /No NVIDIA card found|Enable anyway/)
+  s.selectedRuntimes = () => ({ recommended: s.packages, optional: [], pending: s.packages, verified: 0 })
+  html = s.renderRuntimes()
+  assert.match(html, /0\/1 Verified[^]*Install recommended[^]*NVIDIA runtimes[^]*package-dlss[^]*Recommended for your GPU/)
+  assert.equal((html.match(/id="package-dlss"/g) ?? []).length, 1)
+
+  s.hardware = undefined
+  html = s.renderRuntimes()
+  assert.match(html, /GPU not reported/)
+  assert.doesNotMatch(html, /No NVIDIA card found/)
+  s.hardwarePending = true
+  assert.match(s.renderRuntimes(), /Detecting…/)
+  s.hardwarePending = false
+  s.hardware = { vendorId: 0x1002, gpu: 'AMD Radeon', additionalAdapters: [{ gpu: 'NVIDIA RTX 4080' }] }
+  assert.match(s.renderRuntimes(), /Selected GPU is not NVIDIA/)
+  assert.doesNotMatch(s.renderRuntimes(), /No NVIDIA card found/)
+  for (const id of ['dlss', 'dlss-rr', 'dlss-latewarp', 'dlss-int8', 'streamline', 'mfg']) {
+    assert.equal(s.isNvidiaRuntime(id), true, id)
+  }
+  for (const id of ['nr', 'fsr', 'xess']) assert.equal(s.isNvidiaRuntime(id), false, id)
+})
+
+test('missing and modified shader packs offer local import, not install or repair', () => {
+  const s = fixture()
+  for (const status of ['Missing', 'Installed']) {
+    const row = s.renderRuntimeRow({ ...s.packages[0], id: 'shaders', status })
+    assert.doesNotMatch(row, /data-runtime="shaders"/)
+    assert.match(row, /data-runtime="import" data-package="shaders"/)
+    assert.match(row, /data-open-runtime-folder="shaders"/)
+  }
 })
 
 test('Recheck all refreshes both inventories and never wipes a save result', async () => {

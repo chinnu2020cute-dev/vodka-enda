@@ -3,13 +3,13 @@ import test from 'node:test'
 import { Script } from 'node:vm'
 import ts from 'typescript'
 import { runtimeHighlights } from '../src/controls.ts'
-import { runtimePlan } from '../src/runtimePlan.ts'
+import { runtimePlan, vendor } from '../src/runtimePlan.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the real plan, scheduler, status/install IPC handlers and Play path.
 // No launcher, network, file writes or wall-clock timers are used.
 const names = ['eligible', 'candidates', 'automaticRuntimeIds', 'createRuntimeAuto', 'selectedRuntimes', 'settingValue',
-  'installRuntimeIds', 'finishRuntimeInstall', 'refreshRuntimes', 'runRuntimeAction',
+  'installRuntimeIds', 'finishRuntimeInstall', 'refreshRuntimes', 'runRuntimeAction', 'isNvidiaRuntime', 'nvidiaRuntimeLocked',
   'launchProcess', 'isBusyProcess', 'requiredSetupFailure', 'saveConfig', 'isLaunchModified']
 const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(functions.length, names.length)
@@ -21,7 +21,7 @@ function fixture(missing = ['streamline']) {
   let serial = 0
   const launch = { dlssInt8: 'off', useMfgUnlocker: true, mfgUnlocker: '', autoRuntimes: true }
   const s = {
-    calls: [], warnings: [], progress: [], batches: [], runtimeBusy: false, backendText: String, runtimeHighlights, runtimePlan,
+    calls: [], warnings: [], progress: [], batches: [], runtimeBusy: false, backendText: String, runtimeHighlights, runtimePlan, vendor,
     config: { launch, paths: { larpExe: 'fixture.exe' }, activeProfile: 'Default' },
     boot: { defaultLaunch: { ...launch }, platform: { agility: true, core: 'fixture.exe', runtimeDir: 'fixture' } },
     hardware: { vendorId: 0x10de, arch: 'ada' }, hardwarePending: false,

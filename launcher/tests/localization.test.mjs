@@ -94,6 +94,15 @@ test('memory channel messages are translated in every locale', async () => {
   await setLanguage('en', null)
 })
 
+test('NVIDIA runtime controls are translated in every locale', async () => {
+  const keys = ['NVIDIA runtimes', 'No NVIDIA card found', 'Selected GPU is not NVIDIA',
+    'GPU not reported', 'Enable anyway', 'Disable override']
+  for (const lang of languages) {
+    const catalog = (await import('../src/locales/' + lang + '.ts')).default
+    for (const key of keys) assert.ok(catalog[key] && catalog[key] !== key, lang + ' ' + key)
+  }
+})
+
 test('DLSS sharpener keeps RCAS as default and selects NIS in every language', async () => {
   const key = 'upscaler_sharpener'
   const options = segmentedTitleControls[key]

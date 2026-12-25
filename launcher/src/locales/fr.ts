@@ -1,6 +1,12 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "NVIDIA runtimes": "Composants NVIDIA",
+  "No NVIDIA card found": "Aucune carte NVIDIA détectée",
+  "Selected GPU is not NVIDIA": "La carte graphique sélectionnée n’est pas NVIDIA",
+  "GPU not reported": "Carte graphique non détectée",
+  "Enable anyway": "Activer quand même",
+  "Disable override": "Désactiver la dérogation",
   "Launcher and core builds differ. Shader preparation may fail.": "Le lanceur et le cœur proviennent de versions différentes. La préparation des shaders risque d’échouer.",
   "No matching bundled vodka.exe found.": "Aucun fichier vodka.exe fourni ne correspond au lanceur.",
   "Use bundled vodka.exe": "Utiliser le vodka.exe fourni",

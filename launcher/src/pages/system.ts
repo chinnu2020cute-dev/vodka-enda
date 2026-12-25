@@ -5,6 +5,7 @@ import { setNotice } from '../feedback'
 import { applyPresetSettings, consoleProfileEdit } from '../graphics-presets'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
+import { vendor } from '../runtimePlan'
 import {
   compactGpuName,
   el,
@@ -41,29 +42,39 @@ function runtimeDot(status: string): string {
   return status === 'Verified' ? 'ok' : status === 'Installed' ? 'warn' : status === 'Downloading' ? 'live' : 'hollow'
 }
 
-function renderRuntimeRow(pkg: Package): string {
+function isNvidiaRuntime(id: string): boolean {
+  return ['dlss', 'dlss-rr', 'dlss-latewarp', 'dlss-int8', 'streamline', 'mfg'].includes(id)
+}
+
+function nvidiaRuntimeLocked(): boolean {
+  return vendor(state.hardware) !== 'nvidia' && !state.nvidiaRuntimeOverride
+}
+
+function renderRuntimeRow(pkg: Package, recommended = false): string {
   const id = esc(pkg.id)
   const status = state.runtimeProgress?.id === pkg.id ? 'Downloading' : pkg.status
-  const unavailable = !state.config.paths.larpExe || state.runtimeLoading
+  const locked = isNvidiaRuntime(pkg.id) && nvidiaRuntimeLocked()
+  const unavailable = !state.config.paths.larpExe || state.runtimeLoading || locked
   return `
-    <article class="runtime-row">
+    <article class="runtime-row${locked ? ' runtime-locked' : ''}">
       <div class="runtime-info">
         <div class="runtime-title-line">
-          <span class="dot ${runtimeDot(status)}" id="rt-dot-${id}"></span>
+          <span class="dot ${locked ? 'hollow' : runtimeDot(status)}" id="rt-dot-${id}"></span>
           <h3 class="runtime-title" id="package-${id}">${tx(pkg.title)}</h3>
+          ${recommended && !locked ? `<span class="runtime-tag">${tx('Recommended for your GPU')}</span>` : ''}
         </div>
         ${pkg.detail && pkg.detail !== pkg.title ? `<p class="runtime-detail">${tx(pkg.detail)}</p>` : ''}
-        ${pkg.missing.length ? `<p class="runtime-files-note">${tx('Missing: {0}', pkg.missing.join(', '))}</p>` : ''}
-        ${pkg.mismatched.length ? `<p class="runtime-files-note">${tx('SHA-256 differs: {0}', pkg.mismatched.join(', '))}</p>` : ''}
+        ${!locked && pkg.missing.length ? `<p class="runtime-files-note">${tx('Missing: {0}', pkg.missing.join(', '))}</p>` : ''}
+        ${!locked && pkg.mismatched.length ? `<p class="runtime-files-note">${tx('SHA-256 differs: {0}', pkg.mismatched.join(', '))}</p>` : ''}
       </div>
       <div class="runtime-actions" role="group" aria-labelledby="package-${id}">
-        <span class="component-status" id="badge-${id}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
-        ${pkg.status !== 'Verified' ? `<button type="button" class="btn sm ${pkg.status === 'Installed' ? 'primary' : ''}" data-runtime="${id}" data-unavailable="${unavailable}">
+        <span class="component-status" id="badge-${id}" data-status="${locked ? '' : esc(status)}">${locked ? '' : renderRuntimeBadgeHtml(status)}</span>
+        ${pkg.id !== 'shaders' && pkg.status !== 'Verified' ? `<button type="button" class="btn sm ${pkg.status === 'Installed' ? 'primary' : ''}" data-runtime="${id}" data-unavailable="${!!unavailable}"${unavailable ? ' disabled' : ''}>
           ${pkg.status === 'Installed' ? tx('Repair') : icons.download + tx('Install')}
         </button>` : ''}
-        <button type="button" class="btn sm ghost icon-only component-more" id="more-${id}" popovertarget="actions-${id}" aria-label="${tx('More actions for {0}', t(pkg.title))}">⋯</button>
+        <button type="button" class="btn sm ghost icon-only component-more" id="more-${id}" popovertarget="actions-${id}" aria-label="${tx('More actions for {0}', t(pkg.title))}"${locked ? ' disabled' : ''}>⋯</button>
         <div popover="auto" id="actions-${id}" class="component-menu" role="group" aria-labelledby="package-${id}">
-          <button type="button" class="btn sm ghost" data-runtime="import" data-package="${id}" data-unavailable="${unavailable}">${icons.upload}${tx('Import file…')}</button>
+          <button type="button" class="btn sm ghost" data-runtime="import" data-package="${id}" data-unavailable="${!!unavailable}"${unavailable ? ' disabled' : ''}>${icons.upload}${tx('Import file…')}</button>
           <button type="button" class="btn sm ghost" data-open-runtime-folder="${id}"${!larpRootDir() ? ' disabled' : ''}>${icons.folder}${tx('Open folder')}</button>
         </div>
       </div>
@@ -81,24 +92,43 @@ function renderRuntimeRow(pkg: Package): string {
 
 function renderRuntimes(): string {
   const root = larpRootDir()
-  const { recommended, optional, pending, verified } = selectedRuntimes()
+  const { recommended, optional } = selectedRuntimes()
+  const visibleRecommended = recommended.filter(pkg => !isNvidiaRuntime(pkg.id) || !nvidiaRuntimeLocked())
+  const pending = visibleRecommended.filter(pkg => pkg.status !== 'Verified')
+  const verified = visibleRecommended.length - pending.length
+  const nvidia = [...recommended, ...optional].filter(pkg => isNvidiaRuntime(pkg.id))
+  const commonRecommended = recommended.filter(pkg => !isNvidiaRuntime(pkg.id))
+  const commonOptional = optional.filter(pkg => !isNvidiaRuntime(pkg.id))
+  const gpuVendor = vendor(state.hardware)
+  const otherNvidia = state.hardware?.additionalAdapters?.some(adapter =>
+    vendor({ ...state.hardware!, gpu: adapter.gpu, vendorId: null }) === 'nvidia')
+  const gpuMessage = state.hardwarePending ? 'Detecting…' : gpuVendor === 'unknown' ? 'GPU not reported'
+    : otherNvidia ? 'Selected GPU is not NVIDIA' : 'No NVIDIA card found'
   const ready = !!root && state.runtimesChecked && !state.runtimeLoading
   return `<div id="runtime-section" class="runtimes-stack">
     <div class="card-head">
       <h2 class="card-title">${tx('Runtimes')}</h2>
       <button type="button" class="btn sm" id="verify-runtimes" data-action="refresh-runtimes"${!root || state.runtimeBusy || !!state.runtimeAuto?.active || state.runtimeLoading ? ' disabled' : ''}>${icons.shieldCheck}${tx('Verify all runtimes')}</button>
     </div>
-    ${recommended.length ? `<section aria-labelledby="recommended-heading">
+    ${visibleRecommended.length ? `<section aria-labelledby="recommended-heading">
       <div class="card-head">
         <h2 class="card-title" id="recommended-heading">${tx('Recommended for your GPU')}</h2>
-        <span class="component-status" data-status="${!pending.length && ready ? 'Verified' : ''}">${state.runtimeLoading ? tx('Checking…') : tx('{0}/{1} Verified', verified, recommended.length)}</span>
+        <span class="component-status" data-status="${!pending.length && ready ? 'Verified' : ''}">${state.runtimeLoading ? tx('Checking…') : tx('{0}/{1} Verified', verified, visibleRecommended.length)}</span>
         ${pending.length && ready ? `<button type="button" class="btn sm" data-runtime="all">${icons.download}${tx('Install recommended')}</button>` : ''}
       </div>
-      ${recommended.map(renderRuntimeRow).join('')}
+      ${commonRecommended.map(pkg => renderRuntimeRow(pkg)).join('')}
     </section>` : ''}
-    ${optional.length ? `<section aria-labelledby="optional-heading">
+    ${commonOptional.length ? `<section aria-labelledby="optional-heading">
       <div class="card-head"><h2 class="card-title" id="optional-heading">${tx('Optional')}</h2></div>
-      ${optional.map(renderRuntimeRow).join('')}
+      ${commonOptional.map(pkg => renderRuntimeRow(pkg)).join('')}
+    </section>` : ''}
+    ${nvidia.length ? `<section aria-labelledby="nvidia-heading">
+      <div class="card-head">
+        <h2 class="card-title" id="nvidia-heading">${tx('NVIDIA runtimes')}</h2>
+        ${gpuVendor !== 'nvidia' ? `<span class="runtime-detail">${tx(gpuMessage)}</span>
+          <button type="button" class="btn sm" data-action="nvidia-runtime-override" aria-pressed="${!!state.nvidiaRuntimeOverride}">${state.nvidiaRuntimeOverride ? tx('Disable override') : tx('Enable anyway')}</button>` : ''}
+      </div>
+      ${nvidia.map(pkg => renderRuntimeRow(pkg, recommended.includes(pkg))).join('')}
     </section>` : ''}
     ${!state.packages.length ? `<div class="empty-state">${state.runtimeLoading ? tx('Verifying local runtime SHA-256 digests…')
       : root ? tx('No components found. Recheck all to try again.') : tx('Check the VODKA core in Settings → Launcher → Folders first.')}</div>` : ''}
@@ -151,6 +181,13 @@ function drawRuntimeProgress(): void {
     const badge = el('badge-' + pkg.id)
     const dot = el('rt-dot-' + pkg.id)
     if (!slot || !badge) continue
+    if (isNvidiaRuntime(pkg.id) && nvidiaRuntimeLocked()) {
+      slot.hidden = true
+      badge.dataset.status = ''
+      badge.innerHTML = ''
+      if (dot) dot.className = 'dot hollow'
+      continue
+    }
 
     const update = state.runtimeProgress
     const action = badge.parentElement?.querySelector<HTMLButtonElement>(':scope > [data-runtime]')
@@ -285,8 +322,10 @@ async function installRuntimeIds(ids: string[], trigger?: import('../runtime-aut
 
 async function runRuntimeAction(act: string, id?: string): Promise<void> {
   if (state.runtimeBusy || state.runtimeAuto?.active || state.setupBusy || state.updateInstalling || isBusyProcess() || !state.config.paths.larpExe) return
+  if (isNvidiaRuntime(act === 'import' ? id ?? '' : act) && nvidiaRuntimeLocked()) return
   if (act !== 'import') {
-    await installRuntimeIds(act === 'all' ? selectedRuntimes().pending.map(pkg => pkg.id) : [act])
+    await installRuntimeIds(act === 'all' ? selectedRuntimes().pending.filter(pkg =>
+      !isNvidiaRuntime(pkg.id) || !nvidiaRuntimeLocked()).map(pkg => pkg.id) : [act])
     return
   }
   const larpExe = state.config.paths.larpExe
@@ -296,7 +335,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
     filters: [{ name: t('Runtime files'), extensions: ['dll', 'zip', 'nupkg', 'txt'] }],
   })
   const files = Array.isArray(selection) ? selection : selection ? [selection] : []
-  if (!id || !files.length || state.runtimeBusy || state.runtimeAuto?.active || state.setupBusy || state.updateInstalling || isBusyProcess() ||
+  if (!id || !files.length || (isNvidiaRuntime(id) && nvidiaRuntimeLocked()) || state.runtimeBusy || state.runtimeAuto?.active || state.setupBusy || state.updateInstalling || isBusyProcess() ||
       larpExe !== state.config.paths.larpExe) return
 
   state.runtimeAuto?.retry([id])
@@ -633,6 +672,10 @@ const systemPage: Page = {
 async function runSetupAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   if (state.setupBusy || state.updateInstalling || state.runtimeBusy || state.starting) return
   switch (name) {
+    case 'nvidia-runtime-override':
+      state.nvidiaRuntimeOverride = !state.nvidiaRuntimeOverride
+      views.renderPane()
+      break
     case 'setup-recheck':
       if (state.setupLoading || state.runtimeLoading || state.runtimeBusy) return
       for (const check of state.setupChecks) delete state.setupResults[check.id]

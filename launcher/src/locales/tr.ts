@@ -1,4 +1,10 @@
 export default {
+  "NVIDIA runtimes": "NVIDIA çalışma zamanı bileşenleri",
+  "No NVIDIA card found": "NVIDIA ekran kartı bulunamadı",
+  "Selected GPU is not NVIDIA": "Seçili ekran kartı NVIDIA değil",
+  "GPU not reported": "Ekran kartı algılanmadı",
+  "Enable anyway": "Yine de etkinleştir",
+  "Disable override": "Geçersiz kılmayı kapat",
   "Launcher and core builds differ. Shader preparation may fail.": "Başlatıcı ve çekirdek farklı derlemelerden. Shader hazırlığı başarısız olabilir.",
   "No matching bundled vodka.exe found.": "Pakette eşleşen bir vodka.exe bulunamadı.",
   "Use bundled vodka.exe": "Paketteki vodka.exe dosyasını kullan",

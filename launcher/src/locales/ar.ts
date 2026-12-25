@@ -1,4 +1,10 @@
 export default {
+  "NVIDIA runtimes": "مكونات تشغيل NVIDIA",
+  "No NVIDIA card found": "لم يُعثر على بطاقة NVIDIA",
+  "Selected GPU is not NVIDIA": "بطاقة الرسومات المحددة ليست من NVIDIA",
+  "GPU not reported": "لم يتم اكتشاف بطاقة الرسومات",
+  "Enable anyway": "التفعيل على أي حال",
+  "Disable override": "إيقاف التجاوز",
   "Launcher and core builds differ. Shader preparation may fail.": "إصدار المشغّل مختلف عن إصدار النواة. قد يفشل إعداد المظللات.",
   "No matching bundled vodka.exe found.": "لم يُعثر على ملف vodka.exe مرفق مطابق.",
   "Use bundled vodka.exe": "استخدام vodka.exe المرفق",

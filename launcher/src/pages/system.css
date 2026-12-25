@@ -34,6 +34,7 @@
   padding-block: 13px;
   overflow-wrap: anywhere;
 }
+.system-page .runtime-row.runtime-locked { opacity: .55; }
 .system-page .setup-row .runtime-actions {
   flex-direction: row;
   align-items: center;

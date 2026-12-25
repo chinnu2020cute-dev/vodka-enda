@@ -1,5 +1,11 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "NVIDIA runtimes": "NVIDIA 运行组件",
+  "No NVIDIA card found": "未检测到 NVIDIA 显卡",
+  "Selected GPU is not NVIDIA": "所选显卡不是 NVIDIA 显卡",
+  "GPU not reported": "未检测到显卡",
+  "Enable anyway": "仍要启用",
+  "Disable override": "关闭强制启用",
   "Launcher and core builds differ. Shader preparation may fail.": "启动器与核心的构建版本不同，着色器准备可能失败。",
   "No matching bundled vodka.exe found.": "未找到匹配的随附 vodka.exe。",
   "Use bundled vodka.exe": "使用随附的 vodka.exe",

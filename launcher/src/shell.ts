@@ -899,6 +899,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await invoke<void>('open_link', { name: triggerBtn?.dataset.link ?? '' })
       break
     case 'setup-recheck':
+    case 'nvidia-runtime-override':
     case 'setup-pagefile':
     case 'setup-review':
     case 'setup-restore':

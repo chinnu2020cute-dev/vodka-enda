@@ -1,6 +1,12 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "NVIDIA runtimes": "NVIDIA ランタイム",
+  "No NVIDIA card found": "NVIDIA グラフィックカードが見つかりません",
+  "Selected GPU is not NVIDIA": "選択された GPU は NVIDIA 製ではありません",
+  "GPU not reported": "GPU を検出できません",
+  "Enable anyway": "それでも有効にする",
+  "Disable override": "強制有効化を解除",
   "Launcher and core builds differ. Shader preparation may fail.": "ランチャーとコアのビルドが異なります。シェーダーの準備に失敗する可能性があります。",
   "No matching bundled vodka.exe found.": "一致する同梱の vodka.exe が見つかりません。",
   "Use bundled vodka.exe": "同梱の vodka.exe を使う",

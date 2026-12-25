@@ -1,5 +1,11 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "NVIDIA runtimes": "Компоненты NVIDIA",
+  "No NVIDIA card found": "Видеокарта NVIDIA не найдена",
+  "Selected GPU is not NVIDIA": "Выбранная видеокарта не относится к NVIDIA",
+  "GPU not reported": "Видеокарта не определена",
+  "Enable anyway": "Всё равно включить",
+  "Disable override": "Отключить принудительное включение",
   "Launcher and core builds differ. Shader preparation may fail.": "Сборки лаунчера и ядра различаются. Подготовка шейдеров может завершиться ошибкой.",
   "No matching bundled vodka.exe found.": "В комплекте нет подходящего vodka.exe.",
   "Use bundled vodka.exe": "Использовать vodka.exe из комплекта",

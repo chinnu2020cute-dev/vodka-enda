@@ -49,6 +49,7 @@ class LauncherState {
   keptCorePair = ''
   pairingBusy = false
   runtimeBusy = false
+  nvidiaRuntimeOverride = false
   runtimeLoading = false
   runtimeProgress: RuntimeProgress | undefined
   updateInfo: UpdateInfo | undefined
