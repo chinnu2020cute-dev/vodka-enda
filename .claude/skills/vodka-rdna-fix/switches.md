@@ -107,6 +107,7 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_DRIVE_KEEP_DOF` |  | crates/larp-hle/src/benchfly.rs:243 | `LARP_DRIVE_KEEP_DOF=1` keeps depth of field enabled on detached camera flights; otherwise DoF is disabled via `shader_cache::ask_depth_of_field(false)`. |
 | `LARP_DRIVE_LAPS` |  | crates/larp-hle/src/benchfly.rs:196 | Number of closed-route laps for `LARP_DRIVE_BENCH=1` (1..=100, default 2). |
 | `LARP_DRIVE_SETTLE` |  | crates/larp-hle/src/benchfly.rs:197 | Settle wait in seconds at the route start before timing begins (0..=3600, default 60). |
+| `LARP_DRIVE_SHOTS` |  | crates/larp-hle/src/benchfly.rs:223 | Comma-separated distance markers in meters along lap 1 (e.g. `300,1100,2100,3100,4100`) to save `shot_<m>m.png` into `LARP_DRIVE_DIR`. |
 | `LARP_DRIVE_SPEED` |  | crates/larp-hle/src/benchfly.rs:198 | Real-time travel speed in m/s when `LARP_DRIVE_STEP` is unset (0.1..=200, default 20). |
 | `LARP_DRIVE_STEP` |  | crates/larp-hle/src/benchfly.rs:192 | Fixed distance in meters per frame boundary (0.001..=50; overrides `LARP_DRIVE_SPEED`). |
 | `LARP_DRIVE_TAPS` |  | crates/larp-hle/src/benchfly.rs:210 | `LARP_DRIVE_TAPS=0` disables periodic W/S taps in legacy player-warp mode (`LARP_DRIVE_CAMERA=0`). |

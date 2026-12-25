@@ -149,8 +149,20 @@ struct Plan {
     /// `LARP_DRIVE_GOD=1`.
     god: bool,
     boot: Duration,
+    shots: Vec<f64>,
     dir: Option<PathBuf>,
     exit_file: Option<PathBuf>,
+}
+
+fn parse_shot_marks(raw: &str, route_len: f64) -> Vec<f64> {
+    let mut marks: Vec<f64> = raw
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .filter(|&m| m.is_finite() && m > 0.0 && m < route_len)
+        .collect();
+    marks.sort_by(f64::total_cmp);
+    marks.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+    marks
 }
 
 fn number(name: &str, default: f32, lo: f32, hi: f32) -> f32 {
@@ -210,6 +222,9 @@ fn plan() -> Plan {
         taps: !detached && var("LARP_DRIVE_TAPS").is_none_or(|v| v != "0"),
         god: var("LARP_DRIVE_GOD").is_some_and(|v| v == "1"),
         boot: Duration::from_secs(number("LARP_DRIVE_BOOT", 600.0, 30.0, 7200.0) as u64),
+        shots: var("LARP_DRIVE_SHOTS")
+            .map(|raw| parse_shot_marks(&raw, f64::MAX))
+            .unwrap_or_default(),
         dir,
         exit_file,
     }
@@ -596,8 +611,14 @@ fn drive(plan: &Plan, log: &TpLog) -> Result<String, String> {
         blake3::hash(pts.as_bytes())
     };
     log.say(&format!("viewport check required route_blake3={route_hash}"));
+    let shots = plan
+        .shots
+        .iter()
+        .copied()
+        .filter(|&m| m > 0.0 && m < route.length)
+        .collect();
     let (shared, reporter) =
-        match fly_start(&route, fly_plan, start, plan.dir.clone(), log.dir.clone()) {
+        match fly_start(&route, fly_plan, start, plan.dir.clone(), log.dir.clone(), shots) {
             Ok(started) => {
                 log.say(&format!("fly {fly_args} -> {}", started.0.started));
                 started
@@ -1596,6 +1617,7 @@ fn fly_start(
     warped_to: [f32; 3],
     folder: Option<PathBuf>,
     tplog: Option<PathBuf>,
+    shots: Vec<f64>,
 ) -> Result<(Arc<FlyShared>, std::thread::JoinHandle<()>), String> {
     titlecalls::ready()?;
     let route = route.clone();
@@ -1850,7 +1872,7 @@ fn fly_start(
     let focus_at = before.focus_at;
     let handle = std::thread::Builder::new()
         .name("larp-drive-report".into())
-        .spawn(move || fly_report(folder.as_deref(), tplog.as_deref(), &reporter, focus_at))
+        .spawn(move || fly_report(folder.as_deref(), tplog.as_deref(), &reporter, focus_at, shots))
         .map_err(|e| {
             titlecalls::end_per_frame();
             format!("the reporter thread cannot start: {e}")
@@ -2006,17 +2028,38 @@ fn one_cut_to_the_distant_player_invalidates_a_detached_lap() {
 /// the scorer's text), `tp-log.txt` the lap lines, `LARP_FRAMETIMES` lap
 /// markers, and writes `fly-progress.txt` every second and `fly-end.txt`
 /// (ending `done`) at the end.
-fn fly_report(folder: Option<&Path>, tplog: Option<&Path>, s: &FlyShared, focus_at: usize) {
+fn fly_report(
+    folder: Option<&Path>,
+    tplog: Option<&Path>,
+    s: &FlyShared,
+    focus_at: usize,
+    shots: Vec<f64>,
+) {
     let tp = TpLog {
         dir: tplog.map(Path::to_path_buf),
     };
     let mut view = ViewCheck::default();
     let began = Instant::now();
-    let (mut told, mut written, mut last_lap) = (0usize, None::<Instant>, 0u32);
+    let (mut told, mut written, mut last_lap, mut next_shot) = (0usize, None::<Instant>, 0u32, 0usize);
     let (mut focus_last, mut focus_sum, mut focus_n, mut focus_most) = (0f32, 0f64, 0u64, 0f32);
     loop {
         sleep(Duration::from_millis(100));
         let ended = s.state.load(Ordering::Acquire) != FLY_RUNNING;
+        if !ended && s.lap.load(Ordering::Relaxed) == 1 && next_shot < shots.len() {
+            let travelled = f64::from_bits(s.travelled.load(Ordering::Relaxed));
+            if travelled >= shots[next_shot] {
+                let mark = shots[next_shot];
+                if let Some(dir) = folder {
+                    let file = dir.join(format!("shot_{}m.png", mark.round() as u32));
+                    larp_gpu::capture::shoot(file.clone());
+                    tp.say(&format!(
+                        "shot requested at {mark:.1} m (actual {travelled:.1} m) -> {}",
+                        file.display()
+                    ));
+                }
+                next_shot += 1;
+            }
+        }
         if !ended && (s.detached || began.elapsed() >= Duration::from_secs(5)) {
             let camera = larp_gpu::dlssfg::drive_camera();
             if let Some(viewport) = view.observe(s.at(), camera, Instant::now(), |c| {
@@ -2153,5 +2196,11 @@ mod tests {
         pad_hold(&mut b, &mut y, 4);
         assert_eq!(y, 1.0);
         HELD.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn parse_shot_marks_filters_sorts_and_dedups() {
+        let got = parse_shot_marks("2100, 300, -10, nan, 300.4, 5000, 1100, 0", 4698.6);
+        assert_eq!(got, vec![300.0, 1100.0, 2100.0]);
     }
 }
