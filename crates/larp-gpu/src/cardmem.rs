@@ -603,6 +603,12 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
+/// Card memory ceiling (in bytes) for placed host copies before spilling
+/// to system RAM ([`placement_cap`]).
+pub(crate) fn copy_cap(budget: u64) -> u64 {
+    placement_cap(budget, upscaler_on())
+}
+
 /// Whether Ray Reconstruction, frame generation or neural rendering is on,
 /// so takes card memory of its own ([`placement_cap`]).
 fn upscaler_on() -> bool {

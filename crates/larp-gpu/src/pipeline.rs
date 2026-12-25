@@ -1313,6 +1313,9 @@ pub fn save_pipeline_cache() {
     crate::shader_cache::flush();
     blobs::end();
     blobs::save_created();
+    if let Some(note) = make::retention::summary() {
+        tracing::info!("{note}");
+    }
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

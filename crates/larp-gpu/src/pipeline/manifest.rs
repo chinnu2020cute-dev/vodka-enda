@@ -202,6 +202,8 @@ const VRAM_RUNTIME_ONLY: &[&str] = &[
     "LARP_GEOMETRY_FULLEST_FIRST",
     "LARP_ALIAS_HEAP_MAX_MB",
     "LARP_LARGE_TILE_HEAPS",
+    "LARP_PIPELINE_UNSEEN",
+    "LARP_PIPELINE_REBUILD_BUDGET_MS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -848,6 +850,8 @@ mod tests {
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
             "LARP_FG_PACING", "LARP_WINDOW_STATS", "LARP_WINDOW_STATS_METRICS", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_TEARING", "larp_log", "PATH", "LARPX",
+            "LARP_PIPELINE_UNSEEN", "LARP_PIPELINE_REBUILD_BUDGET_MS", "LARP_PRELOAD_ROOM_MB", "LARP_PRELOAD_REFILL",
+            "LARP_PRELOAD_PAST_CEILING",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));

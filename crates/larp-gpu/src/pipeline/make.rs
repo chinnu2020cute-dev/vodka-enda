@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+pub(super) mod retention;
+
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
 /// Previously drawn in an earlier session (`drawn-pipelines.txt`), bake, or cull.
@@ -140,28 +142,6 @@ fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
     }
 }
 
-/// The card's use, in tenths of its budget, past which no more pipelines
-/// are kept at startup: the rest load on demand. Each kept host pipeline's
-/// code lies in the card's memory in no pool (`crate::cardmem`'s summary),
-/// and the RAM floors above never see it. `drawn-pipelines.txt` grows with
-/// every session, so a warm start kept thousands more than the first
-/// (`drawn_preloads` 12 on one start, 3,804 after a 2.5 h session) before
-/// the world loaded. They took the room the world's copies are placed in
-/// (`cardmem::may_place`, under four fifths), which went to the PC's
-/// memory instead. With frame generation's context on top, an 8-12 GB card
-/// was removed (0x887A0006) on the warm start only. Six tenths leaves the
-/// copies a fifth of the budget under their own cap.
-const PRELOAD_CARD_TENTHS: u64 = 6;
-
-/// Whether the card's `(budget, used)` leaves room to keep another
-/// preloaded pipeline ([`PRELOAD_CARD_TENTHS`]). With no figures, it does.
-fn card_allows_preload(card: Option<(u64, u64)>) -> bool {
-    match card {
-        Some((budget, used)) => used <= budget / 10 * PRELOAD_CARD_TENTHS,
-        None => true,
-    }
-}
-
 // Tequila's optional broader retention, with the same physical and commit
 // safeguards as normal preloading. Quad variants are substantially more
 // expensive, so only the explicit "all" mode includes them.
@@ -176,15 +156,15 @@ fn retention(raw: &str) -> Retention {
     }
 }
 
-fn extra_retention(variant: bool) -> bool {
+fn extra_retention_requested(variant: bool) -> bool {
     static MODE: OnceLock<Retention> = OnceLock::new();
     let mode = *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()));
-    if mode == Retention::Default || (variant && mode != Retention::All) {
-        return false;
-    }
+    mode != Retention::Default && (!variant || mode == Retention::All)
+}
+
+fn extra_ram_allowed() -> bool {
     static EXHAUSTED: AtomicBool = AtomicBool::new(false);
-    // Extra retention must not bypass a card stop from either preload group.
-    if PRELOAD.card_stopped.load(Ordering::Relaxed) || EXHAUSTED.load(Ordering::Relaxed) {
+    if EXHAUSTED.load(Ordering::Relaxed) {
         return false;
     }
     if !avail_memory_headroom().is_some_and(|(commit, physical)| commit.min(physical) >= PRELOAD_UNSEEN_FLOOR_BYTES) {
@@ -212,7 +192,6 @@ impl PreloadGroup {
 struct PreloadChecks {
     drawn: PreloadGroup,
     unseen: PreloadGroup,
-    card_stopped: AtomicBool,
 }
 
 impl PreloadChecks {
@@ -220,19 +199,17 @@ impl PreloadChecks {
         Self {
             drawn: PreloadGroup::new(),
             unseen: PreloadGroup::new(),
-            card_stopped: AtomicBool::new(false),
         }
     }
 
-    fn allows(
+    fn ram_allows(
         &self,
         tier: u8,
         floor: u64,
         memory: impl FnOnce() -> Option<(u64, u64)>,
-        figures: impl FnOnce() -> Option<(u64, u64)>,
     ) -> bool {
         let group = if tier == TIER_DRAWN { &self.drawn } else { &self.unseen };
-        if self.card_stopped.load(Ordering::Relaxed) || group.exhausted.load(Ordering::Relaxed) {
+        if group.exhausted.load(Ordering::Relaxed) {
             return false;
         }
         const SAMPLE_STRIDE: u64 = 32;
@@ -251,20 +228,6 @@ impl PreloadChecks {
                 }
                 return false;
             }
-            let card = figures();
-            if !card_allows_preload(card) {
-                if !self.card_stopped.swap(true, Ordering::Relaxed) {
-                    let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
-                    tracing::info!(
-                        tier,
-                        card_used_mb = used_mb,
-                        card_budget_mb = budget_mb,
-                        ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
-                        "pipelines: card memory reached the preload ceiling; the remaining preloads load on demand"
-                    );
-                }
-                return false;
-            }
         }
         true
     }
@@ -273,18 +236,100 @@ impl PreloadChecks {
 static PRELOAD: PreloadChecks = PreloadChecks::new();
 static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-fn preload_allowed_for(tier: u8) -> bool {
-    let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
-        return false;
-    };
-    let allowed = PRELOAD.allows(tier, floor, avail_memory_headroom, || {
-        crate::cardmem::figures().map(|f| (f.budget, f.used))
-    });
+fn preload_ram_allowed(tier: u8, floor: u64) -> bool {
+    let allowed = PRELOAD.ram_allows(tier, floor, avail_memory_headroom);
     if !allowed {
         PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
     }
     allowed
 }
+
+/// Bitflags for `Pending::preload_state`.
+const PRELOAD_DEFERRED: u8 = 1 << 0;
+const PRELOAD_ENROLLED: u8 = 1 << 1;
+const PRELOAD_REFILLING: u8 = 1 << 2;
+const PRELOAD_REFILL_COUNTED: u8 = 1 << 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitKind {
+    None,
+    Sync,
+    DeferredBudgeted,
+}
+
+fn make_plan(
+    computes: bool,
+    preload_requested: bool,
+    keep_allowed: bool,
+    asked: bool,
+    adaptive_active: bool,
+) -> (bool, bool, bool) {
+    let keep_preload = !computes && preload_requested && keep_allowed;
+    let defer_preload = !computes && preload_requested && !keep_preload && !asked && adaptive_active;
+    let warming = !computes && !keep_preload && !asked;
+    (keep_preload, defer_preload, warming)
+}
+
+fn refill_ram_allowed(
+    mode: PreloadNoDepthMode,
+    tier: u8,
+    extra_requested: bool,
+    headroom: Option<(u64, u64)>,
+) -> bool {
+    match preload_floor_for(mode, tier) {
+        Some(floor) => headroom_allows_preload(headroom, floor),
+        None if extra_requested => headroom_allows_preload(headroom, PRELOAD_UNSEEN_FLOOR_BYTES),
+        None => false,
+    }
+}
+
+fn select_refill_candidates(
+    pool: &mut Vec<Arc<Pending>>,
+    allowed: [bool; 4],
+    limit: usize,
+) -> Vec<Arc<Pending>> {
+    pool.retain(|p| p.made.get().is_none() && p.asked.load(Ordering::Relaxed) == u64::MAX);
+    if pool.is_empty() {
+        return Vec::new();
+    }
+    let mut picked = Vec::with_capacity(limit);
+    for tier in [TIER_DRAWN, TIER_NO_DEPTH_SHADOW, TIER_NO_DEPTH_OTHER, TIER_NONE] {
+        if !allowed[tier as usize] || picked.len() >= limit {
+            continue;
+        }
+        for p in pool.iter() {
+            if picked.len() >= limit {
+                break;
+            }
+            if p.preload_tier() == tier && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+                picked.push(Arc::clone(p));
+            }
+        }
+    }
+    picked
+}
+
+fn ready_wait_kind(
+    is_cull: bool,
+    waits_for_all: bool,
+    skip_quad: bool,
+    is_async_geometry: bool,
+    wait_all_graphics: bool,
+    was_deferred: bool,
+) -> WaitKind {
+    if is_cull || (waits_for_all && !skip_quad && (!is_async_geometry || wait_all_graphics)) {
+        WaitKind::Sync
+    } else if waits_for_all && !skip_quad && was_deferred {
+        WaitKind::DeferredBudgeted
+    } else {
+        WaitKind::None
+    }
+}
+
+static DEFERRED_POOL: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+static DEFERRED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static REFILL_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+static REFILL_FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -293,6 +338,8 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
     preload_tier: AtomicU8,
+    /// Lifecycle flags for deferred preload retention and refill (`PRELOAD_*`).
+    preload_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
@@ -346,6 +393,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(tier),
+            preload_state: AtomicU8::new(0),
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
@@ -365,6 +413,7 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(TIER_NONE),
+            preload_state: AtomicU8::new(0),
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
@@ -385,13 +434,16 @@ impl Pending {
         }
     }
 
-    fn should_preload_keep(&self) -> bool {
-        if self.computes() {
-            return false;
+    fn enroll_deferred(self: &Arc<Self>, tier: u8) {
+        if self.preload_state.fetch_or(PRELOAD_ENROLLED, Ordering::AcqRel) & PRELOAD_ENROLLED != 0 {
+            return;
         }
-        let tier = self.preload_tier();
-        (tier != TIER_NONE && preload_allowed_for(tier))
-            || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()))
+        retention::note_deferred_preload();
+        if retention::refill_eligible(tier, prior_draws().len()) {
+            let mut pool = DEFERRED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.push(Arc::clone(self));
+            DEFERRED_COUNT.store(pool.len(), Ordering::Release);
+        }
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -405,10 +457,16 @@ impl Pending {
     /// released, its blob on disk, and stands as not queued again. That
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
-    /// finds the pipeline not queued.
-    fn make(&self) {
+    /// finds the pipeline not queued. Returns whether this call took
+    /// ownership of a `PRELOAD_REFILL_COUNTED` token to release in `finished`.
+    fn make(self: &Arc<Self>) -> bool {
+        let refill_counted = self
+            .preload_state
+            .fetch_and(!PRELOAD_REFILL_COUNTED, Ordering::AcqRel)
+            & PRELOAD_REFILL_COUNTED
+            != 0;
         if self.made.get().is_some() {
-            return;
+            return refill_counted;
         }
         let _traced = Traced::begin(&self.key, &self.shaders);
         let host = || match &self.base {
@@ -432,12 +490,41 @@ impl Pending {
         // already (`super::blobs::unless_on_disk` or `super::manifest`): at a
         // start after the first, the listed ones with a blob on disk are passed
         // over undescribed (no shader translation, no root signature).
-        // Non-async (`graphics_no_depth`, bake, cull) and previously drawn
-        // pipelines bypass warming (`keep_preload`) so their host PSOs are
-        // loaded from disk blobs into RAM at startup, eliminating multi-second
-        // mid-gameplay draw-thread stalls.
-        let keep_preload = self.should_preload_keep();
-        let warming = !self.computes() && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // Preload-eligible graphics pipelines bypass warming when their tier
+        // fits under the dynamic VRAM/RAM retention ceiling; when deferred,
+        // `warming` stays true so warm boots skip CreatePipelineState and
+        // reload from disk blobs on first draw or background refill.
+        let is_compute = self.computes();
+        let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+        let is_refill = self.preload_state.load(Ordering::Acquire) & PRELOAD_REFILLING != 0;
+        let tier = self.preload_tier();
+        let mode_floor = preload_floor_for(preload_no_depth_mode(), tier);
+        let extra_req = !asked && mode_floor.is_none() && extra_retention_requested(self.base.is_some());
+        let preload_requested = !is_compute && !asked && (mode_floor.is_some() || extra_req);
+        let keep_allowed = if preload_requested {
+            if is_refill {
+                let headroom = avail_memory_headroom();
+                let ram_ok = refill_ram_allowed(
+                    preload_no_depth_mode(),
+                    tier,
+                    extra_req,
+                    headroom,
+                );
+                ram_ok && retention::live_allows_keep_fresh(tier, prior_draws().len(), || headroom)
+            } else {
+                let ram_ok = if let Some(floor) = mode_floor {
+                    preload_ram_allowed(tier, floor)
+                } else {
+                    extra_ram_allowed()
+                };
+                ram_ok && retention::live_allows_keep(tier, prior_draws().len(), avail_memory_headroom)
+            }
+        } else {
+            false
+        };
+        let adaptive_active = retention::mode() != retention::Mode::Keep;
+        let (keep_preload, defer_preload, warming) =
+            make_plan(is_compute, preload_requested, keep_allowed, asked, adaptive_active);
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
@@ -465,7 +552,7 @@ impl Pending {
                 }
                 (made, passed)
             },
-            || self.release_if_unasked(),
+            || self.release_if_unasked(defer_preload),
             || {
                 forget_described();
                 let made = host();
@@ -484,14 +571,21 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
+            if defer_preload {
+                self.enroll_deferred(tier);
+            }
             notify_done();
-            return;
+            return refill_counted;
         };
-        let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || keep_preload || {
+        let compute = made.is_some() && is_compute;
+        let keep = made.is_none() || compute || keep_preload || asked || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
+                if defer_preload {
+                    self.preload_state.fetch_or(PRELOAD_DEFERRED, Ordering::AcqRel);
+                }
+                self.preload_state.fetch_and(!PRELOAD_REFILLING, Ordering::AcqRel);
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             }
@@ -505,6 +599,13 @@ impl Pending {
             } else {
                 &KEPT_FOR_DRAWS
             };
+            if made.is_some() {
+                self.preload_state
+                    .fetch_and(!(PRELOAD_DEFERRED | PRELOAD_REFILLING), Ordering::AcqRel);
+                if is_refill && self.asked.load(Ordering::Relaxed) == u64::MAX {
+                    retention::note_refilled();
+                }
+            }
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
@@ -512,6 +613,9 @@ impl Pending {
             // can never miss a wakeup.
             std::sync::atomic::fence(Ordering::SeqCst);
         } else {
+            if defer_preload {
+                self.enroll_deferred(tier);
+            }
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
@@ -526,6 +630,7 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+        refill_counted
     }
 
     /// Whether it is a compute pipeline.
@@ -535,10 +640,14 @@ impl Pending {
 
     /// Releases a passed-over warming pipeline if no draw asked for it
     /// meanwhile; returns `true` when released.
-    fn release_if_unasked(&self) -> bool {
+    fn release_if_unasked(&self, defer_preload: bool) -> bool {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
         if !asked {
+            if defer_preload {
+                self.preload_state.fetch_or(PRELOAD_DEFERRED, Ordering::AcqRel);
+            }
+            self.preload_state.fetch_and(!PRELOAD_REFILLING, Ordering::AcqRel);
             self.warmed.store(true, Ordering::Relaxed);
             self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         }
@@ -785,22 +894,68 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     let is_cull = p.shaders.iter().any(|shader| shader.cull);
-    let will_wait = is_cull
-        || (waits_for_all()
-            && !(p.base.is_some() && !p.lasting() && !quad_variant_waits())
-            && (!p.is_async_geometry() || wait_all_graphics()));
-    if will_wait && claim_direct_enabled() {
-        // Claim directly on this thread before queueing so a BELOW_NORMAL/EcoQoS
-        // pipeline worker cannot steal the build ahead of `wait_for`.
-        wait_for(p, frame);
-    } else {
-        start(p, REQUESTED);
-        if will_wait {
-            wait_for(p, frame);
-        } else if !waits_for_all() {
-            wait(p, frame);
-            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                wait_lasting(p, frame);
+    let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
+    let was_deferred = p.preload_state.load(Ordering::Acquire) & PRELOAD_DEFERRED != 0;
+    let wait_kind = ready_wait_kind(
+        is_cull,
+        waits_for_all(),
+        skip_quad,
+        p.is_async_geometry(),
+        wait_all_graphics(),
+        was_deferred,
+    );
+    match wait_kind {
+        WaitKind::Sync => {
+            let sync_deferred_began = was_deferred.then(Instant::now);
+            if claim_direct_enabled() {
+                // Claim directly on this thread before queueing so a BELOW_NORMAL/EcoQoS
+                // pipeline worker cannot steal the build ahead of `wait_for`.
+                wait_for(p, frame);
+            } else {
+                start(p, REQUESTED);
+                wait_for(p, frame);
+            }
+            if let Some(began) = sync_deferred_began {
+                retention::note_sync_deferred_wait(began.elapsed());
+            }
+        }
+        WaitKind::DeferredBudgeted => {
+            // Never acquire the frame rebuild slot or block on DONE behind an
+            // already-running BELOW_NORMAL worker.
+            if p.queue_state.load(Ordering::Relaxed) != MAKING {
+                if let Some(permit) = retention::try_acquire_rebuild(frame) {
+                    let claimed = if claim_direct_enabled() {
+                        claim_direct(p)
+                    } else {
+                        start(p, REQUESTED);
+                        claim(p)
+                    };
+                    if claimed {
+                        let started = Instant::now();
+                        let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+                        make_here(p);
+                        crate::host::note_hitch_us(
+                            crate::host::HITCH_PSO_WAIT,
+                            started.elapsed().as_micros() as u64,
+                        );
+                        drop(permit);
+                    } else {
+                        // A worker claimed `p` concurrently: release the permit
+                        // without charging the frame or blocking on DONE.
+                        permit.cancel();
+                    }
+                } else {
+                    start(p, REQUESTED);
+                }
+            }
+        }
+        WaitKind::None => {
+            start(p, REQUESTED);
+            if !waits_for_all() {
+                wait(p, frame);
+                if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                    wait_lasting(p, frame);
+                }
             }
         }
     }
@@ -1221,12 +1376,12 @@ fn claim(p: &Pending) -> bool {
 /// and the last one made says the queue ran out as a worker would (in one run
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
-fn make_here(p: &Pending) {
+fn make_here(p: &Arc<Pending>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    p.make();
+    let refill_counted = p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(refill_counted);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -1563,9 +1718,16 @@ pub fn wait_until_all_made() {
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// One left the queue made.
-fn finished() {
+fn finished(refill_counted: bool) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+    if refill_counted {
+        REFILL_FINISHED.fetch_add(1, Ordering::Relaxed);
+    }
+    let prev_waiting = WAITING.fetch_sub(1, Ordering::Relaxed);
+    if refill_counted {
+        REFILL_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+    if prev_waiting == 1 {
         say_drained();
     }
 }
@@ -1594,14 +1756,21 @@ fn progress() {
     let startup_only = banner == "startup";
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
-        let mut batch_from = FINISHED.load(Ordering::Relaxed);
+        let mut batch_from = FINISHED
+            .load(Ordering::Relaxed)
+            .saturating_sub(REFILL_FINISHED.load(Ordering::Relaxed));
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
-            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
-            let of = made + waiting;
+            let refill_in_flight = REFILL_IN_FLIGHT.load(Ordering::Relaxed);
+            let visible_waiting = waiting.saturating_sub(refill_in_flight);
+            let visible_finished = FINISHED
+                .load(Ordering::Relaxed)
+                .saturating_sub(REFILL_FINISHED.load(Ordering::Relaxed));
+            let made = visible_finished.saturating_sub(batch_from);
+            let of = made + visible_waiting;
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
@@ -1609,6 +1778,7 @@ fn progress() {
                     HOLD.store(false, Ordering::Relaxed);
                     AVAILABLE.notify_all();
                     sync_driver_compiler_priority(false);
+                    start_refill_thread();
                     tracing::info!(
                         made,
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -1616,20 +1786,20 @@ fn progress() {
                         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
                         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
-                        preload_card_stopped = PRELOAD.card_stopped.load(Ordering::Relaxed),
+                        preload_card_stopped = retention::card_ceiling_hit(),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     super::shed_dxil();
                 }
-                if !HOLD.load(Ordering::Relaxed) {
-                    batch_from = FINISHED.load(Ordering::Relaxed);
-                    if shown.take().is_some() {
-                        crate::overlay::hide_top();
-                    }
-                    continue;
-                }
             } else {
                 empty_since = None;
+            }
+            if !HOLD.load(Ordering::Relaxed) && visible_waiting == 0 {
+                batch_from = visible_finished;
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+                continue;
             }
             let visible = !hide_banner && (hold || (!startup_only && of >= SHOWN_FROM));
             if visible && shown != Some((made, of)) {
@@ -1644,6 +1814,97 @@ fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         HOLD.store(false, Ordering::Relaxed);
         AVAILABLE.notify_all();
+    }
+}
+
+fn start_refill_thread() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if !retention::refill_enabled() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("larp-preload-refill".into())
+            .spawn(|| {
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // SAFETY: adjusting the priority of the current thread.
+                    unsafe {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                }
+                loop {
+                    std::thread::sleep(retention::REFILL_INTERVAL);
+                    refill_pass();
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "pipelines: failed to start background preload refill thread");
+        }
+    });
+}
+
+fn start_refill(p: &Arc<Pending>) {
+    if super::skipped_shader(&p.shaders).is_some() || p.shaders.is_empty() {
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.made.get().is_some()
+        || p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+    {
+        return;
+    }
+    if p.preload_state
+        .fetch_or(PRELOAD_REFILLING | PRELOAD_REFILL_COUNTED, Ordering::AcqRel)
+        & PRELOAD_REFILL_COUNTED
+        == 0
+    {
+        REFILL_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+    }
+    p.queue_state.store(QUEUED, Ordering::Relaxed);
+    match p.preload_tier() {
+        TIER_DRAWN => queue.preload_drawn.push_back(p.clone()),
+        TIER_NO_DEPTH_SHADOW => queue.preload_shadows.push_back(p.clone()),
+        TIER_NO_DEPTH_OTHER => queue.preload_other.push_back(p.clone()),
+        _ => queue.queued.push_back(p.clone()),
+    }
+    WAITING.fetch_add(1, Ordering::Relaxed);
+    AVAILABLE.notify_all();
+}
+
+fn refill_pass() {
+    if DEFERRED_COUNT.load(Ordering::Acquire) == 0
+        || HOLD.load(Ordering::Relaxed)
+        || AT_PHASES.load(Ordering::Relaxed)
+        || WAITING.load(Ordering::Relaxed) > 0
+        || !workers()
+    {
+        return;
+    }
+    let card = retention::live_card_sample();
+    let headroom = avail_memory_headroom();
+    let drawn = prior_draws().len();
+    let mode = preload_no_depth_mode();
+    let extra_req_any = extra_retention_requested(false);
+    let allowed = [TIER_NONE, TIER_DRAWN, TIER_NO_DEPTH_SHADOW, TIER_NO_DEPTH_OTHER].map(|tier| {
+        refill_ram_allowed(mode, tier, extra_req_any, headroom)
+            && retention::allows_refill_snapshot(tier, drawn, card, headroom)
+    });
+    if !allowed.iter().any(|&ok| ok) {
+        return;
+    }
+    let candidates: Vec<Arc<Pending>> = {
+        let mut pool = DEFERRED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let picked = select_refill_candidates(&mut pool, allowed, retention::REFILL_BATCH);
+        DEFERRED_COUNT.store(pool.len(), Ordering::Release);
+        picked
+    };
+    for p in &candidates {
+        start_refill(p);
     }
 }
 
@@ -1669,7 +1930,7 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -1863,7 +2124,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            let _ = p.make();
         }
         return;
     }
@@ -2457,12 +2718,12 @@ fn workers() -> bool {
                         };
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
+                        let refill_counted = p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        finished(refill_counted);
                     }
                 });
             if let Err(e) = spawned {
@@ -2536,7 +2797,7 @@ mod tests {
 
         // A second producer passed queue()'s fast check before the worker released the pipeline.
         assert!(!p.warmed.load(Ordering::Relaxed));
-        assert!(p.release_if_unasked());
+        assert!(p.release_if_unasked(false));
         assert_eq!(queue.push(&p, QUEUED), None);
         assert!(queue.pop(0).is_none());
 
@@ -2668,10 +2929,10 @@ mod tests {
         for _ in 0..64 {
             for (i, tier) in [TIER_DRAWN, TIER_NO_DEPTH_SHADOW].into_iter().enumerate() {
                 let floor = preload_floor_for(PreloadNoDepthMode::Auto, tier).unwrap();
-                assert!(checks.allows(tier, floor, || {
+                assert!(checks.ram_allows(tier, floor, || {
                     samples[i] += 1;
                     None
-                }, || None));
+                }));
             }
         }
         assert_eq!(samples, [2, 2]);
@@ -2682,7 +2943,7 @@ mod tests {
         let checks = PreloadChecks::new();
         let allow = |tier, free| {
             let floor = preload_floor_for(PreloadNoDepthMode::All, tier).unwrap();
-            checks.allows(tier, floor, || Some((free, free)), || None)
+            checks.ram_allows(tier, floor, || Some((free, free)))
         };
         assert!(allow(TIER_DRAWN, 3 << 30));
         assert!(!allow(TIER_NO_DEPTH_SHADOW, 3 << 30));
@@ -2691,24 +2952,21 @@ mod tests {
     }
 
     #[test]
-    fn preload_card_stop_applies_to_both_groups() {
-        let checks = PreloadChecks::new();
-        assert!(!checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None, || Some((100, 61))));
-        assert!(!checks.allows(TIER_NO_DEPTH_SHADOW, PRELOAD_UNSEEN_FLOOR_BYTES, || None, || None));
-    }
-
-    #[test]
-    fn preloads_stop_at_six_tenths_of_the_card_budget() {
-        // An 8 GB card's budget, as the system gives it.
+    fn retention_keep_mode_uses_six_tenths_card_ceiling_for_all_tiers() {
         let budget = 71 * GIB / 10;
-        let ceiling = budget / 10 * PRELOAD_CARD_TENTHS;
-        assert!(card_allows_preload(Some((budget, 2 * GIB))));
-        assert!(card_allows_preload(Some((budget, ceiling))));
-        assert!(!card_allows_preload(Some((budget, ceiling + 1))));
-        assert!(!card_allows_preload(Some((budget, budget))));
-        // The world's copies keep a fifth of the budget under their own cap.
-        assert_eq!(budget / 10 * 8 - ceiling, budget / 10 * 2);
-        assert!(card_allows_preload(None), "no figures: the RAM floors alone decide");
+        let card = |used| retention::CardSample {
+            budget,
+            used,
+            copy_cap: budget / 10 * 8,
+            tight: true,
+        };
+        let ceiling = retention::tier_ceiling(TIER_DRAWN, retention::Mode::Keep, card(0), Some(1024 << 20));
+        assert_eq!(ceiling, budget / 10 * 6);
+        assert!(retention::allows_keep(TIER_DRAWN, retention::Mode::Keep, 0, Some(card(2 * GIB)), || None, Some(1024 << 20), true));
+        assert!(retention::allows_keep(TIER_DRAWN, retention::Mode::Keep, 0, Some(card(ceiling)), || None, Some(1024 << 20), true));
+        assert!(!retention::allows_keep(TIER_DRAWN, retention::Mode::Keep, 0, Some(card(ceiling + 1)), || None, Some(1024 << 20), true));
+        assert!(!retention::allows_keep(TIER_NO_DEPTH_SHADOW, retention::Mode::Keep, 0, Some(card(ceiling + 1)), || None, Some(1024 << 20), true));
+        assert!(retention::allows_keep(TIER_DRAWN, retention::Mode::Keep, 0, None, || None, Some(1024 << 20), true));
     }
 
     #[test]
@@ -2723,8 +2981,11 @@ mod tests {
         assert!(!parse_claim_direct(Some(" OFF ")));
     }
 
+    static COUNTER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn claim_direct_transitions_and_balances_waiting() {
+        let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let p = Pending::new(Vec::new(), None);
         let before = WAITING.load(Ordering::Relaxed);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
@@ -2745,5 +3006,86 @@ mod tests {
         assert_eq!(WAITING.load(Ordering::Relaxed), before + 1);
         WAITING.fetch_sub(1, Ordering::Relaxed);
         assert_eq!(WAITING.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn finished_keeps_refill_and_global_counters_balanced() {
+        let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let w0 = WAITING.load(Ordering::Relaxed);
+        let f0 = FINISHED.load(Ordering::Relaxed);
+        let ri0 = REFILL_IN_FLIGHT.load(Ordering::Relaxed);
+        let rf0 = REFILL_FINISHED.load(Ordering::Relaxed);
+
+        WAITING.fetch_add(2, Ordering::Relaxed);
+        REFILL_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        finished(true);
+        assert_eq!(WAITING.load(Ordering::Relaxed) - REFILL_IN_FLIGHT.load(Ordering::Relaxed), w0 - ri0 + 1);
+        assert_eq!(FINISHED.load(Ordering::Relaxed) - REFILL_FINISHED.load(Ordering::Relaxed), f0 - rf0);
+
+        finished(false);
+        assert_eq!(WAITING.load(Ordering::Relaxed), w0);
+        assert_eq!(REFILL_IN_FLIGHT.load(Ordering::Relaxed), ri0);
+        assert_eq!(FINISHED.load(Ordering::Relaxed), f0 + 2);
+        assert_eq!(REFILL_FINISHED.load(Ordering::Relaxed), rf0 + 1);
+    }
+
+    #[test]
+    fn refill_ram_recovery_ignores_startup_latches_and_gates_extra_tier() {
+        let low = Some((2 * GIB, 2 * GIB));
+        let high = Some((8 * GIB, 8 * GIB));
+        // Startup dip followed by RAM recovery must still allow refill.
+        assert!(!refill_ram_allowed(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW, false, low));
+        assert!(refill_ram_allowed(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW, false, high));
+        // Tiers outside preload_floor_for require extra_requested == true.
+        assert!(!refill_ram_allowed(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_OTHER, false, high));
+        assert!(!refill_ram_allowed(PreloadNoDepthMode::Auto, TIER_NONE, false, high));
+        assert!(refill_ram_allowed(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_OTHER, true, high));
+        assert!(!refill_ram_allowed(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_OTHER, true, low));
+    }
+
+    #[test]
+    fn select_refill_candidates_orders_by_tier_prunes_done_and_caps_batch() {
+        let mk = |tier: u8| {
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            p.preload_tier.store(tier, Ordering::Relaxed);
+            p
+        };
+        let done = mk(TIER_DRAWN);
+        let _ = done.made.set(None);
+        let asked = mk(TIER_DRAWN);
+        asked.asked.store(5, Ordering::Relaxed);
+        let queued = mk(TIER_DRAWN);
+        queued.queue_state.store(QUEUED, Ordering::Relaxed);
+        let other = mk(TIER_NO_DEPTH_OTHER);
+        let shadow = mk(TIER_NO_DEPTH_SHADOW);
+        let drawn = mk(TIER_DRAWN);
+
+        let mut pool = vec![done, asked, queued.clone(), other, shadow.clone(), drawn.clone()];
+        let picked = select_refill_candidates(&mut pool, [false, true, true, false], 2);
+        assert_eq!(picked.len(), 2);
+        assert!(Arc::ptr_eq(&picked[0], &drawn));
+        assert!(Arc::ptr_eq(&picked[1], &shadow));
+        // Completed and draw-asked entries were pruned; queued/other/shadow/drawn remain.
+        assert_eq!(pool.len(), 4);
+        assert!(pool.iter().any(|p| Arc::ptr_eq(p, &queued)));
+    }
+
+    #[test]
+    fn make_plan_skips_warm_builds_when_deferred_and_keeps_when_allowed() {
+        assert_eq!(make_plan(false, true, true, false, true), (true, false, false));
+        assert_eq!(make_plan(false, true, false, false, true), (false, true, true));
+        assert_eq!(make_plan(false, true, false, false, false), (false, false, true));
+        assert_eq!(make_plan(false, true, false, true, true), (false, false, false));
+        assert_eq!(make_plan(false, false, false, false, true), (false, false, true));
+        assert_eq!(make_plan(true, false, false, false, true), (false, false, false));
+    }
+
+    #[test]
+    fn ready_wait_kind_routes_deferred_geometry_to_budgeted_path() {
+        assert_eq!(ready_wait_kind(false, true, false, true, false, true), WaitKind::DeferredBudgeted);
+        assert_eq!(ready_wait_kind(false, true, false, true, false, false), WaitKind::None);
+        assert_eq!(ready_wait_kind(false, true, false, false, false, true), WaitKind::Sync);
+        assert_eq!(ready_wait_kind(true, false, false, true, false, true), WaitKind::Sync);
+        assert_eq!(ready_wait_kind(false, true, true, true, false, true), WaitKind::None);
     }
 }
