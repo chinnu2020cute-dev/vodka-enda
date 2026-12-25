@@ -563,6 +563,61 @@ const HUNG_NOTICE: &str = "GPU failure (0x887A0005). DXGI_ERROR_DEVICE_HUNG (0x8
 const RESET_NOTICE: &str = "GPU failure (0x887A0005). DXGI_ERROR_DEVICE_RESET (0x887A0007).";
 
 #[test]
+fn device_removal_accepts_only_the_adjacent_windows_continuation() {
+    let code = Some(0x887A_0005_u32 as i32);
+    let first = "larp: host GPU failure: device removed while checking relay fences; \
+        device removed: The application does not have the required access privileges.";
+    let second = "Writing to a shared resource with read-only access. (0x887A002B); no debug layer messages";
+    let expected = "GPU failure (0x887A0005). DXGI_ERROR_ACCESS_DENIED (0x887A002B).";
+    let message = |d: Diagnostics| diagnose_run(Kind::Play, code, None, &d.fault.join("\n"));
+    let generic = message(Diagnostics::default());
+    assert_eq!(message(diagnostics(&[first, second])), expected);
+    let bare = second.split_once("; ").unwrap().0;
+    assert_eq!(message(diagnostics(&[first, bare])), expected);
+    let debug = format!("{first}; debug layer: unrelated");
+    assert_eq!(message(diagnostics(&[&debug, second])), generic);
+    let record = format!("unix time 19, process 42\r\n{first}\r\n{second}\r\n  title said: noise\r\n");
+    let tail = latest_crash_record(&record, 42, 17).unwrap();
+    assert_eq!(diagnose_run(Kind::Play, code, None, &tail), expected);
+    assert!(latest_crash_record(&record, 43, 17).is_none());
+    assert!(latest_crash_record(&record, 42, 20).is_none());
+    for bad in [
+        format!("  title said: {second}"),
+        format!("debug layer: {second}"),
+        format!("larp: host GPU failure: {second}"),
+        format!("noise\n{second}"),
+        format!("unhandled exception 0xc0000005 at other.dll+0x1\n{second}"),
+        format!("\n{second}"),
+        second.replace("002B", "002B0"),
+        second.replace("887A002B", "80070005"),
+        second.replace("; no debug", "; extra; no debug"),
+    ] {
+        assert_eq!(message(diagnostics(&[GPU_HUNG, first, &bad])), generic, "{bad}");
+        assert_eq!(removal_reason(&format!("{first}\n{bad}")), None, "{bad}");
+    }
+    let mut d = diagnostics(&[first]);
+    let stdout = Line { source: "stdout", text: second.into() };
+    d.observe(Kind::Play, &stdout, &second.to_ascii_lowercase());
+    assert_eq!(message(d), generic);
+    assert_eq!(message(diagnostics(&[first, second, BREAK])), generic);
+    assert_eq!(message(diagnostics(&[first, second, GPU_HUNG])), HUNG_NOTICE);
+    for (hex, name) in [
+        ("0001", "DXGI_ERROR_INVALID_CALL"),
+        ("0006", "DXGI_ERROR_DEVICE_HUNG"),
+        ("0007", "DXGI_ERROR_DEVICE_RESET"),
+        ("0020", "DXGI_ERROR_DRIVER_INTERNAL_ERROR"),
+        ("002B", "DXGI_ERROR_ACCESS_DENIED"),
+        ("0042", "HRESULT"),
+    ] {
+        let line = GPU_HUNG.replace("Fehler (0x887A0006)", &format!("Erreur (0x887a{hex})"));
+        let expected = format!("GPU failure (0x887A0005). {name} (0x887A{hex}).");
+        assert_eq!(message(diagnostics(&[&line])), expected);
+        let next = format!("Accès refusé. (0x887A{hex}); debug layer: autre erreur (0x887A0007)");
+        assert_eq!(message(diagnostics(&[first, &next])), expected);
+    }
+}
+
+#[test]
 fn play_removal_preserves_only_the_terminal_device_reason() {
     let code = Some(0x887A_0005_u32 as i32);
     let diagnose = |d: Diagnostics| diagnose_run(Kind::Play, code, None, &d.fault.join("\n"));
@@ -851,6 +906,50 @@ fn shader_prepare_crashes_get_their_own_advice() {
 }
 
 #[test]
+fn unwind_abort_preserves_the_original_panic_site() {
+    let first =
+        r"thread '<unnamed>' (117) panicked at /rustc/hash/library/core\src\num\f32.rs:1665:9:";
+    let wrapper =
+        r"thread '<unnamed>' (117) panicked at /rustc/hash/library/core\src\panicking.rs:225:5:";
+    let abort = "panic in a function that cannot unwind";
+    let d = diagnostics(&[
+        first,
+        "min > max",
+        "note: run with RUST_BACKTRACE=1",
+        "",
+        wrapper,
+        abort,
+    ]);
+    assert!(d.panic.as_deref().unwrap().ends_with("f32.rs:1665:9:"));
+    let message = diagnose_run(Kind::Play, FAST_FAIL, d.panic.as_deref(), "");
+    assert!(message.contains("f32.rs:1665:9:"), "{message}");
+}
+
+#[test]
+fn unrelated_or_incomplete_panics_keep_the_latest_header() {
+    let first = "thread 'worker' (11) panicked at earlier.rs:2:";
+    let wrapper =
+        "thread 'worker' (11) panicked at /rustc/hash/library/core/src/panicking.rs:225:5:";
+    let abort = "panic in a function that cannot unwind";
+    for lines in [
+        vec![wrapper, abort],
+        vec![first, wrapper],
+        vec![first, wrapper, "different panic", abort],
+        vec![first, "1", "2", "3", "4", wrapper, abort],
+        vec![
+            "thread 'worker' (12) panicked at other.rs:3:",
+            wrapper,
+            abort,
+        ],
+    ] {
+        let d = diagnostics(&lines);
+        assert!(d.panic.as_deref().unwrap().ends_with("panicking.rs:225:5:"));
+    }
+    let d = diagnostics(&[first, "thread 'worker' (11) panicked at later.rs:4:", abort]);
+    assert_eq!(d.panic.as_deref(), Some("panicked at later.rs:4:"));
+}
+
+#[test]
 fn panics_are_not_reported_as_vram_problems() {
     let text = diagnose_panic(
         Kind::Shaders,
@@ -860,4 +959,86 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(text.contains("internal VODKA error (0x00000065)"));
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
+}
+
+// #5072, #4901: the title's crash reporter stops at +0x22106e0 on its own
+// thread, about a second after the fault it reports.
+const GAME_AV: &str = "larp: unhandled exception 0xc0000005 at VCRUNTIME140.dll+0x1cc66 (read 0xf8: nothing mapped there)";
+const REPORTER: &str =
+    "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0";
+
+#[test]
+fn crash_reporter_breakpoint_matches_only_its_own_site() {
+    assert!(crash_reporter_breakpoint(REPORTER));
+    assert!(crash_reporter_breakpoint(
+        REPORTER.trim_start_matches("larp: ")
+    ));
+    assert!(crash_reporter_breakpoint(&format!("  {REPORTER}\r")));
+    for other in [
+        BREAK.to_owned(),
+        GAME_AV.to_owned(),
+        REPORTER.replace("unhandled", "first-chance"),
+        REPORTER.replace("0x80000003", "0xc0000005"),
+        REPORTER.replace("b99f876b74d4a77f", "b99f876b74d4a77"),
+        REPORTER.replace("larp-image-", "other-"),
+        format!("{REPORTER}0"),
+        format!("  title said: {REPORTER}"),
+    ] {
+        assert!(!crash_reporter_breakpoint(&other), "{other}");
+    }
+}
+
+#[test]
+fn crash_reporter_breakpoint_keeps_the_fault_it_follows() {
+    let first_chance = |header: &str| header.replace("unhandled", "first-chance");
+    let d = diagnostics(&[
+        &first_chance(GAME_AV),
+        GAME_AV,
+        "  rax 0x133217878",
+        "  #0  VCRUNTIME140.dll+0x1cc66",
+        "  #1  larp-image-b99f876b74d4a77f.dll+0x3de4e50",
+        &first_chance(REPORTER),
+        REPORTER,
+        "  #0  larp-image-b99f876b74d4a77f.dll+0x22106e0",
+        "  #1  larp-image-b99f876b74d4a77f.dll+0x2219650",
+    ]);
+    let stderr = d.fault.join("\n");
+    assert_eq!(stderr, GAME_AV.trim_start_matches("larp: "));
+    // crashes.log holds one record per exception, the breakpoint's last.
+    let log = format!(
+        "unix time 18, process 42\n{GAME_AV}\n  #0  VCRUNTIME140.dll+0x1cc66\n\
+         unix time 19, process 42\n{REPORTER}\n  #0  larp-image-b99f876b74d4a77f.dll+0x22106e0\n"
+    );
+    let record = latest_crash_record(&log, 42, 17).unwrap();
+    assert!(record.starts_with(GAME_AV), "{record}");
+    for tail in [stderr.as_str(), record] {
+        let message = diagnose_run(Kind::Play, BREAK_EXIT, None, tail);
+        assert!(
+            message.starts_with("Crash (0xC0000005 access violation)"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn crash_reporter_breakpoint_alone_is_still_reported() {
+    let generic = "Game Assertion / Breakpoint (0x80000003)";
+    // Nothing before it, in this child's stderr or its crash records.
+    let stderr = diagnostics(&[REPORTER]).fault.join("\n");
+    assert!(crash_reporter_breakpoint(&stderr));
+    let alone = format!("unix time 19, process 42\n{REPORTER}\n");
+    let earlier_launch = format!("unix time 16, process 42\n{GAME_AV}\n{alone}");
+    let other_child = format!("unix time 18, process 142\n{GAME_AV}\n{alone}");
+    let panic = format!("unix time 18, process 42\nlarp: panic on thread \"main\": x\n{alone}");
+    let twice = format!("unix time 18, process 42\n{REPORTER}\n{alone}");
+    for log in [&alone, &earlier_launch, &other_child, &panic, &twice] {
+        let record = latest_crash_record(log, 42, 17).unwrap();
+        assert_eq!(record, REPORTER, "{log}");
+    }
+    for tail in [stderr.as_str(), REPORTER] {
+        assert!(diagnose_run(Kind::Play, BREAK_EXIT, None, tail).starts_with(generic));
+    }
+    // Any other breakpoint still replaces an earlier fault, as before.
+    let other = diagnostics(&[GAME_AV, BREAK]).fault.join("\n");
+    assert_eq!(other, BREAK.trim_start_matches("larp: "));
 }

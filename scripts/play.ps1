@@ -3,7 +3,7 @@
 Starts the game with vodka-rdna on an AMD Radeon card.
 .DESCRIPTION
 Run it from the folder vodka.exe is in (the extracted release). On every start it checks for
-the latest replacement shaders from OG VODKA's latest release (skuza-oss/vodka), and on first
+the latest replacement shaders from OG VODKA's latest release (skuza-oss/vodka on git.gtahub.st), and on first
 start it downloads Microsoft's Direct3D 12 runtime and AMD FidelityFX with get-runtimes.ps1.
 Then it starts the game.
 .PARAMETER Game
@@ -47,7 +47,7 @@ if (Test-Path -LiteralPath $Game -PathType Container) {
 if (-not (Test-Path -LiteralPath $Game -PathType Leaf)) { throw "No game at '$Game'. Give the folder that holds MicrosoftGame.config and the executable it names." }
 Set-Content -LiteralPath $note -Value $Game -Encoding utf8
 
-# Always pull the latest replacement shaders from OG VODKA (skuza-oss/vodka), falling back
+# Always pull the latest replacement shaders from OG VODKA (skuza-oss/vodka on git.gtahub.st), falling back
 # to existing local shaders if offline.
 try {
     & (Join-Path $here 'scripts\get-runtimes.ps1') -Destination $here -Components Shaders

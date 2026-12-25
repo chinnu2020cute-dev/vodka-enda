@@ -40,8 +40,10 @@
 //! ([`without_translation`]).
 //!
 //! The program can bring some replacements itself ([`built_in`]): on a Radeon
-//! they are used in place of the folder's of the same name, unless
-//! `LARP_GUARDED_SHADERS=0`.
+//! they are used in place of the folder's of the same name.
+//! `LARP_GUARDED_SHADERS=0` disables the 13 guarded replacements,
+//! `LARP_RDNA_OPT=0` disables the 11 RDNA-optimized replacements, and
+//! `LARP_SMH_OPT=0` disables the 4 strand-simulation replacements.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -208,21 +210,176 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// `CS_GenerateMaterialMasks`, the one program raw reflections change (`crate::rr::raw`) that
+/// VODKA's pack replaces too.
+const RAW_MATERIAL: ReplacementKey = (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute");
+
 // iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
 // RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
 // null slot and shared constant-buffer view from view_heap_layout.hlsli.
 const FACE_RIG: ReplacementKey = (ReplacementHash(0x0aa7_9340_9479_4dbf), "compute");
+
+const STRAND_SIM_KEYS: [ReplacementKey; 4] = [
+    (ReplacementHash(0x4115_dd63_f99a_09d7), "compute"),
+    (ReplacementHash(0x1ea7_e2db_f731_c8dc), "compute"),
+    (ReplacementHash(0x4a05_640e_c167_18ad), "compute"),
+    (ReplacementHash(0x889d_32cc_4e66_8148), "compute"),
+];
+
+const RDNA_OPT_KEYS: [ReplacementKey; 11] = [
+    (ReplacementHash(0x2dc3_64df_5d32_78b8), "compute"),
+    (ReplacementHash(0x34fb_51b8_a031_2e82), "compute"),
+    (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute"),
+    (ReplacementHash(0x940c_2635_dc13_12f4), "compute"),
+    (ReplacementHash(0x456f_02b5_2910_aabc), "pixel"),
+    (ReplacementHash(0x2d0c_ace6_5bc0_5bb2), "pixel"),
+    (ReplacementHash(0xe732_a8b4_bea4_c0dd), "vertex"),
+    (ReplacementHash(0x25eb_c920_75b6_2822), "vertex"),
+    (ReplacementHash(0x1d7b_3021_7b39_5cd8), "vertex"),
+    (ReplacementHash(0x23f7_0fe3_8637_57dc), "vertex"),
+    (ReplacementHash(0x72c7_39b6_1097_456d), "vertex"),
+];
+
+/// Subset of built-in replacements compiled with `[WaveSize(32)]` and thus
+/// requiring a host device whose `WaveLaneCountMin <= 32`.
+const WAVE32_OPT_KEYS: [ReplacementKey; 6] = [
+    (ReplacementHash(0x1ea7_e2db_f731_c8dc), "compute"),
+    (ReplacementHash(0x889d_32cc_4e66_8148), "compute"),
+    (ReplacementHash(0x2dc3_64df_5d32_78b8), "compute"),
+    (ReplacementHash(0x34fb_51b8_a031_2e82), "compute"),
+    (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute"),
+    (ReplacementHash(0x940c_2635_dc13_12f4), "compute"),
+];
+
+fn is_opt_built_in(key: ReplacementKey) -> bool {
+    STRAND_SIM_KEYS.contains(&key) || RDNA_OPT_KEYS.contains(&key)
+}
+
+fn guarded_enabled() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("LARP_GUARDED_SHADERS").map_or(true, |v| v.trim() != "0"))
+}
+
+fn rdna_opt_enabled_from(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn rdna_opt_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| rdna_opt_enabled_from(std::env::var("LARP_RDNA_OPT").ok().as_deref()))
+}
+
+fn rdna_opt_supported(
+    amd: bool,
+    enabled: bool,
+    min_wave: u32,
+    max_wave: u32,
+    needs_wave32: bool,
+    null: u32,
+    heap_view: u32,
+) -> bool {
+    amd && enabled
+        && (!needs_wave32 || (min_wave > 0 && min_wave <= 32 && max_wave >= 32))
+        && null == 999_999
+        && heap_view == 606_783
+}
+
+fn strand_sim_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_SMH_OPT")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn strand_sim_supported(
+    amd: bool,
+    enabled: bool,
+    min_wave: u32,
+    max_wave: u32,
+    needs_wave32: bool,
+    null: u32,
+    heap_view: u32,
+) -> bool {
+    let wave_ok = if needs_wave32 {
+        min_wave > 0 && min_wave <= 32 && max_wave >= 32
+    } else {
+        max_wave >= 64
+    };
+    amd && enabled && wave_ok && null == 999_999 && heap_view == 606_783
+}
+
+fn dispatch_x_divisor_for(key: ReplacementKey, active: bool, is_built_in: bool) -> u32 {
+    if !active || !is_built_in {
+        return 1;
+    }
+    match (key.0.0, key.1) {
+        (0x1ea7_e2db_f731_c8dc, "compute") => 32,
+        (0x889d_32cc_4e66_8148, "compute") => 4,
+        _ => 1,
+    }
+}
+
+/// Thread-group X divisor for a replaced compute pipeline (1 when unscaled).
+pub(crate) fn dispatch_x_divisor(hash: &str, stage: &str) -> u32 {
+    let Some(stage) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else {
+        return 1;
+    };
+    let Some(hash) = ReplacementHash::parse(hash) else {
+        return 1;
+    };
+    let key = (hash, stage);
+    dispatch_x_divisor_for(
+        key,
+        active_key(key) && built_in_supported(key),
+        own_entry(built_in_used(), &key, guarded_enabled()).is_some(),
+    )
+}
 
 fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u32) -> bool {
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
 fn active_key(key: ReplacementKey) -> bool {
+    // Raw reflections translate this program differently: a replacement would undo that.
+    if key == RAW_MATERIAL {
+        return !larp_shader::emit::rr_raw_on();
+    }
     if key == FACE_RIG {
         return face_rig_supported(
             larp_shader::emit::host_is_amd(),
             crate::host::on_wine(),
             larp_shader::emit::host_max_wave(),
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::heap_view_slot(),
+        );
+    }
+    true
+}
+
+/// Whether the program's own replacement for `key` can be used here: the optimized ones
+/// have a switch and a card of their own. The folder's file of the same name does not go
+/// by this: it is used where the program's own is not.
+fn built_in_supported(key: ReplacementKey) -> bool {
+    if STRAND_SIM_KEYS.contains(&key) {
+        return strand_sim_supported(
+            larp_shader::emit::host_is_amd(),
+            strand_sim_enabled(),
+            crate::host::host_min_wave(),
+            larp_shader::emit::host_max_wave(),
+            WAVE32_OPT_KEYS.contains(&key),
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::heap_view_slot(),
+        );
+    }
+    if RDNA_OPT_KEYS.contains(&key) {
+        return rdna_opt_supported(
+            larp_shader::emit::host_is_amd(),
+            rdna_opt_enabled(),
+            crate::host::host_min_wave(),
+            larp_shader::emit::host_max_wave(),
+            WAVE32_OPT_KEYS.contains(&key),
             larp_shader::emit::view_heap_limit(),
             larp_shader::emit::heap_view_slot(),
         );
@@ -237,7 +394,14 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     if !active_key(key) {
         return None;
     }
-    preferred(built_in_used(), files(), &key)
+    preferred_with(built_in_used().filter(|_| built_in_supported(key)), files(), &key, guarded_enabled())
+}
+
+fn parse_built_in_views(declared: &str) -> Result<(Vec<View>, bool), String> {
+    if declared.trim().is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    parse_views(declared)
 }
 
 /// Takes the replacements the program brings itself: `<hash>.<stage>`, the
@@ -250,7 +414,7 @@ pub fn built_in(brought: &[(&str, &[u8], &str)]) -> usize {
             for (name, bytes, declared) in brought {
                 let name = format!("{name}.dxil");
                 let loaded = load_bytes(&name, Path::new("(built in)").join(&name), bytes.to_vec()).and_then(|(key, mut file)| {
-                    (file.views, file.heap) = parse_views(declared)?;
+                    (file.views, file.heap) = parse_built_in_views(declared)?;
                     Ok((key, file))
                 });
                 match loaded {
@@ -265,22 +429,42 @@ pub fn built_in(brought: &[(&str, &[u8], &str)]) -> usize {
         .len()
 }
 
-/// The program's own replacements where they are used: on a Radeon, unless
-/// `LARP_GUARDED_SHADERS` is `0`. Read at each call, after the host device
-/// says its vendor.
+/// The program's own replacements on a Radeon. Individual opt-out switches
+/// (`LARP_GUARDED_SHADERS=0`, `LARP_SMH_OPT=0`, `LARP_RDNA_OPT=0`) gate their
+/// own groups independently so disabling guarded shaders does not silently turn
+/// off `STRAND_SIM` or `RDNA_OPT`.
 fn built_in_used() -> Option<&'static HashMap<ReplacementKey, File>> {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| std::env::var("LARP_GUARDED_SHADERS").map_or(true, |v| v.trim() != "0"));
-    BUILT_IN.get().filter(|_| asked && larp_shader::emit::host_is_amd())
+    BUILT_IN.get().filter(|_| larp_shader::emit::host_is_amd())
+}
+
+fn own_entry<'a>(
+    own: Option<&'a HashMap<ReplacementKey, File>>,
+    key: &ReplacementKey,
+    guarded_on: bool,
+) -> Option<&'a File> {
+    if !guarded_on && !is_opt_built_in(*key) {
+        return None;
+    }
+    own.and_then(|own| own.get(key))
+}
+
+fn preferred_with<'a>(
+    own: Option<&'a HashMap<ReplacementKey, File>>,
+    folder: &'a HashMap<ReplacementKey, File>,
+    key: &ReplacementKey,
+    guarded_on: bool,
+) -> Option<&'a File> {
+    own_entry(own, key, guarded_on).or_else(|| folder.get(key))
 }
 
 /// The file for `key`: the program's own, else the folder's.
+#[cfg(test)]
 fn preferred<'a>(
     own: Option<&'a HashMap<ReplacementKey, File>>,
     folder: &'a HashMap<ReplacementKey, File>,
     key: &ReplacementKey,
 ) -> Option<&'a File> {
-    own.and_then(|own| own.get(key)).or_else(|| folder.get(key))
+    preferred_with(own, folder, key, true)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -295,16 +479,40 @@ fn files() -> &'static HashMap<ReplacementKey, File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+#[cfg(test)]
 fn identity_of(own: Option<&HashMap<ReplacementKey, File>>, files: &HashMap<ReplacementKey, File>) -> [u8; 32] {
+    identity_of_with(own, files, true)
+}
+
+fn identity_of_with(
+    own: Option<&HashMap<ReplacementKey, File>>,
+    files: &HashMap<ReplacementKey, File>,
+    guarded_on: bool,
+) -> [u8; 32] {
+    identity_of_with_supported(own, files, guarded_on, built_in_supported)
+}
+
+fn identity_of_with_supported(
+    own: Option<&HashMap<ReplacementKey, File>>,
+    files: &HashMap<ReplacementKey, File>,
+    guarded_on: bool,
+    supported: impl Fn(ReplacementKey) -> bool,
+) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     // A replacement for another adapter must not change even the file count.
-    let mut keys: Vec<&ReplacementKey> =
-        files.keys().chain(own.into_iter().flat_map(|own| own.keys())).filter(|k| active_key(**k)).collect();
+    let mut keys: Vec<&ReplacementKey> = files
+        .keys()
+        .chain(
+            own.into_iter()
+                .flat_map(|own| own.keys().filter(|k| (guarded_on || is_opt_built_in(**k)) && supported(**k))),
+        )
+        .filter(|k| active_key(**k))
+        .collect();
     keys.sort_unstable_by_key(|k| (k.0.0, k.1));
     keys.dedup();
     hash.update(&(keys.len() as u64).to_le_bytes());
     for key in keys {
-        let file = preferred(own, files, key).expect("a key of one of them");
+        let file = preferred_with(own.filter(|_| supported(*key)), files, key, guarded_on).expect("a key of one of them");
         hash.update(&key.0.0.to_le_bytes());
         hash.update(&(key.1.len() as u64).to_le_bytes());
         hash.update(key.1.as_bytes());
@@ -349,7 +557,7 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(b"no shader replacements");
             return *hash.finalize().as_bytes();
         };
-        identity_of(built_in_used(), files)
+        identity_of_with(built_in_used(), files, guarded_enabled())
     })
 }
 
@@ -1049,9 +1257,55 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{FACE_RIG, File, ReplacementHash, active_key, face_rig_supported, identity_of, key, preferred, retired};
+    use super::{
+        FACE_RIG, FOLDER, File, RAW_MATERIAL, ReplacementHash, active_key, dispatch_x_divisor_for, face_rig_supported,
+        file, identity_of, key, parse_built_in_views, preferred, retired, strand_sim_supported,
+    };
     use std::collections::HashMap;
     use std::path::PathBuf;
+
+    #[test]
+    fn built_in_allows_empty_views_declaration() {
+        assert_eq!(parse_built_in_views(""), Ok((Vec::new(), false)));
+        assert_eq!(parse_built_in_views("   \n\t "), Ok((Vec::new(), false)));
+    }
+
+    #[test]
+    fn strand_sim_requires_amd_and_wave32_for_repacked_shaders() {
+        assert!(strand_sim_supported(true, true, 32, 32, true, 999_999, 606_783));
+        assert!(strand_sim_supported(true, true, 32, 64, true, 999_999, 606_783));
+        assert!(strand_sim_supported(true, true, 32, 128, true, 999_999, 606_783));
+        assert!(strand_sim_supported(true, true, 64, 64, false, 999_999, 606_783));
+        for (amd, enabled, min_wave, max_wave, needs_wave32, null, heap_view) in [
+            (false, true, 32, 64, true, 999_999, 606_783),
+            (true, false, 32, 64, true, 999_999, 606_783),
+            (true, true, 64, 64, true, 999_999, 606_783),
+            (true, true, 0, 64, true, 999_999, 606_783),
+            (true, true, 32, 16, true, 999_999, 606_783),
+            (true, true, 32, 32, false, 999_999, 606_783),
+            (true, true, 32, 0, false, 999_999, 606_783),
+            (true, true, 32, 64, true, 0, 1),
+            (true, true, 32, 64, true, 2_097_151, 1_703_935),
+            (true, true, 32, 64, true, 999_999, 606_782),
+        ] {
+            assert!(!strand_sim_supported(amd, enabled, min_wave, max_wave, needs_wave32, null, heap_view));
+        }
+    }
+
+    #[test]
+    fn dispatch_x_divisor_matches_only_active_built_in_repacked_strand_shaders() {
+        let s32 = (ReplacementHash(0x1ea7_e2db_f731_c8dc), "compute");
+        let s4 = (ReplacementHash(0x889d_32cc_4e66_8148), "compute");
+        let s1 = (ReplacementHash(0x4a05_640e_c167_18ad), "compute");
+        assert_eq!(dispatch_x_divisor_for(s32, true, true), 32);
+        assert_eq!(dispatch_x_divisor_for(s4, true, true), 4);
+        assert_eq!(dispatch_x_divisor_for(s1, true, true), 1);
+        assert_eq!(dispatch_x_divisor_for(s32, false, true), 1);
+        assert_eq!(dispatch_x_divisor_for(s32, true, false), 1);
+        assert_eq!(dispatch_x_divisor_for(s4, false, true), 1);
+        assert_eq!(dispatch_x_divisor_for(s4, true, false), 1);
+        assert_eq!(dispatch_x_divisor_for((s32.0, "pixel"), true, true), 1);
+    }
 
     #[test]
     fn facial_rig_requires_wave64_on_wine_and_the_portable_heap_layout() {
@@ -1104,6 +1358,45 @@ mod tests {
         assert_eq!(identity_of(None, &files) != without_face, active_key(FACE_RIG));
     }
 
+    /// Each case in a process of its own: raw reflections are on or off for a whole run.
+    #[test]
+    fn material_masks_are_left_out_only_where_raw_reflections_are_on() {
+        const CASE: &str = "LARP_TEST_RAW_MATERIAL";
+        let Ok(case) = std::env::var(CASE) else {
+            for case in ["off", "refused", "on"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "shader_replace::tests::material_masks_are_left_out_only_where_raw_reflections_are_on"])
+                    .env(CASE, case)
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && text.contains("1 passed"), "{case}: {text}");
+            }
+            return;
+        };
+        let other = (ReplacementHash(42), "compute");
+        let with = || HashMap::from([(RAW_MATERIAL, dummy(7)), (other, dummy(4))]);
+        assert!(FOLDER.set(Ok(with())).is_ok());
+        match case.as_str() {
+            "off" => {}
+            // Asked for, but this run could not have them: the replacement stays.
+            "refused" => {
+                crate::rr::raw::ask(Some(true));
+                crate::rr::raw::refuse("a test".to_owned());
+            }
+            // What `raw::arm` tells the translator.
+            "on" => larp_shader::emit::set_rr_raw(),
+            _ => panic!("{case}"),
+        }
+        let raw = case == "on";
+        let used = |hash| file(hash, "compute").map(|f| f.bytes[0]);
+        assert_eq!(used("f0c91b4d2578f5bf"), (!raw).then_some(7));
+        assert_eq!(used("000000000000002a"), Some(4));
+        // The warm manifest's identity says which of the two runs.
+        let without = HashMap::from([(other, dummy(4))]);
+        assert_eq!(identity_of(None, &with()) == identity_of(None, &without), raw);
+    }
+
     #[test]
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
@@ -1124,5 +1417,79 @@ mod tests {
         for invalid in ["0000CAED66EEA3B1", "0000caed66eea3", "0000caed66eea3bZ"] {
             assert!(ReplacementHash::parse(invalid).is_none());
         }
+    }
+
+    #[test]
+    fn rdna_opt_defaults_on_and_gates_on_heap_layout() {
+        assert!(super::rdna_opt_enabled_from(None));
+        assert!(super::rdna_opt_enabled_from(Some("1")));
+        assert!(super::rdna_opt_enabled_from(Some("on")));
+        assert!(super::rdna_opt_enabled_from(Some("true")));
+        assert!(!super::rdna_opt_enabled_from(Some("0")));
+        assert!(!super::rdna_opt_enabled_from(Some("off")));
+        assert!(!super::rdna_opt_enabled_from(Some("false")));
+        assert!(!super::rdna_opt_enabled_from(Some("no")));
+        assert!(!super::rdna_opt_enabled_from(Some(" OFF ")));
+        assert!(super::rdna_opt_supported(true, true, 32, 32, true, 999_999, 606_783));
+        assert!(super::rdna_opt_supported(true, true, 32, 64, true, 999_999, 606_783));
+        assert!(super::rdna_opt_supported(true, true, 64, 64, false, 999_999, 606_783));
+        assert!(!super::rdna_opt_supported(false, true, 32, 64, true, 999_999, 606_783));
+        assert!(!super::rdna_opt_supported(true, false, 32, 64, true, 999_999, 606_783));
+        assert!(!super::rdna_opt_supported(true, true, 64, 64, true, 999_999, 606_783));
+        assert!(!super::rdna_opt_supported(true, true, 0, 64, true, 999_999, 606_783));
+        assert!(!super::rdna_opt_supported(true, true, 32, 16, true, 999_999, 606_783));
+        assert!(!super::rdna_opt_supported(true, true, 32, 0, true, 999_999, 606_783));
+        assert!(!super::rdna_opt_supported(true, true, 32, 64, true, 0, 606_783));
+        assert!(!super::rdna_opt_supported(true, true, 32, 64, true, 999_999, 606_782));
+    }
+
+    #[test]
+    fn toggling_rdna_opt_or_strand_sim_active_state_changes_identity() {
+        let strand = super::STRAND_SIM_KEYS[0];
+        let rdna = super::RDNA_OPT_KEYS[0];
+        let folder = HashMap::new();
+        let own = HashMap::from([(strand, dummy(1)), (rdna, dummy(2))]);
+        let both_on = super::identity_of_with_supported(Some(&own), &folder, true, |_| true);
+        let no_strand = super::identity_of_with_supported(Some(&own), &folder, true, |k| k != strand);
+        let no_rdna = super::identity_of_with_supported(Some(&own), &folder, true, |k| k != rdna);
+        let both_off = super::identity_of_with_supported(Some(&own), &folder, true, |_| false);
+        assert_ne!(both_on, no_strand);
+        assert_ne!(both_on, no_rdna);
+        assert_ne!(no_strand, no_rdna);
+        assert_ne!(no_strand, both_off);
+        assert_ne!(no_rdna, both_off);
+    }
+
+    #[test]
+    fn disabling_guarded_shaders_keeps_opt_built_ins_and_falls_back_to_folder_for_guarded() {
+        let guarded = (ReplacementHash(0x0273_7aba_304c_298a), "compute");
+        let strand = (ReplacementHash(0x1ea7_e2db_f731_c8dc), "compute");
+        let rdna = (ReplacementHash(0x2dc3_64df_5d32_78b8), "compute");
+        let folder = HashMap::from([(guarded, dummy(1)), (strand, dummy(2))]);
+        let own = HashMap::from([(guarded, dummy(11)), (strand, dummy(12)), (rdna, dummy(13))]);
+
+        assert_eq!(super::preferred_with(Some(&own), &folder, &guarded, true).map(|f| f.bytes[0]), Some(11));
+        assert_eq!(super::preferred_with(Some(&own), &folder, &guarded, false).map(|f| f.bytes[0]), Some(1));
+        assert_eq!(super::preferred_with(Some(&own), &folder, &strand, false).map(|f| f.bytes[0]), Some(12));
+        assert_eq!(super::preferred_with(Some(&own), &folder, &rdna, false).map(|f| f.bytes[0]), Some(13));
+
+        let expected = HashMap::from([(guarded, dummy(1)), (strand, dummy(12)), (rdna, dummy(13))]);
+        assert_eq!(
+            super::identity_of_with_supported(Some(&own), &folder, false, |_| true),
+            super::identity_of_with(None, &expected, false)
+        );
+    }
+
+    /// Where the program's own optimized replacement cannot be used (another vendor's card, its
+    /// switch off), the folder's of the same name is, and the manifest's identity says so.
+    #[test]
+    fn unsupported_opt_built_ins_leave_the_folders_files_in_use() {
+        let folder: HashMap<_, _> =
+            super::RDNA_OPT_KEYS.into_iter().chain(super::STRAND_SIM_KEYS).map(|k| (k, dummy(1))).collect();
+        let own: HashMap<_, _> = folder.keys().map(|k| (*k, dummy(2))).collect();
+        assert!(folder.keys().all(|k| active_key(*k)));
+        let identity = |own, on: bool| super::identity_of_with_supported(own, &folder, true, |_| on);
+        assert_eq!(identity(Some(&own), false), identity(None, true));
+        assert_ne!(identity(Some(&own), true), identity(None, true));
     }
 }

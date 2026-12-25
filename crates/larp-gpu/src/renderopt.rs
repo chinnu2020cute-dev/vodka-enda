@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Heap, ID3D12Resource};
 
 fn enabled(var: &str) -> bool {
     // Opt-in (=1/on): A/B benchmark on Ryzen 5 7600 + RTX 3070 measured +4.1 FPS
@@ -118,11 +118,18 @@ pub(crate) struct Mirror {
     buffers: Box<[AtomicU64]>,
 }
 
+fn parse_opt_in_default_on(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         ENABLED
-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
+            .get_or_init(|| parse_opt_in_default_on(std::env::var("LARP_OPT_VIEW_MIRROR").ok().as_deref()))
             .then(|| {
                 Box::new(Self {
                     strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
@@ -160,11 +167,18 @@ const MOST_OBJECTS: usize = 16_384;
 const MOST_BYTES: u64 = 64 << 20;
 const SLICE: usize = 256;
 
+enum ReapedItem {
+    #[allow(dead_code)]
+    Resource(ID3D12Resource),
+    #[allow(dead_code)]
+    Heap(ID3D12Heap),
+}
+
 struct Reaped {
-    resource: ID3D12Resource,
+    item: ReapedItem,
     bytes: u64,
 }
-// SAFETY: D3D12 resources are free-threaded. The worker drops these references.
+// SAFETY: `ID3D12Resource` and `ID3D12Heap` are free-threaded D3D12 COM objects.
 unsafe impl Send for Reaped {}
 
 struct Backlog {
@@ -193,6 +207,14 @@ fn last_bytes(resource: &ID3D12Resource) -> u64 {
     texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3
 }
 
+fn heap_bytes(heap: &ID3D12Heap) -> u64 {
+    if crate::host::references(heap) != 1 {
+        return 0;
+    }
+    // SAFETY: a live heap.
+    unsafe { heap.GetDesc().SizeInBytes }
+}
+
 fn reaper() {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -213,8 +235,8 @@ fn reaper() {
         }
         let count = slice.len();
         let bytes: u64 = slice.iter().map(|r: &Reaped| r.bytes).sum();
-        for item in slice.drain(..) {
-            drop(item.resource);
+        for entry in slice.drain(..) {
+            drop(entry.item);
         }
         crate::host::invalidate_target_views();
         {
@@ -226,11 +248,30 @@ fn reaper() {
     }
 }
 
-/// Drop fence-complete resources on the worker whenever its backlog has
-/// room. A full backlog or unavailable worker falls back to dropping here.
-pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
-    let mut resources = resources.into_iter().peekable();
-    if resources.peek().is_none() {
+/// Drop fence-complete pure D3D12 resources and heaps on the worker whenever
+/// its backlog has room. A full backlog or unavailable worker falls back to
+/// dropping here.
+pub(crate) fn reap_items(items: impl IntoIterator<Item = crate::host::Reapable>) {
+    let mut flat = Vec::new();
+    for item in items {
+        match item {
+            crate::host::Reapable::Resource(r) => flat.push(Reaped {
+                bytes: last_bytes(&r),
+                item: ReapedItem::Resource(r),
+            }),
+            crate::host::Reapable::Resources(vec) => {
+                flat.extend(vec.into_iter().map(|r| Reaped {
+                    bytes: last_bytes(&r),
+                    item: ReapedItem::Resource(r),
+                }));
+            }
+            crate::host::Reapable::Heap(h) => flat.push(Reaped {
+                bytes: heap_bytes(&h),
+                item: ReapedItem::Heap(h),
+            }),
+        }
+    }
+    if flat.is_empty() {
         return;
     }
     static STARTED: OnceLock<bool> = OnceLock::new();
@@ -245,15 +286,9 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
     }) {
         return;
     }
-    let items: Vec<_> = resources
-        .map(|resource| Reaped {
-            bytes: last_bytes(&resource),
-            resource,
-        })
-        .collect();
     let mut overflow = Vec::new();
     let mut backlog = lock(&BACKLOG);
-    for item in items {
+    for item in flat {
         if backlog.objects == MOST_OBJECTS || item.bytes > MOST_BYTES - backlog.bytes {
             overflow.push(item);
             continue;
@@ -268,4 +303,22 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
         WAKE.notify_one();
     }
     drop(overflow);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_opt_in_default_on;
+
+    #[test]
+    fn view_mirror_defaults_on_and_opts_out() {
+        assert!(parse_opt_in_default_on(None));
+        assert!(parse_opt_in_default_on(Some("")));
+        assert!(parse_opt_in_default_on(Some("1")));
+        assert!(parse_opt_in_default_on(Some("on")));
+        assert!(parse_opt_in_default_on(Some("true")));
+        assert!(!parse_opt_in_default_on(Some("0")));
+        assert!(!parse_opt_in_default_on(Some("off")));
+        assert!(!parse_opt_in_default_on(Some("FALSE")));
+        assert!(!parse_opt_in_default_on(Some(" no ")));
+    }
 }

@@ -21,6 +21,9 @@ pub(crate) struct Crash {
     /// The unhandled exception this child reported before it ended with
     /// another status (0xC0000409 after an access violation), if any.
     exception_code: Option<u32>,
+    /// Canonical device reason, separate from the process exit and exception.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removal_reason: Option<String>,
     faulting_module: Option<String>,
     faulting_offset: Option<u64>,
     likely_cause: &'static str,
@@ -51,6 +54,8 @@ impl ImageError {
 }
 
 struct Evidence<'a> {
+    // These interpreter offsets only identify a fault on the known image.
+    script_fault: Option<u64>,
     code: u32,
     module: Option<&'a str>,
     header: &'a str,
@@ -100,6 +105,8 @@ const RULES: &[Rule] = &[
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
     Rule("amd-compiler", |e| e.code == ACCESS && e.module == Some("amdxc64.dll"), Likely, "The crash occurred in the AMD shader compiler.", &[UPDATE, PROFILE]),
     Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
+    Rule("mission-call", |e| e.script_fault == Some(0x3de5cea), Likely, "The game crashed while running a mission script.", &["If this happened during the catering delivery, an earlier save may help. Load a save from before the previous mission, replay that mission, save, then restart the game."]),
+    Rule("mission-read", |e| e.script_fault == Some(0x3de5030), Likely, "The game crashed while running a mission script.", &["This crash seems more common on hard disks. One player succeeded after reinstalling the game on an SSD and trying again. Please include the crash log in your report.", LOGS]),
     Rule("access", |e| e.code == ACCESS, Unknown, "The game tried to access invalid memory. The cause is unknown.", &[LOGS, SYSTEM]),
     Rule("instruction", |e| e.code == 0xc000_001d, Unknown, "The processor encountered an invalid instruction.", &[SYSTEM, "Include your CPU model in the report."]),
     Rule("breakpoint", |e| e.code == 0x8000_0003, Unknown, "The game stopped at a breakpoint or a failed internal check.", &[LOGS, VERIFY]),
@@ -136,6 +143,10 @@ pub(super) fn classify(
     });
     let module = site.map(|(name, _)| name);
     let evidence = Evidence {
+        script_fault: match (fault, site) {
+            (ACCESS, Some(("larp-image-b99f876b74d4a77f.dll", offset))) => Some(offset),
+            _ => None,
+        },
         code: fault,
         module,
         header: lower_header.strip_prefix("larp: ").unwrap_or(&lower_header),
@@ -168,6 +179,11 @@ pub(super) fn classify(
         id,
         exit_code,
         exception_code: primary.map(|(code, _)| code),
+        removal_reason: if id == "gpu" && hex == 0x887A_0005 {
+            super::removal_reason(tail)
+        } else {
+            None
+        },
         faulting_module: module.map(str::to_owned),
         faulting_offset: site.map(|(_, offset)| offset),
         likely_cause,
@@ -202,6 +218,23 @@ mod tests {
             d.startup_error(Kind::Play, code, &tail),
             vendor,
         )
+    }
+
+    #[test]
+    fn mission_advice_requires_the_known_image_and_primary_access_violation() {
+        let call = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x3de5cea";
+        let read = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x3de5030 (read 0x2c)";
+        for code in [ACCESS, 0xc0000409] {
+            let delivery = card(code, &[call], None);
+            assert_eq!(delivery.id, "mission-call");
+            assert!(delivery.next_steps[0].contains("previous mission"));
+            let load = card(code, &[read], None);
+            assert_eq!(load.id, "mission-read");
+            assert!(load.next_steps[0].contains("SSD") && load.next_steps[0].contains("crash log"));
+        }
+        assert_eq!(card(ACCESS, &[&call.replace("b99f", "b98f")], None).id, "access");
+        assert_eq!(card(ACCESS, &[&read.replace("5030", "5031")], None).id, "access");
+        assert_eq!(card(0x80000003, &[&call.replace("c0000005", "80000003")], None).id, "breakpoint");
     }
 
     #[test]
@@ -319,6 +352,22 @@ mod tests {
         lines.push("larp: crash reporter finished, unhandled exception reports: 1".into());
         lines.push("thread 'main' panicked at the crash reporter".into());
         lines
+    }
+
+    #[test]
+    fn play_card_keeps_the_device_reason_separate_from_the_exit() {
+        let lines = [
+            "larp: host GPU failure: relay fences; device removed: Access denied.",
+            "Read-only resource. (0x887A002B); no debug layer messages",
+        ];
+        let crash = card(0x887A_0005, &lines, None);
+        let json = serde_json::to_value(&crash).unwrap();
+        assert_eq!(json["id"], "gpu");
+        assert_eq!(json["exitCode"], 0x887A_0005_u32);
+        assert_eq!(json["removalReason"], "DXGI_ERROR_ACCESS_DENIED (0x887A002B)");
+        assert!(json["exceptionCode"].is_null());
+        assert!(card(0x887A_0007, &lines, None).removal_reason.is_none());
+        assert!(card(0x887A_0005, &lines[..1], None).removal_reason.is_none());
     }
 
     #[test]
@@ -538,5 +587,32 @@ mod tests {
         assert_eq!(unknown.exit_code, None);
         assert_eq!(unknown.confidence, Unknown);
         assert!(RULES.iter().all(|r| !r.4.is_empty()));
+    }
+
+    #[test]
+    fn the_crash_reporters_breakpoint_defers_to_the_fault_it_follows() {
+        const BREAKPOINT: u32 = 0x8000_0003;
+        let av = "larp: unhandled exception 0xc0000005 at VCRUNTIME140.dll+0x1cc66 \
+                  (read 0xf8: nothing mapped there)";
+        let reporter =
+            "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0";
+        let log = format!(
+            "unix time 18, process 42\n{av}\n  #0  VCRUNTIME140.dll+0x1cc66\n\
+             unix time 19, process 42\n{reporter}\n"
+        );
+        let record = super::super::latest_crash_record(&log, 42, 17).unwrap();
+        let code = Some(BREAKPOINT as i32);
+        let from_file = classify(code, &Diagnostics::default(), record, None, None);
+        for crash in [card(BREAKPOINT, &[av, reporter], None), from_file] {
+            assert_eq!(crash.id, "access");
+            assert_eq!(crash.exit_code, Some(BREAKPOINT));
+            assert_eq!(crash.exception_code, Some(0xc000_0005));
+            assert_eq!(crash.faulting_module.as_deref(), Some("vcruntime140.dll"));
+            assert_eq!(crash.faulting_offset, Some(0x1cc66));
+        }
+        // Alone, the breakpoint is still the fault.
+        let alone = card(BREAKPOINT, &[reporter], None);
+        assert_eq!((alone.id, alone.exception_code), ("breakpoint", None));
+        assert_eq!(alone.faulting_offset, Some(0x22106e0));
     }
 }

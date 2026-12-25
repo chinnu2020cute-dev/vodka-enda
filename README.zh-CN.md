@@ -8,7 +8,7 @@
 
 让 [VODKA](https://github.com/skuza-oss/vodka) 能在 **AMD Radeon 显卡**上运行的分支。VODKA 是 skuza 基于 `larp`（Xbox Series 兼容层）做的高性能分支，只支持 NVIDIA：在 AMD 显卡上编译着色器时会崩溃。本分支修复了这个问题。它用**你自己的游戏副本**，在 Windows PC 上运行这款游戏的 Xbox Series 版本。
 
-> **本仓库不包含任何游戏文件、游戏素材、存档、缓存或专有 SDK 文件。** `shaders/replace` 里有 12 个来自 VODKA 的替换着色器（也编进了 `vodka.exe`），它们由游戏自身着色器的翻译结果改写而来。你需要自己的游戏副本。本项目与游戏的开发商和发行商无关，也与 VODKA 的作者无关。
+> **本仓库不包含任何游戏文件、游戏素材、存档、缓存或专有 SDK 文件。** `shaders/replace` 里有 13 个来自 VODKA 的保护着色器和 1 个 Wine 面部绑定着色器，以及 15 个面向 RDNA 优化的替换着色器（共 29 个，全部编进了 `vodka.exe`），它们由游戏自身着色器的翻译结果改写而来。你需要自己的游戏副本。本项目与游戏的开发商和发行商无关，也与 VODKA 的作者无关。
 
 ## 当前状态
 
@@ -21,7 +21,7 @@
 
 ## 快速开始
 
-1. **下载**：在[发布页](https://github.com/VGLALALA/vodka-rdna/releases)下载最新的 `vodka-rdna-win64.zip`，解压到一个单独的文件夹，不要放进游戏文件夹。想校验下载，可以把 `Get-FileHash -Algorithm SHA256 .\vodka-rdna-win64.zip` 的结果和同一发布里的 `SHA256SUMS.txt` 对比。
+1. **下载**：在[发布页](https://git.gtahub.st/VGLALALA/vodka-rdna/releases)下载最新的 `vodka-rdna-win64.zip`，解压到一个单独的文件夹，不要放进游戏文件夹。想校验下载，可以把 `Get-FileHash -Algorithm SHA256 .\vodka-rdna-win64.zip` 的结果和同一发布里的 `SHA256SUMS.txt` 对比。
 2. **更新 AMD 显卡驱动**（Adrenalin），如果驱动比较旧。
 3. **运行 `vodka-launcher.exe`**，选择游戏文件夹，让它下载运行时，然后点击 **Play**。请用 FSR，不要选 DLSS。或者用命令行：**在解压出的文件夹里打开 PowerShell**（按住 Shift 右键点击文件夹，选"在此处打开 PowerShell 窗口"），运行下面的命令，把路径换成你自己的游戏文件夹：
 
@@ -31,7 +31,7 @@
 
    游戏文件夹就是包含 `MicrosoftGame.config` 及其所指 exe 的那个文件夹。路径会被记住，以后只需运行 `.\play.ps1`。
 4. **第一次启动**
-   - 脚本会从 [VODKA 自己的 v0.6.1 发布](https://github.com/skuza-oss/vodka/releases/tag/v0.6.1) 下载 VODKA 的替换着色器，并从微软和 AMD 官方下载 Direct3D 12 运行时和 AMD FidelityFX（`get-runtimes.ps1`，每个文件都会核对固定的 SHA-256；启动器的“运行库”页面也一样）。本仓库和它的发布包里不含着色器包：只有其中 12 个带 RDNA 4 修复的着色器编进了 `vodka.exe`，在 AMD 显卡上代替下载的版本（`LARP_GUARDED_SHADERS=0` 可关闭）。
+   - 脚本会从 [git.gtahub.st 上 VODKA 的最新发布](https://git.gtahub.st/github/skuza-oss--vodka/releases) 下载 VODKA 的替换着色器，并从微软和 AMD 官方下载 Direct3D 12 运行时和 AMD FidelityFX（`get-runtimes.ps1`，每个文件都会核对固定的 SHA-256；启动器的“运行库”页面也一样）。本仓库和它的发布包里不含着色器包：13 个带 RDNA 4 修复的保护着色器、1 个 Wine 面部绑定着色器以及 15 个 RDNA 优化替换着色器编进了 `vodka.exe`，在 AMD 显卡上代替下载的版本（`LARP_GUARDED_SHADERS=0` 关闭 13 个保护着色器，`LARP_RDNA_OPT=0` 关闭 11 个 RDNA 优化着色器，`LARP_SMH_OPT=0` 关闭 4 个发丝模拟着色器）。
    - 然后游戏窗口打开，在开始界面编译着色器和管线。在 Ryzen 7 9800X3D 上大约 10 分钟，最长可能 25 分钟。在开始界面按 A（或回车）；编译完成后游戏会继续。
    - 如果第一次启动时游戏自己关闭了，再运行一次 `play.ps1`。已经编译好的内容会保留，之后启动不到一分钟。
 
@@ -49,7 +49,7 @@
 
 游戏版本 1.0.2.1 的暂停菜单中，“商店（Store）”一项改为 **VODKA Menu**，选中后在暂停菜单上打开 F10 设置菜单。启动前设置 `LARP_NO_PAUSE_VODKA_MENU=1` 可保留商店。（移植自 letilav0/VISE 的暂停菜单项（MIT），无需安装 VISE。）
 
-**遇到问题**：请到 [Issues](https://github.com/VGLALALA/vodka-rdna/issues) 反馈，附上显卡型号、驱动版本和该 `data` 文件夹里游戏目录下的 `crashes.log`。
+**遇到问题**：请到 [Issues](https://git.gtahub.st/VGLALALA/vodka-rdna/issues) 反馈，附上显卡型号、驱动版本和该 `data` 文件夹里游戏目录下的 `crashes.log`。
 
 **也可以先让你自己的 AI 来处理。** 发布包里的 `vodka-rdna-fix` 文件夹是给 AI 助手用的 skill：它会把每次尝试的日志单独收集起来，先排查常见原因，再从游戏约 400 个 `LARP_*` 开关（大部分不在任何菜单里）中找相关的，在启动器里一次改一个来测试。修不好的，它会帮你写好 issue 并打包日志给我们。
 
@@ -78,7 +78,7 @@ $env:LARP_FG_PACING = 'adaptive'
 
 **发布包不含模型。** 权重属于 NVIDIA，需要用你自己的 `nvngx_dlssnr.dll`（310.9.16 或 310.8.0）提取。
 
-1. 从[发布页](https://github.com/VGLALALA/vodka-rdna/releases)下载 `vodka-nr-win64.zip`（1.4.2-pre.4 或更新版本；启动器的更新功能不会下载它），解压到 `vodka.exe` 旁边，应能看到 `nr\vodka_nr.dll`。
+1. 从[发布页](https://git.gtahub.st/VGLALALA/vodka-rdna/releases)下载 `vodka-nr-win64.zip`（1.4.2-pre.4 或更新版本；启动器的更新功能不会下载它），解压到 `vodka.exe` 旁边，应能看到 `nr\vodka_nr.dll`。
 2. 在该文件夹里运行：
 
    ```powershell

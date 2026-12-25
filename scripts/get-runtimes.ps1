@@ -5,8 +5,8 @@ Downloads and verifies the Windows x64 runtimes from their publishers.
 Directory containing vodka.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
 Runtimes to install. Defaults to Shaders, D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
-Shaders pulls the latest replacement shaders from OG VODKA's latest release on GitHub
-(skuza-oss/vodka), verifying vodka-win64.zip against SHA256SUMS.txt.
+Shaders pulls the latest replacement shaders from OG VODKA's latest release on git.gtahub.st
+(github/skuza-oss--vodka), verifying vodka-win64.zip against SHA256SUMS.txt.
 Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
@@ -195,21 +195,13 @@ function Save-UpstreamFile {
 }
 
 function Get-LatestOgVodkaRelease {
-    $endpoints = @(
-        @{ Name = 'GitHub'; Url = 'https://api.github.com/repos/skuza-oss/vodka/releases/latest' }
-    )
-    $headers = @{ 'User-Agent' = 'VODKA-Launcher/latest'; 'Accept' = 'application/vnd.github+json' }
-    $errors = @()
-    foreach ($ep in $endpoints) {
-        try {
-            $rel = Invoke-RestMethod -Uri $ep.Url -Headers $headers -TimeoutSec 15
-            if ($rel -and $rel.tag_name) { return $rel }
-            $errors += "$($ep.Name): missing tag_name"
-        } catch {
-            $errors += "$($ep.Name): $($_.Exception.Message)"
-        }
+    try {
+        $rel = Invoke-RestMethod -Uri 'https://git.gtahub.st/api/v1/repos/github/skuza-oss--vodka/releases/latest' -Headers @{ 'User-Agent' = 'VODKA-Launcher/latest'; 'Accept' = 'application/json' } -TimeoutSec 15
+    } catch {
+        throw "Could not check the latest OG VODKA release on git.gtahub.st: $($_.Exception.Message)"
     }
-    throw "Could not query latest OG VODKA release (skuza-oss/vodka): $($errors -join '; ')"
+    if (-not $rel.tag_name) { throw 'The latest OG VODKA release on git.gtahub.st has no tag.' }
+    return $rel
 }
 
 function Sync-LatestOgVodkaShaders {
@@ -222,10 +214,9 @@ function Sync-LatestOgVodkaShaders {
     if (-not $zipAsset -or -not $sumAsset) {
         throw "OG VODKA $tag release is missing vodka-win64.zip or SHA256SUMS.txt."
     }
-    $trustedHosts = @('github.com', 'api.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com', 'codeload.github.com')
     foreach ($u in @($zipAsset.browser_download_url, $sumAsset.browser_download_url)) {
         $parsed = [Uri]$u
-        if ($parsed.Scheme -ne 'https' -or $trustedHosts -notcontains $parsed.Host.ToLowerInvariant()) {
+        if ($parsed.Scheme -ne 'https' -or $parsed.Host -ne 'git.gtahub.st') {
             throw "Refusing untrusted OG VODKA download URL: $u"
         }
     }

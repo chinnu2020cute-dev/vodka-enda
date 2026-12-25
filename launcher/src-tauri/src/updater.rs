@@ -20,25 +20,9 @@ use crate::config::Config;
 // skuza-oss/vodka, whose builds do not run on AMD cards.
 pub const REPO: &str = "VGLALALA/vodka-rdna";
 
-/// Where releases are published: this fork's GitHub releases.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    GitHub,
-}
-
-impl Source {
-    fn name(self) -> &'static str {
-        match self {
-            Source::GitHub => "GitHub",
-        }
-    }
-
-    fn latest_page(self) -> String {
-        match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases"),
-        }
-    }
-}
+/// Where releases are published: this fork's own repository on this git server
+/// (Forgejo, whose release JSON has the fields GitHub's has).
+const HOST: &str = "git.gtahub.st";
 pub const ASSET_NAME: &str = "vodka-rdna-win64.zip";
 /// The neural rendering library (`nr/vodka_nr.dll`), published beside the main
 /// archive; refreshed by an update only where its folder is installed.
@@ -62,7 +46,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub").
+    /// Which release host this came from ("git.gtahub.st").
     pub source: String,
     #[serde(skip)]
     nr_url: Option<String>,
@@ -78,7 +62,7 @@ pub struct UpdateProgress {
 }
 
 #[derive(Deserialize)]
-struct GitHubRelease {
+struct Release {
     tag_name: String,
     #[serde(default)]
     name: String,
@@ -87,11 +71,19 @@ struct GitHubRelease {
     #[serde(default)]
     html_url: String,
     #[serde(default)]
-    assets: Vec<GitHubAsset>,
+    assets: Vec<Asset>,
+}
+
+impl Release {
+    fn asset(&self, name: &str) -> Option<&Asset> {
+        self.assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name))
+    }
 }
 
 #[derive(Deserialize)]
-struct GitHubAsset {
+struct Asset {
     name: String,
     browser_download_url: String,
     #[serde(default)]
@@ -204,19 +196,12 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn allowed_update_url(url: &str) -> bool {
+pub(crate) fn allowed_update_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
     let host = rest.split('/').next().unwrap_or("");
-    matches!(
-        host,
-        "api.github.com"
-            | "github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "uploads.github.com"
-    )
+    host == HOST
 }
 
 fn http_client(timeout: Duration) -> Result<Client> {
@@ -249,64 +234,61 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The newest vodka-rdna release on GitHub (no mirror: it carries VODKA's builds).
+/// The newest vodka-rdna release that can be installed, pre-releases included.
 pub fn check() -> Result<UpdateInfo> {
-    check_source(Source::GitHub)
-        .map_err(|github| anyhow!("Could not check for updates. GitHub: {github:#}"))
+    fetch_releases(20)
+        .and_then(newest_installable)
+        .map(release_info)
+        .with_context(|| format!("Could not check {HOST} for updates"))
 }
 
-fn check_source(source: Source) -> Result<UpdateInfo> {
-    let release = fetch_releases(source, "?per_page=1")?
+/// The highest version that has both the archive and its checksums. A release is
+/// listed before its files are uploaded: until then the one before it is still
+/// the newest that can be installed.
+fn newest_installable(releases: Vec<Release>) -> Result<Release> {
+    releases
         .into_iter()
-        .next()
-        .context("vodka-rdna has no release yet")?;
-    Ok(release_info(source, release))
+        .filter(|r| r.asset(ASSET_NAME).is_some() && r.asset(CHECKSUMS_NAME).is_some())
+        .filter_map(|r| Some((parse_semver(&r.tag_name)?, r)))
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, r)| r)
+        .with_context(|| format!("No release has both {ASSET_NAME} and {CHECKSUMS_NAME}"))
 }
 
-fn fetch_json(source: Source, url: &str) -> Result<String> {
-    let client = http_client(Duration::from_secs(20))?;
-    let request = client
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    let name = source.name();
-    let response = request
+/// The body of `path` under this repository's API.
+fn fetch_json(path: &str) -> Result<String> {
+    let response = http_client(Duration::from_secs(20))?
+        .get(format!("https://{HOST}/api/v1/repos/{REPO}/{path}"))
+        .header("Accept", "application/json")
         .send()
-        .with_context(|| format!("Checking {name} for VODKA updates"))?;
+        .with_context(|| format!("Asking {HOST} for VODKA releases"))?;
     ensure!(
         response.status().is_success(),
-        "{name} returned HTTP {}",
+        "{HOST} returned HTTP {}",
         response.status()
     );
     response
         .text()
-        .with_context(|| format!("Reading the {name} release response"))
+        .with_context(|| format!("Reading the {HOST} release response"))
 }
 
-fn fetch_releases(source: Source, query: &str) -> Result<Vec<GitHubRelease>> {
-    let body = fetch_json(
-        source,
-        &format!("https://api.github.com/repos/{REPO}/releases{query}"),
-    )?;
-    serde_json::from_str::<Vec<GitHubRelease>>(&body)
-        .with_context(|| format!("Parsing the {} release list", source.name()))
+/// The newest `limit` releases (the server gives 50 at most).
+fn fetch_releases(limit: u32) -> Result<Vec<Release>> {
+    let body = fetch_json(&format!("releases?limit={limit}"))?;
+    serde_json::from_str(&body).with_context(|| format!("Parsing the {HOST} release list"))
 }
 
-fn release_info(source: Source, release: GitHubRelease) -> UpdateInfo {
+fn release_info(release: Release) -> UpdateInfo {
     let latest_version = release
         .tag_name
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
-    let find = |name: &str| {
-        release
-            .assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case(name))
-    };
-    let asset = find(ASSET_NAME);
-    let checksums = find(CHECKSUMS_NAME);
-    let nr = find(NR_ASSET_NAME).map(|a| a.browser_download_url.clone());
+    let asset = release.asset(ASSET_NAME);
+    let checksums = release.asset(CHECKSUMS_NAME);
+    let nr = release
+        .asset(NR_ASSET_NAME)
+        .map(|a| a.browser_download_url.clone());
     let update_available = is_newer(CURRENT_VERSION, &latest_version) && asset.is_some();
     UpdateInfo {
         current_version: CURRENT_VERSION.to_owned(),
@@ -318,7 +300,7 @@ fn release_info(source: Source, release: GitHubRelease) -> UpdateInfo {
             release.name.clone()
         },
         release_url: if release.html_url.is_empty() {
-            source.latest_page()
+            format!("https://{HOST}/{REPO}/releases")
         } else {
             release.html_url.clone()
         },
@@ -326,7 +308,7 @@ fn release_info(source: Source, release: GitHubRelease) -> UpdateInfo {
         asset_url: asset.map(|a| a.browser_download_url.clone()),
         asset_size: asset.map(|a| a.size),
         checksums_url: checksums.map(|a| a.browser_download_url.clone()),
-        source: source.name().to_owned(),
+        source: HOST.to_owned(),
         nr_url: nr,
     }
 }
@@ -335,10 +317,10 @@ fn release_info(source: Source, release: GitHubRelease) -> UpdateInfo {
 /// checksums of the release of this version, else of the newest release
 /// that has one. (tag, archive URL, checksums URL)
 pub(crate) fn nr_package() -> Result<(String, String, String)> {
-    let releases = fetch_releases(Source::GitHub, "?per_page=20")?;
+    let releases = fetch_releases(20)?;
     let infos: Vec<UpdateInfo> = releases
         .into_iter()
-        .map(|release| release_info(Source::GitHub, release))
+        .map(release_info)
         .filter(|info| info.nr_url.is_some() && info.checksums_url.is_some())
         .collect();
     let info = infos
@@ -358,10 +340,10 @@ pub(crate) fn nr_package() -> Result<(String, String, String)> {
 /// Older releases that can be installed again (each with its archive and
 /// checksums), newest first: the rollback list under Settings → Launcher.
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
-    let releases = fetch_releases(Source::GitHub, "?per_page=50")?;
+    let releases = fetch_releases(50)?;
     let mut list: Vec<UpdateInfo> = releases
         .into_iter()
-        .map(|release| release_info(Source::GitHub, release))
+        .map(release_info)
         .filter(|info| {
             info.asset_url.is_some()
                 && info.checksums_url.is_some()
@@ -390,13 +372,10 @@ fn release_by_tag(tag: &str) -> Result<UpdateInfo> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
         "Invalid release tag"
     );
-    let body = fetch_json(
-        Source::GitHub,
-        &format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}"),
-    )?;
-    let release: GitHubRelease =
-        serde_json::from_str(&body).context("Parsing the GitHub release")?;
-    let info = release_info(Source::GitHub, release);
+    let body = fetch_json(&format!("releases/tags/{tag}"))?;
+    let release: Release =
+        serde_json::from_str(&body).with_context(|| format!("Parsing the {HOST} release"))?;
+    let info = release_info(release);
     ensure!(
         is_newer(&info.latest_version, CURRENT_VERSION),
         "Choose a release older than v{CURRENT_VERSION}"
@@ -988,7 +967,7 @@ fn apply_nr_archive(archive_file: File, install_dir: &Path) -> Result<usize> {
 }
 
 /// Download, SHA-256 verify, extract, self-replace, and relaunch from vodka-rdna's newest
-/// GitHub release, or with `version` (a tag) that older release: a rollback.
+/// release, or with `version` (a tag) that older release: a rollback.
 pub fn install_and_restart(
     app: &AppHandle,
     base: &Path,
@@ -1174,6 +1153,8 @@ mod tests {
         assert!(!is_newer("0.2.0", "not-a-version"));
         assert!(is_newer("0.5.5-rdna.9", "0.5.5-rdna.10"));
         assert!(is_newer("0.5.5-rdna.2", "v0.5.5-rdna.3"));
+        assert!(is_newer("1.5.0-pre.4", "v1.5.0-pre.4.1"));
+        assert!(is_newer("1.5.0-pre.4.1", "1.5.0-pre.5"));
         assert!(!is_newer("0.5.5-rdna.10", "0.5.5-rdna.9"));
         assert!(!is_newer("0.5.5-rdna.2", "0.5.5-rdna.2"));
         assert!(is_newer("0.5.5", "v1.0.0"));
@@ -1387,20 +1368,115 @@ mod tests {
     }
 
     #[test]
-    fn allowed_github_hosts_rejects_untrusted_urls() {
+    fn updates_are_downloaded_from_the_git_server_only() {
         assert!(allowed_update_url(
-            "https://github.com/VGLALALA/vodka-rdna/releases/download/v0.2.0/vodka-rdna-win64.zip"
+            "https://git.gtahub.st/VGLALALA/vodka-rdna/releases/download/v1.5.0-pre.2/vodka-rdna-win64.zip"
         ));
-        assert!(allowed_update_url(
-            "https://objects.githubusercontent.com/abc/vodka-win64.zip"
-        ));
-        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
         assert!(!allowed_update_url(
-            "https://mirror.example/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
+            "http://git.gtahub.st/VGLALALA/vodka-rdna/x.zip"
         ));
-        assert!(!allowed_update_url("https://github.com.evil.example/x.zip"));
         assert!(!allowed_update_url(
-            "https://evil.example.com/vodka-win64.zip"
+            "https://git.gtahub.st.evil.example/x.zip"
         ));
+        assert!(!allowed_update_url(
+            "https://git.gtahub.st@evil.example/x.zip"
+        ));
+        assert!(!allowed_update_url(
+            "https://github.com/VGLALALA/vodka-rdna/releases/download/v1.5.0-pre.2/vodka-rdna-win64.zip"
+        ));
+    }
+
+    /// One release as the git server lists it, with these files attached.
+    fn listed(tag: &str, files: &[&str]) -> serde_json::Value {
+        let assets: Vec<_> = files
+            .iter()
+            .map(|name| {
+                serde_json::json!({
+                    "name": name,
+                    "size": 1,
+                    "browser_download_url": format!("https://git.gtahub.st/{REPO}/releases/download/{tag}/{name}"),
+                })
+            })
+            .collect();
+        serde_json::json!({ "tag_name": tag, "assets": assets })
+    }
+
+    #[test]
+    fn a_release_whose_files_are_not_uploaded_yet_is_passed_over() {
+        let both = [ASSET_NAME, CHECKSUMS_NAME];
+        let list = serde_json::json!([
+            listed("v1.5.0-pre.4", &[]),
+            listed("v1.5.0-pre.3", &[ASSET_NAME]),
+            listed("v1.5.0-pre.2", &both),
+            listed("v1.4.2", &both),
+        ]);
+        assert_eq!(
+            newest_installable(serde_json::from_value(list).unwrap())
+                .unwrap()
+                .tag_name,
+            "v1.5.0-pre.2"
+        );
+    }
+
+    #[test]
+    fn the_highest_version_wins_whatever_the_list_order() {
+        let both = [ASSET_NAME, CHECKSUMS_NAME];
+        let list = serde_json::json!([
+            listed("v1.4.3", &both),
+            listed("v1.5.0", &both),
+            listed("v1.5.0-pre.2", &both)
+        ]);
+        assert_eq!(
+            newest_installable(serde_json::from_value(list).unwrap())
+                .unwrap()
+                .tag_name,
+            "v1.5.0"
+        );
+    }
+
+    #[test]
+    fn no_installable_release_is_an_error() {
+        assert!(newest_installable(Vec::new()).is_err());
+        assert!(
+            newest_installable(
+                serde_json::from_value(serde_json::json!([listed("v1.5.0", &[])])).unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    /// Network: `cargo test -- --ignored the_git_server_offers`. Follows the
+    /// download as an update does, and checks the archive against its checksum.
+    #[test]
+    #[ignore]
+    fn the_git_server_offers_a_verifiable_update() {
+        let info = check().expect("the git server answers");
+        println!(
+            "latest v{} from {}: {:?}",
+            info.latest_version, info.source, info.asset_url
+        );
+        assert_eq!(info.source, "git.gtahub.st");
+        let (zip, sums) = (info.asset_url.unwrap(), info.checksums_url.unwrap());
+        assert!(allowed_update_url(&zip) && allowed_update_url(&sums));
+        let client = http_client(Duration::from_secs(300)).unwrap();
+        let get = |url: &str| client.get(url).send().unwrap().error_for_status().unwrap();
+        let expected = parse_checksum(&get(&sums).text().unwrap(), ASSET_NAME).unwrap();
+        let bytes = get(&zip).bytes().unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected);
+    }
+
+    /// Network: `cargo test -- --ignored the_git_server_lists`.
+    #[test]
+    #[ignore]
+    fn the_git_server_lists_releases_to_go_back_to() {
+        let list = previous_releases().expect("the git server answers");
+        let newest = list.first().expect("an older release");
+        let again = release_by_tag(&format!("v{}", newest.latest_version)).unwrap();
+        println!(
+            "{} older releases, newest v{}",
+            list.len(),
+            again.latest_version
+        );
+        assert_eq!(again.asset_url, newest.asset_url);
     }
 }
