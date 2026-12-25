@@ -1256,6 +1256,12 @@ pub(crate) fn startup_active() -> bool {
     make::startup_active()
 }
 
+/// Whether startup pipeline compilation has drained enough to begin
+/// an automated benchmark (`larp_hle::benchfly`).
+pub fn ready_for_benchmark() -> bool {
+    !holding_input() && !make::startup_active() && make::waiting() == 0
+}
+
 #[cfg(test)]
 mod menu_input_tests {
     use super::*;

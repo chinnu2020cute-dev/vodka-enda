@@ -502,6 +502,54 @@ pub struct Camera {
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
+/// Snapshot of the rendered camera for `larp_hle::benchfly`, sampled even with frame generation off.
+#[derive(Clone, Copy, Debug)]
+pub struct DriveCamera {
+    pub recorded: u64,
+    pub presented: u64,
+    pub when: std::time::Instant,
+    pub position: [f32; 3],
+    pub forward: [f32; 3],
+    pub fov_degrees: f32,
+}
+
+#[derive(Default)]
+struct Viewport {
+    pending: Option<DriveCamera>,
+    latest: Option<DriveCamera>,
+}
+
+impl Viewport {
+    fn stage(&mut self, sample: Option<DriveCamera>) {
+        self.pending = sample;
+    }
+
+    fn promote(&mut self, presented: u64) {
+        if let Some(mut sample) = self.pending.take() {
+            sample.presented = presented;
+            self.latest = Some(sample);
+        }
+    }
+}
+
+static VIEWPORT: OnceLock<Mutex<Viewport>> = OnceLock::new();
+
+/// Enables viewport sampling for `larp_hle::benchfly` even when frame generation is off.
+pub fn watch_drive() {
+    *held(VIEWPORT.get_or_init(Default::default)) = Viewport::default();
+}
+
+/// The most recently presented camera sampled while `watch_drive` is active.
+pub fn drive_camera() -> Option<DriveCamera> {
+    held(VIEWPORT.get()?).latest
+}
+
+pub(crate) fn drive_present() {
+    if let Some(viewport) = VIEWPORT.get() {
+        held(viewport).promote(crate::frame::current());
+    }
+}
+
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
@@ -779,12 +827,17 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// Captures the title thread's camera and consumed-input state before an
 /// upscaler dispatch is deferred onto a thin-list translator thread.
 pub(crate) fn snapshot_for_deferred() -> Option<(Option<Camera>, crate::framewarp::ConsumedInput)> {
-    if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
+    let fg_or_warp = generated_each() != 0 || crate::xefg::presents() || crate::framewarp::wants_inputs();
+    if !fg_or_warp && VIEWPORT.get().is_none() {
         return None;
     }
     Some((
         CAMERA_SOURCE.get().and_then(|read| read()),
-        crate::framewarp::snapshot_consumed(),
+        if fg_or_warp {
+            crate::framewarp::snapshot_consumed()
+        } else {
+            crate::framewarp::ConsumedInput::default()
+        },
     ))
 }
 
@@ -792,6 +845,24 @@ pub(crate) fn snapshot_for_deferred() -> Option<(Option<Camera>, crate::framewar
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    if let Some(viewport) = VIEWPORT.get() {
+        let camera = d
+            .pre_snapshot
+            .map(|(c, _)| c)
+            .unwrap_or_else(|| CAMERA_SOURCE.get().and_then(|read| read()));
+        let sample = camera.map(|camera| {
+            let [x, y, z, _] = camera.matrix[3];
+            DriveCamera {
+                recorded: crate::frame::current(),
+                presented: 0,
+                when: std::time::Instant::now(),
+                position: [x, y, z],
+                forward: [0, 1, 2].map(|i| -camera.matrix[2][i]),
+                fov_degrees: camera.fov_degrees,
+            }
+        });
+        held(viewport).stage(sample);
+    }
     if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
         return;
     }
@@ -3228,5 +3299,32 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn drive_viewport_promotes_pending_sample_on_present() {
+        let mut vp = super::Viewport::default();
+        vp.promote(1);
+        assert!(vp.latest.is_none());
+
+        let sample = super::DriveCamera {
+            recorded: 10,
+            presented: 0,
+            when: std::time::Instant::now(),
+            position: [1.0, 2.0, 3.0],
+            forward: [0.0, 1.0, 0.0],
+            fov_degrees: 60.0,
+        };
+        vp.stage(Some(sample));
+        assert!(vp.latest.is_none());
+
+        vp.promote(12);
+        let latest = vp.latest.expect("pending sample promoted");
+        assert_eq!(latest.recorded, 10);
+        assert_eq!(latest.presented, 12);
+        assert_eq!(latest.position, [1.0, 2.0, 3.0]);
+
+        vp.promote(13);
+        assert_eq!(vp.latest.unwrap().presented, 12);
     }
 }

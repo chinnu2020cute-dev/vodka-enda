@@ -289,6 +289,9 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    // Unattended moving free-cam benchmark (`LARP_DRIVE_BENCH=1`; unset: no hook or thread).
+    // SAFETY: the title image is mapped at its base and no title thread runs yet.
+    unsafe { larp_hle::benchfly::install(image.base(), &hash) };
     let rr_at_start = dlss(&hash, &image)?;
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
     // Before the title runs, so before its first shader: some are translated differently for it.

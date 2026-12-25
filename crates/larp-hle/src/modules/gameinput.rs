@@ -909,10 +909,12 @@ impl Hub {
             larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
             pad
         });
-        let (pad, keys) = match pad {
+        let (mut pad, keys) = match pad {
             Some(pad) => held_at_menu((pad, keys)),
             None => held_at_menu((PadState::default(), keys)),
         };
+        // LARP_DRIVE_BENCH presses (off: one relaxed atomic load).
+        crate::benchfly::pad_hold(&mut pad.buttons, &mut pad.left_y, A);
         let events = self.state().poll(&self.devices, pad, pad_pressed, keys);
         stats::polled();
         self.deliver(events);

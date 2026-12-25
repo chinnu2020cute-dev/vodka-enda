@@ -16940,7 +16940,10 @@ static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    record_present(result, crate::overlay::perf::presented);
+    record_present(result, || {
+        crate::overlay::perf::presented();
+        crate::dlssfg::drive_present();
+    });
 }
 
 fn record_present(result: windows::core::HRESULT, count: impl FnOnce()) {

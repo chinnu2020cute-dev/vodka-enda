@@ -234,6 +234,11 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
+/// Draws run on the host so far (the moving benchmark's "world reached" test, `larp_hle::benchfly`).
+pub fn draws_so_far() -> u64 {
+    draw::drawn()
+}
+
 fn enabled_by_default(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|value| {
         let value = value.trim();

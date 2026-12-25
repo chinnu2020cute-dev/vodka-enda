@@ -98,6 +98,19 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_DLSS_PATH` | launcher setting | crates/larp-gpu/src/dlss.rs:746 | The model's folder (plus any Reflex 2 latewarp folder), searched after the program's own. |
 | `LARP_DLSS_PRESET` | launcher setting | crates/larp-gpu/src/dlss.rs:674 | The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K. |
 | `LARP_DRAW_SCALE` |  | crates/larp-game/src/settings.rs:682 |  |
+| `LARP_DRIVE_BENCH` |  | crates/larp-hle/src/benchfly.rs:134 | `LARP_DRIVE_BENCH=1` enables the unattended moving free-cam benchmark (default detached camera on build `b99f876b74d4a77f`; unset: no hook or thread). Ported from Jaxe (`benchfly`, GPL-3.0-or-later). |
+| `LARP_DRIVE_BOOT` |  | crates/larp-hle/src/benchfly.rs:212 | Boot timeout in seconds to reach the world during `LARP_DRIVE_BENCH=1` (30..=7200, default 600). |
+| `LARP_DRIVE_CAMERA` |  | crates/larp-hle/src/benchfly.rs:193 | `LARP_DRIVE_CAMERA=0` uses the legacy player-warp route instead of the detached free camera. |
+| `LARP_DRIVE_DIR` |  | crates/larp-hle/src/benchfly.rs:183 | Output folder for `tp-log.txt`, `fly-progress.txt`, and `fly-end.txt` (defaults to `LARP_DRIVE_DONE`'s parent directory). |
+| `LARP_DRIVE_DONE` |  | crates/larp-hle/src/benchfly.rs:182 | Path written with the terminal status when `LARP_DRIVE_BENCH=1` finishes or stops. |
+| `LARP_DRIVE_GOD` |  | crates/larp-hle/src/benchfly.rs:211 | `LARP_DRIVE_GOD=1` ends a legacy player-warp drive immediately on death/respawn (displacement > 50 m). |
+| `LARP_DRIVE_KEEP_DOF` |  | crates/larp-hle/src/benchfly.rs:243 | `LARP_DRIVE_KEEP_DOF=1` keeps depth of field enabled on detached camera flights; otherwise DoF is disabled via `shader_cache::ask_depth_of_field(false)`. |
+| `LARP_DRIVE_LAPS` |  | crates/larp-hle/src/benchfly.rs:196 | Number of closed-route laps for `LARP_DRIVE_BENCH=1` (1..=100, default 2). |
+| `LARP_DRIVE_SETTLE` |  | crates/larp-hle/src/benchfly.rs:197 | Settle wait in seconds at the route start before timing begins (0..=3600, default 60). |
+| `LARP_DRIVE_SPEED` |  | crates/larp-hle/src/benchfly.rs:198 | Real-time travel speed in m/s when `LARP_DRIVE_STEP` is unset (0.1..=200, default 20). |
+| `LARP_DRIVE_STEP` |  | crates/larp-hle/src/benchfly.rs:192 | Fixed distance in meters per frame boundary (0.001..=50; overrides `LARP_DRIVE_SPEED`). |
+| `LARP_DRIVE_TAPS` |  | crates/larp-hle/src/benchfly.rs:210 | `LARP_DRIVE_TAPS=0` disables periodic W/S taps in legacy player-warp mode (`LARP_DRIVE_CAMERA=0`). |
+| `LARP_DRIVE_UP` |  | crates/larp-hle/src/benchfly.rs:201 | Vertical height offset in meters above route waypoints (-100..=1000, default 6.0 or 1.5 with `LARP_STREET_ROUTE`). |
 | `LARP_DRIVER_CACHE_TRIM` |  | crates/larp-gpu/src/drivercache.rs:26 | Parses `LARP_DRIVER_CACHE_TRIM`; defaults on for NVIDIA GPUs only so non-NVIDIA hosts skip the `VirtualQuery` address-space scan. Explicit `report`, `1`, or seconds `>= 2` still work on any GPU; `0`/`off` disables. |
 | `LARP_DROP_UNBUILT_RT` |  | crates/larp-gpu/src/rt.rs:1584 | Whether a dispatch that would run over structures nothing has built is dropped: a top level of the title's structure memory not built yet ([`structure`]), or a program walking the console's structures ([`walks_unbuilt`]). On unless `LARP_DROP_UNBUILT_RT` is `0` or `off`. |
 | `LARP_DS_HAPTICS` | launcher setting | crates/larp-hle/src/modules/gameinput/haptics.rs:466 | Puts the hook in front of the mixer's output step and starts the player when enabled (on by default when a PlayStation controller is detected or connects later; `LARP_DS_HAPTICS=0` disables it). # Safety The image of `size` bytes at `base` stays mapped and nothing of it runs yet. |
@@ -343,6 +356,7 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_STALL_S` | launcher setting | crates/larp-gpu/src/stall.rs:254 | The seconds without a new frame after which the stall is said (`LARP_STALL_S`, 20 by default; 0: never). |
 | `LARP_STREAMED_FINAL_CHECK` |  | crates/larp-gpu/src/finals.rs:1007 | The class's check switch (`LARP_STREAMED_FINAL_CHECK=1`, `LARP_WCHEAP_FINAL_CHECK=1`): whether the title's bytes of final ranges stay what their first copy took. |
 | `LARP_STREAMLINE_DIR` | launcher setting | crates/larp-gpu/src/dlss.rs:753 | The model's folder (plus any Reflex 2 latewarp folder), searched after the program's own. |
+| `LARP_STREET_ROUTE` |  | crates/larp-hle/src/benchfly.rs:498 | Optional file containing 3..=512 `x y z` waypoints overriding the default closed benchmark route for `LARP_DRIVE_BENCH=1`. |
 | `LARP_SUBMIT_AHEAD` |  | crates/larp-gpu/src/submitahead.rs:62 | Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off). |
 | `LARP_SUBRENDER_WORKERS` | launcher setting | apps/larp/src/subrender.rs:746 | The recording threads to run, if more than the build's: what `LARP_SUBRENDER_WORKERS` asks for, else `most`. |
 | `LARP_SWAP_BUFFERS` |  | crates/larp-gpu/src/host.rs:14441 | The swap chain's buffers: three, or what `LARP_SWAP_BUFFERS` asks (2 to 4). With frame generation two pictures or more are presented to each of the title's, and with two buffers a present of ours waited for a buffer to come free, under the presenting side's lock, which the title's present waits for (`crate::dlssfg`): the frame it ends waited with it. Adapted from larp-amd b4cab91 (GPL-3.0). |
