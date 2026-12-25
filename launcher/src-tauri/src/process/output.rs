@@ -64,6 +64,8 @@ pub(crate) struct Output {
     pub(super) log: File,
     pub(super) status: Status,
     pub(super) history: Arc<Mutex<crate::diagnostics::History>>,
+    /// The Play session's frame time recording, taken by `execute` once the game runs.
+    pub(super) perf: Option<crate::perf_history::Pending>,
 }
 
 impl Output {

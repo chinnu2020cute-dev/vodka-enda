@@ -174,6 +174,8 @@ pub struct LaunchOptions {
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub auto_runtimes: bool,
+    /// Record each Play session's runtime and frame times (`perf_history`). Local only.
+    pub record_performance: bool,
     pub game_language: String,
     pub ultrawide: bool,
     pub disable_native_mods: bool,
@@ -234,6 +236,7 @@ impl LaunchOptions {
             disable_native_mods: defaults.disable_native_mods,
             auto_minimize: defaults.auto_minimize,
             auto_runtimes: defaults.auto_runtimes,
+            record_performance: defaults.record_performance,
             gpu_crash_diagnostics: defaults.gpu_crash_diagnostics,
             pipeline_workers: defaults.pipeline_workers,
             overlay_language: defaults.overlay_language,
@@ -256,6 +259,7 @@ impl LaunchOptions {
             disable_native_mods: local.disable_native_mods,
             auto_minimize: local.auto_minimize,
             auto_runtimes: local.auto_runtimes,
+            record_performance: local.record_performance,
             gpu_crash_diagnostics: local.gpu_crash_diagnostics,
             pipeline_workers: local.pipeline_workers,
             overlay_language: local.overlay_language.clone(),
@@ -289,6 +293,7 @@ impl Default for LaunchOptions {
             hide_pipeline_banner: false,
             auto_minimize: true,
             auto_runtimes: true,
+            record_performance: true,
             game_language: "auto".into(),
             ultrawide: false,
             disable_native_mods: false,
@@ -1068,6 +1073,19 @@ mod tests {
         let mut restored: Config = serde_json::from_value(saved).unwrap();
         assert!(!restored.launch.auto_runtimes);
         assert!(!restored.migrate_profiles());
+    }
+
+    #[test]
+    fn record_performance_defaults_on_and_stays_local() {
+        let config: Config = serde_json::from_str(r#"{"launch":{"vsync":true}}"#).unwrap();
+        assert!(config.launch.record_performance);
+        let mut off = config.launch.clone();
+        off.record_performance = false;
+        assert_eq!(off.portable().record_performance, true);
+        let restored = LaunchOptions::default().with_local_from(&off);
+        assert!(!restored.record_performance);
+        let saved = serde_json::to_value(&off).unwrap();
+        assert_eq!(saved["recordPerformance"], false);
     }
 
     #[test]

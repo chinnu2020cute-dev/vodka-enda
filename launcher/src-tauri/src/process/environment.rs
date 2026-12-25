@@ -112,6 +112,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DIAGNOSTIC",
     "LARP_CRASH_LOG",
     "LARP_CRASH_DUMP_DIR",
+    "LARP_FRAMETIMES",
     "LARP_D3D12_DEBUG",
     "LARP_STALL_S",
     "LARP_OVERLAY_LANG",
