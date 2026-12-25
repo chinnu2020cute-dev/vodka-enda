@@ -515,21 +515,46 @@ pub struct DriveCamera {
 
 #[derive(Default)]
 struct Viewport {
-    pending: Option<DriveCamera>,
+    pending: Vec<(usize, Option<DriveCamera>)>,
+    submitted: Option<DriveCamera>,
     latest: Option<DriveCamera>,
 }
 
 impl Viewport {
-    fn stage(&mut self, sample: Option<DriveCamera>) {
-        self.pending = sample;
+    fn stage_for(&mut self, key: usize, sample: Option<DriveCamera>) {
+        self.pending.retain(|(k, _)| *k != key);
+        if self.pending.len() >= 8 {
+            self.pending.remove(0);
+        }
+        self.pending.push((key, sample));
+    }
+
+    fn submit_lists(&mut self, keys: &[usize]) {
+        for &key in keys {
+            if let Some(i) = self.pending.iter().position(|(k, _)| *k == key) {
+                let (_, sample) = self.pending.remove(i);
+                if sample.is_some() {
+                    self.submitted = sample;
+                }
+            }
+        }
     }
 
     fn promote(&mut self, presented: u64) {
-        if let Some(mut sample) = self.pending.take() {
+        if let Some(mut sample) = self.submitted.take() {
             sample.presented = presented;
             self.latest = Some(sample);
         }
     }
+}
+
+/// Title-thread snapshot carried onto deferred thin-list FSR translation.
+#[derive(Clone, Copy)]
+pub(crate) struct DeferredSnapshot {
+    pub camera: Option<Camera>,
+    pub consumed: Option<crate::framewarp::ConsumedInput>,
+    pub recorded: u64,
+    pub when: std::time::Instant,
 }
 
 static VIEWPORT: OnceLock<Mutex<Viewport>> = OnceLock::new();
@@ -666,7 +691,7 @@ pub(crate) struct Dispatched {
     pub vectors_at_output: bool,
     /// Optional camera + consumed-input snapshot taken on the title thread
     /// before deferring an upscaler dispatch onto a thin-list worker.
-    pub pre_snapshot: Option<(Option<Camera>, crate::framewarp::ConsumedInput)>,
+    pub pre_snapshot: Option<DeferredSnapshot>,
 }
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
@@ -826,19 +851,17 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 
 /// Captures the title thread's camera and consumed-input state before an
 /// upscaler dispatch is deferred onto a thin-list translator thread.
-pub(crate) fn snapshot_for_deferred() -> Option<(Option<Camera>, crate::framewarp::ConsumedInput)> {
+pub(crate) fn snapshot_for_deferred() -> Option<DeferredSnapshot> {
     let fg_or_warp = generated_each() != 0 || crate::xefg::presents() || crate::framewarp::wants_inputs();
     if !fg_or_warp && VIEWPORT.get().is_none() {
         return None;
     }
-    Some((
-        CAMERA_SOURCE.get().and_then(|read| read()),
-        if fg_or_warp {
-            crate::framewarp::snapshot_consumed()
-        } else {
-            crate::framewarp::ConsumedInput::default()
-        },
-    ))
+    Some(DeferredSnapshot {
+        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        consumed: fg_or_warp.then(crate::framewarp::snapshot_consumed),
+        recorded: crate::frame::current(),
+        when: std::time::Instant::now(),
+    })
 }
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
@@ -846,22 +869,27 @@ pub(crate) fn snapshot_for_deferred() -> Option<(Option<Camera>, crate::framewar
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     if let Some(viewport) = VIEWPORT.get() {
-        let camera = d
-            .pre_snapshot
-            .map(|(c, _)| c)
-            .unwrap_or_else(|| CAMERA_SOURCE.get().and_then(|read| read()));
+        let (camera, recorded, when) = match d.pre_snapshot {
+            Some(snap) => (snap.camera, snap.recorded, snap.when),
+            None => (
+                CAMERA_SOURCE.get().and_then(|read| read()),
+                crate::frame::current(),
+                std::time::Instant::now(),
+            ),
+        };
         let sample = camera.map(|camera| {
             let [x, y, z, _] = camera.matrix[3];
             DriveCamera {
-                recorded: crate::frame::current(),
+                recorded,
                 presented: 0,
-                when: std::time::Instant::now(),
+                when,
                 position: [x, y, z],
                 forward: [0, 1, 2].map(|i| -camera.matrix[2][i]),
                 fov_degrees: camera.fov_degrees,
             }
         });
-        held(viewport).stage(sample);
+        let key = crate::list::submitted_as(title_list) as usize;
+        held(viewport).stage_for(key, sample);
     }
     if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
         return;
@@ -933,12 +961,14 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
-    let (camera, consumed) = d.pre_snapshot.unwrap_or_else(|| {
-        (
+    let (camera, consumed_opt) = match d.pre_snapshot {
+        Some(snap) => (snap.camera, snap.consumed),
+        None => (
             CAMERA_SOURCE.get().and_then(|read| read()),
-            crate::framewarp::snapshot_consumed(),
-        )
-    });
+            Some(crate::framewarp::snapshot_consumed()),
+        ),
+    };
+    let consumed = consumed_opt.unwrap_or_default();
     let inputs = Inputs {
         copies,
         render: d.render,
@@ -954,7 +984,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         camera,
         consumed,
     };
-    if crate::framewarp::active() {
+    if crate::framewarp::active() && consumed_opt.is_some() {
         let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
         crate::framewarp::publish_view(view, inputs.consumed);
     }
@@ -981,6 +1011,10 @@ fn pending_input(title_list: This, inputs: Option<Inputs>) {
 /// on the card's queue now, or held by their queue and run by the next
 /// present at the latest (`crate::queue::release_held`).
 pub(crate) fn submitted(lists: &[This]) {
+    if let Some(viewport) = VIEWPORT.get() {
+        let keys: Vec<usize> = lists.iter().map(|&l| l as usize).collect();
+        held(viewport).submit_lists(&keys);
+    }
     if !PENDING_ANY.load(Relaxed) {
         return;
     }
@@ -1618,6 +1652,9 @@ impl Presenting {
         // SAFETY: our swap chain, ordered after the current buffer's copy.
         let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
         crate::host::presented(result);
+        if result.0 == 0 && matches!(shown, Shown::Kept) {
+            drive_present();
+        }
         if adaptive_flip_failed(self.flip_queue.is_some(), result) {
             if let Some(host) = crate::host::host() {
                 // SAFETY: a query on the live host device.
@@ -3302,12 +3339,12 @@ mod tests {
     }
 
     #[test]
-    fn drive_viewport_promotes_pending_sample_on_present() {
+    fn drive_viewport_promotes_submitted_real_frame_only() {
         let mut vp = super::Viewport::default();
         vp.promote(1);
         assert!(vp.latest.is_none());
 
-        let sample = super::DriveCamera {
+        let s1 = super::DriveCamera {
             recorded: 10,
             presented: 0,
             when: std::time::Instant::now(),
@@ -3315,16 +3352,43 @@ mod tests {
             forward: [0.0, 1.0, 0.0],
             fov_degrees: 60.0,
         };
-        vp.stage(Some(sample));
+        let s2 = super::DriveCamera {
+            recorded: 11,
+            position: [4.0, 5.0, 6.0],
+            ..s1
+        };
+        // Staged but unsubmitted list must not promote.
+        vp.stage_for(100, Some(s1));
+        vp.promote(11);
         assert!(vp.latest.is_none());
 
+        // Second list submitted out of recording order promotes only submitted pose.
+        vp.stage_for(200, Some(s2));
+        vp.submit_lists(&[200]);
         vp.promote(12);
-        let latest = vp.latest.expect("pending sample promoted");
-        assert_eq!(latest.recorded, 10);
+        let latest = vp.latest.expect("submitted sample promoted");
+        assert_eq!(latest.recorded, 11);
         assert_eq!(latest.presented, 12);
-        assert_eq!(latest.position, [1.0, 2.0, 3.0]);
+        assert_eq!(latest.position, [4.0, 5.0, 6.0]);
 
+        // `None` sample for a list must not clear an already-submitted real camera.
+        vp.stage_for(300, Some(s1));
+        vp.submit_lists(&[300]);
+        vp.stage_for(400, None);
+        vp.submit_lists(&[400]);
         vp.promote(13);
-        assert_eq!(vp.latest.unwrap().presented, 12);
+        let latest2 = vp.latest.unwrap();
+        assert_eq!(latest2.recorded, 10);
+        assert_eq!(latest2.presented, 13);
+
+        // Duplicate promote is a no-op.
+        vp.promote(14);
+        assert_eq!(vp.latest.unwrap().presented, 13);
+
+        // Overwriting an unsubmitted list replaces its staged camera cleanly.
+        vp.stage_for(100, Some(s2));
+        vp.submit_lists(&[100]);
+        vp.promote(15);
+        assert_eq!(vp.latest.unwrap().position, [4.0, 5.0, 6.0]);
     }
 }

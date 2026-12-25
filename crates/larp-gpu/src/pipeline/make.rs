@@ -885,8 +885,8 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 ///   patching makes a pipeline's first use outlast the 30 s watchdog.
 /// - `LARP_FEED_WATCHDOG=1` (`on`/`true`/`yes`): opt-in override for capture
 ///   and debugging sessions.
-/// - `LARP_PIX` set (and not `0`/`off`): PIX captures can stall frames past
-///   30 s.
+/// - `LARP_PIX` enabled (not unset/empty/`0`/`off`/`false`/`no`, matching
+///   `crate::pix::env_enabled`): PIX captures can stall frames past 30 s.
 /// - `renderdoc.dll` loaded in-process (checked each tick in [`feeder`] so
 ///   both launch-time injection and late attach are covered): serializing a
 ///   multi-GB 4K DXR `.rdc` stalls `Present` past 30 s.
@@ -895,12 +895,6 @@ fn parse_feed_watchdog_env(val: Option<&str>) -> bool {
         val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
         Some("1" | "on" | "true" | "yes")
     )
-}
-
-fn parse_pix_enabled(val: Option<&str>) -> bool {
-    val.map(str::trim).is_some_and(|v| {
-        !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
 }
 
 fn env_feeds_always_reason() -> Option<&'static str> {
@@ -912,7 +906,7 @@ fn env_feeds_always_reason() -> Option<&'static str> {
             Some("GPU-based validation is on")
         } else if parse_feed_watchdog_env(std::env::var("LARP_FEED_WATCHDOG").ok().as_deref()) {
             Some("LARP_FEED_WATCHDOG is on")
-        } else if parse_pix_enabled(std::env::var("LARP_PIX").ok().as_deref()) {
+        } else if crate::pix::env_enabled(std::env::var("LARP_PIX").ok().as_deref()) {
             Some("LARP_PIX is set")
         } else {
             None
@@ -1129,7 +1123,7 @@ fn tell_episode() {
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
+/// waits for one, or all the time ([`feeds_always_reason`]) (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
 ///
@@ -2813,11 +2807,13 @@ mod tests {
         assert!(!parse_feed_watchdog_env(None));
         assert!(!parse_feed_watchdog_env(Some("0")));
         assert!(!parse_feed_watchdog_env(Some("off")));
-        assert!(parse_pix_enabled(Some("1")));
-        assert!(parse_pix_enabled(Some("gpu")));
-        assert!(!parse_pix_enabled(None));
-        assert!(!parse_pix_enabled(Some("")));
-        assert!(!parse_pix_enabled(Some("0")));
-        assert!(!parse_pix_enabled(Some("off")));
+        assert!(crate::pix::env_enabled(Some("1")));
+        assert!(crate::pix::env_enabled(Some("gpu")));
+        assert!(!crate::pix::env_enabled(None));
+        assert!(!crate::pix::env_enabled(Some("")));
+        assert!(!crate::pix::env_enabled(Some("0")));
+        assert!(!crate::pix::env_enabled(Some("off")));
+        assert!(!crate::pix::env_enabled(Some("false")));
+        assert!(!crate::pix::env_enabled(Some("no")));
     }
 }

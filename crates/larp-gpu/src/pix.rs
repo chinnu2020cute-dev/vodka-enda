@@ -37,9 +37,17 @@ fn installed() -> Option<PathBuf> {
         .max()
 }
 
+/// Parses `LARP_PIX`: unset, empty, or `0`/`off`/`false`/`no` disables PIX
+/// library loading and continuous watchdog feeding.
+pub(crate) fn env_enabled(val: Option<&str>) -> bool {
+    val.map(str::trim).is_some_and(|v| {
+        !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
 /// Loads the capture libraries if the switch is set; says which, or why not.
 pub(crate) fn load() {
-    if std::env::var_os("LARP_PIX").is_none() {
+    if !env_enabled(std::env::var("LARP_PIX").ok().as_deref()) {
         return;
     }
     let Some(folder) = installed() else {

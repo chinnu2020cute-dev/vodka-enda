@@ -4,6 +4,7 @@
 //! GPL-3.0-or-later). Use vodka-rdna's existing camera reader for independent validation.
 use super::{CALL_WAIT, Image, Route, distance, dot, in_world, pack, titlecalls, yaw_rows};
 use larp_loader::callhook::{self, Regs};
+use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ const FOCUS: usize = 0x275_ff60;
 const POPULATION: usize = 0x275_ff90;
 const CLEAR_POPULATION: usize = 0x275_ffc0;
 const CLEAR_FOCUS: usize = 0x588_5500;
-const BUILD: &str = "b99f876b74d4a77f";
+pub(super) const BUILD: &str = "b99f876b74d4a77f";
 const HISTORY: usize = 24;
 type Point = [f32; 3];
 
@@ -81,6 +82,7 @@ struct Transform {
 }
 const _: () = assert!(size_of::<Transform>() == 64);
 
+#[derive(Clone, Copy)]
 struct Shot {
     transform: Transform,
     pos: Vector,
@@ -100,6 +102,7 @@ impl Shot {
 
 struct Camera {
     shot: Option<Shot>,
+    stopping: bool,
     poses: [Pose; HISTORY],
     next: usize,
     len: usize,
@@ -115,6 +118,7 @@ impl Camera {
         };
         Self {
             shot: None,
+            stopping: false,
             poses: [EMPTY; HISTORY],
             next: 0,
             len: 0,
@@ -156,7 +160,13 @@ impl Camera {
     }
 }
 static CAMERA: Mutex<Camera> = Mutex::new(Camera::new());
+/// Serializes foreign streaming/population calls against `Flight::release`
+/// without holding `CAMERA` across title code.
+static CALL_LOCK: Mutex<()> = Mutex::new(());
 static BASE: OnceLock<usize> = OnceLock::new();
+thread_local! {
+    static IN_VIEW: Cell<bool> = const { Cell::new(false) };
+}
 fn lock() -> std::sync::MutexGuard<'static, Camera> {
     CAMERA.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -178,16 +188,41 @@ pub(super) fn publish(
 // viewport builder. RCX is its 16-byte aligned, writable camera frame.
 unsafe extern "C" fn viewport(regs: *mut Regs) {
     let Some(&base) = BASE.get() else { return };
-    let mut state = lock();
-    let Some(shot) = &state.shot else { return };
+    if IN_VIEW.with(|f| f.replace(true)) {
+        return;
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_VIEW.with(|f| f.set(false));
+        }
+    }
+    let _reset = Reset;
+    let shot = {
+        let state = lock();
+        if state.stopping {
+            return;
+        }
+        let Some(shot) = state.shot else { return };
+        shot
+    };
     // SAFETY: the loader owns the saved registers for this callback.
     let dst = unsafe { (*regs).rcx as *mut u8 };
     if dst.is_null() || !(dst as usize).is_multiple_of(16) {
         return;
     }
+    let _call = CALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut state = lock();
+        if state.stopping || state.shot.is_none() {
+            return;
+        }
+        state.written = state.written.saturating_add(1);
+    }
     // SAFETY: install validated this title version, writable globals and handlers.
     // These are the game's aligned position/velocity APIs, called during its own
-    // viewport update. Keep the streamer's focus on the view, never on a moving ped.
+    // viewport update without holding `CAMERA`. Keep the streamer's focus on the
+    // view, never on a moving ped.
     unsafe {
         shot.write(dst);
         shot.write((base + ACTIVE) as *mut u8);
@@ -199,7 +234,6 @@ unsafe extern "C" fn viewport(regs: *mut Regs) {
         focus(&shot.pos, &shot.velocity);
         population(&shot.pos, &shot.velocity, PRIORITY);
     }
-    state.written = state.written.saturating_add(1);
 }
 
 /// Only the drive thread owns this guard. Restore ordinary streaming on every exit.
@@ -221,14 +255,17 @@ impl Flight {
             if state.shot.is_none() {
                 return Ok(());
             }
-            let count = state.written;
-            *state = Camera::new();
-            count
+            // Stop viewport() from re-applying the shot immediately, but keep
+            // `state.shot` until `run_on_main` succeeds so Drop can retry if needed.
+            state.stopping = true;
+            state.written
         };
         if count == 0 {
+            *lock() = Camera::new();
             return Err("STOP: viewport builder never applied the camera".into());
         }
-        titlecalls::run_on_main("release benchmark camera", CALL_WAIT, move || {
+        let ran = titlecalls::run_on_main("release benchmark camera", CALL_WAIT, move || {
+            let _call = CALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: same supported image as viewport(), now on the update thread.
             // Active camera pose is recomputed by the game during this update.
             unsafe {
@@ -240,9 +277,17 @@ impl Flight {
                 ((base + DELTA) as *mut Vector).write_volatile(Vector::default());
                 ((base + VELOCITY) as *mut Vector).write_volatile(Vector::default());
             }
-        })?;
-        tracing::info!(count, "drive camera released and streaming focus restored");
-        Ok(())
+        });
+        match ran {
+            Ok(_) => {
+                *lock() = Camera::new();
+                tracing::info!(count, "drive camera released and streaming focus restored");
+                Ok(())
+            }
+            Err(why) => Err(format!(
+                "{why}; streaming focus and population priority remain pinned pending retry"
+            )),
+        }
     }
 }
 impl Drop for Flight {

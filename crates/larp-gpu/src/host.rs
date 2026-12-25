@@ -16575,7 +16575,11 @@ impl Host {
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                let present_result = p.swap_chain.Present(sync_interval, flags);
+                presented(present_result);
+                if present_result.0 == 0 {
+                    crate::dlssfg::drive_present();
+                }
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
@@ -16942,7 +16946,6 @@ static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 pub(crate) fn presented(result: windows::core::HRESULT) {
     record_present(result, || {
         crate::overlay::perf::presented();
-        crate::dlssfg::drive_present();
     });
 }
 

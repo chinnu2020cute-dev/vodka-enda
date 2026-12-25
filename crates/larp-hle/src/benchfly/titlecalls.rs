@@ -44,10 +44,12 @@ const STARTED: u8 = 1;
 const CANCELLED: u8 = 2;
 
 struct Job {
+    id: u64,
     what: &'static str,
     run: Box<dyn FnOnce() + Send>,
 }
 
+static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 static QUEUE: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 /// Jobs queued and not yet taken (looked at before the lock, every frame).
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
@@ -251,12 +253,13 @@ pub(super) fn run_on_main<T: Send + 'static>(
         let value = job();
         let _ = tx.send((value, FRAMES.load(Ordering::Relaxed)));
     });
+    let job_id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
     // Counted first, so the count is never below the queue's length.
     QUEUED.fetch_add(1, Ordering::AcqRel);
     QUEUE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back(Job { what, run });
+        .push_back(Job { id: job_id, what, run });
     let asked = Instant::now();
     let got = match rx.recv_timeout(timeout) {
         Err(RecvTimeoutError::Timeout) => {
@@ -264,6 +267,11 @@ pub(super) fn run_on_main<T: Send + 'static>(
                 .compare_exchange(WAITING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = q.iter().position(|j| j.id == job_id) {
+                    q.remove(pos);
+                    QUEUED.fetch_sub(1, Ordering::AcqRel);
+                }
                 return Err(format!(
                     "{what}: not taken by the main thread within {} ms (no per-frame update meanwhile: a menu, a load, a pause?; {} boundaries so far); cancelled, so it never runs",
                     timeout.as_millis(),

@@ -470,7 +470,7 @@ struct DeferredDispatch {
     title: DispatchUpscale,
     ctx_flags: u32,
     runtime: Arc<Runtime>,
-    fg_snapshot: Option<(Option<crate::dlssfg::Camera>, crate::framewarp::ConsumedInput)>,
+    fg_snapshot: Option<crate::dlssfg::DeferredSnapshot>,
 }
 
 // SAFETY: `title` is a POD copy whose non-null COM resource pointers are

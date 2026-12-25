@@ -155,13 +155,28 @@ struct Plan {
 }
 
 fn parse_shot_marks(raw: &str, route_len: f64) -> Vec<f64> {
-    let mut marks: Vec<f64> = raw
-        .split(',')
-        .filter_map(|s| s.trim().parse::<f64>().ok())
-        .filter(|&m| m.is_finite() && m > 0.0 && m < route_len)
-        .collect();
+    let mut marks: Vec<f64> = Vec::new();
+    for tok in raw.split(',') {
+        let s = tok.trim();
+        if s.is_empty() {
+            continue;
+        }
+        match s.parse::<f64>() {
+            Ok(m) if m.is_finite() && m > 0.0 && m < route_len => marks.push(m),
+            Ok(m) => {
+                tracing::warn!(mark = %s, parsed = m, route_len, "LARP_DRIVE_SHOTS: ignoring out-of-range mark");
+            }
+            Err(_) => {
+                tracing::warn!(mark = %s, "LARP_DRIVE_SHOTS: ignoring unparseable mark");
+            }
+        }
+    }
     marks.sort_by(f64::total_cmp);
+    let before = marks.len();
     marks.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+    if marks.len() < before {
+        tracing::warn!(dropped = before - marks.len(), "LARP_DRIVE_SHOTS: deduplicated marks within 1 m");
+    }
     marks
 }
 
@@ -239,9 +254,19 @@ pub unsafe fn install(base: usize, hash: &str) {
     if !on() {
         return;
     }
-    // SAFETY: the caller's promise.
-    unsafe { titlecalls::install(base) };
     let plan = plan();
+    if !hash.starts_with(camera::BUILD) {
+        let why = format!("unknown title build for drive benchmark (hash={hash})");
+        tracing::error!(%why, "drive bench refused before hooking");
+        if let Some(dir) = &plan.dir {
+            TpLog {
+                dir: Some(dir.clone()),
+            }
+            .say(&format!("STOP: {why}"));
+        }
+        request_exit(&plan, &format!("STOP: {why}"));
+        return;
+    }
     if plan.detached {
         let installed = title_image().and_then(|image| {
             if image.base != base {
@@ -252,6 +277,12 @@ pub unsafe fn install(base: usize, hash: &str) {
         });
         if let Err(why) = installed {
             tracing::error!(%why, "drive camera unavailable");
+            if let Some(dir) = &plan.dir {
+                TpLog {
+                    dir: Some(dir.clone()),
+                }
+                .say(&format!("STOP: {why}"));
+            }
             request_exit(&plan, &format!("STOP: {why}"));
             return;
         }
@@ -262,6 +293,8 @@ pub unsafe fn install(base: usize, hash: &str) {
             );
         }
     }
+    // SAFETY: build hash matched and camera (if detached) installed; caller guarantees no title thread yet.
+    unsafe { titlecalls::install(base) };
     tracing::info!(
         "drive bench (LARP_DRIVE_BENCH=1): laps {}, {}, up {} m, settle {} s, taps during the fly {}, boot limit {} s, folder {}, done file {}",
         plan.laps,
@@ -611,11 +644,20 @@ fn drive(plan: &Plan, log: &TpLog) -> Result<String, String> {
         blake3::hash(pts.as_bytes())
     };
     log.say(&format!("viewport check required route_blake3={route_hash}"));
-    let shots = plan
+    let shots: Vec<f64> = plan
         .shots
         .iter()
         .copied()
-        .filter(|&m| m > 0.0 && m < route.length)
+        .filter(|&m| {
+            let keep = m > 0.0 && m < route.length;
+            if !keep {
+                log.say(&format!(
+                    "LARP_DRIVE_SHOTS: skipping mark {m:.1} m (outside route 0..{:.1} m)",
+                    route.length
+                ));
+            }
+            keep
+        })
         .collect();
     let (shared, reporter) =
         match fly_start(&route, fly_plan, start, plan.dir.clone(), log.dir.clone(), shots) {
@@ -1653,6 +1695,11 @@ fn fly_start(
             .join(" ; "),
     );
     let started = format!("fly: {mode} from {}, {total:.1} m in all", xyz(route.points[0]));
+    let init_at = [
+        route.points[0][0],
+        route.points[0][1],
+        route.points[0][2] + plan.up,
+    ];
     let shared = Arc::new(FlyShared {
         detached: plan.detached,
         view_valid: AtomicBool::new(false),
@@ -1666,7 +1713,7 @@ fn fly_start(
         elapsed: std::sync::OnceLock::new(),
         travelled: AtomicU64::new(0f64.to_bits()),
         lap: AtomicU32::new(0),
-        at: [0, 1, 2].map(|_| AtomicU32::new(0)),
+        at: init_at.map(|v| AtomicU32::new(v.to_bits())),
         drift: AtomicU32::new(0),
         drift_most: AtomicU32::new(0),
         gap_most_us: AtomicU64::new(0),
@@ -1717,7 +1764,7 @@ fn fly_start(
             return false;
         }
         let now = Instant::now();
-        let ticks = s.frames.fetch_add(1, Ordering::Relaxed) + 1;
+        let ticks = s.frames.load(Ordering::Relaxed) + 1;
         let start = *first.get_or_insert(now);
         let elapsed = last.map_or(Duration::ZERO, |l| now.duration_since(l));
         if let Some(l) = last {
@@ -1801,10 +1848,15 @@ fn fly_start(
                     xyz(world(now_t.local, now_t.cell))
                 ));
                 if guard || detached {
+                    let why_flag = if detached {
+                        "detached camera flight"
+                    } else {
+                        "LARP_DRIVE_GOD=1"
+                    };
                     s.end(
                         FLY_FAILED,
                         format!(
-                            "failed: a death or respawn was seen (LARP_DRIVE_GOD=1 ends a polluted fly at once) unix={:.3} frame {frame}",
+                            "failed: a death or respawn was seen ({why_flag} ends a polluted fly at once) unix={:.3} frame {frame}",
                             unix_now()
                         ),
                     );
@@ -1852,6 +1904,8 @@ fn fly_start(
         for (a, v) in s.at.iter().zip(p) {
             a.store(v.to_bits(), Ordering::Relaxed);
         }
+        // Release-publish `frames` only after `s.at` holds this frame's target.
+        s.frames.fetch_add(1, Ordering::Release);
         set_last = Some(p);
         if done {
             // Use the first and last route callbacks, excluding the monitor's polling delay.
@@ -2041,13 +2095,30 @@ fn fly_report(
     let mut view = ViewCheck::default();
     let began = Instant::now();
     let (mut told, mut written, mut last_lap, mut next_shot) = (0usize, None::<Instant>, 0u32, 0usize);
+    if !shots.is_empty() && folder.is_none() {
+        tracing::warn!(
+            count = shots.len(),
+            "LARP_DRIVE_SHOTS set without LARP_DRIVE_DIR or LARP_DRIVE_DONE; skipping screenshots"
+        );
+    }
     let (mut focus_last, mut focus_sum, mut focus_n, mut focus_most) = (0f32, 0f64, 0u64, 0f32);
     loop {
         sleep(Duration::from_millis(100));
-        let ended = s.state.load(Ordering::Acquire) != FLY_RUNNING;
-        if !ended && s.lap.load(Ordering::Relaxed) == 1 && next_shot < shots.len() {
-            let travelled = f64::from_bits(s.travelled.load(Ordering::Relaxed));
-            if travelled >= shots[next_shot] {
+        let ended_state = s.state.load(Ordering::Acquire);
+        let ended = ended_state != FLY_RUNNING;
+        let finished = ended_state == FLY_FINISHED;
+        let lap_now = s.lap.load(Ordering::Relaxed);
+        let in_or_past_lap1 = lap_now == 1 || lap_now > 1 || (finished && last_lap >= 1);
+        if in_or_past_lap1 && next_shot < shots.len() {
+            let travelled = if lap_now > 1 || finished {
+                s.length
+            } else {
+                f64::from_bits(s.travelled.load(Ordering::Relaxed))
+            };
+            while next_shot < shots.len()
+                && travelled >= shots[next_shot]
+                && !larp_gpu::capture::shot_pending()
+            {
                 let mark = shots[next_shot];
                 if let Some(dir) = folder {
                     let file = dir.join(format!("shot_{}m.png", mark.round() as u32));
@@ -2056,11 +2127,17 @@ fn fly_report(
                         "shot requested at {mark:.1} m (actual {travelled:.1} m) -> {}",
                         file.display()
                     ));
+                    next_shot += 1;
+                    // Wait for Present to consume this slot before queuing another mark.
+                    break;
                 }
                 next_shot += 1;
             }
         }
-        if !ended && (s.detached || began.elapsed() >= Duration::from_secs(5)) {
+        if !ended
+            && s.frames.load(Ordering::Acquire) > 0
+            && (s.detached || began.elapsed() >= Duration::from_secs(5))
+        {
             let camera = larp_gpu::dlssfg::drive_camera();
             if let Some(viewport) = view.observe(s.at(), camera, Instant::now(), |c| {
                 !s.detached || camera::matches(c)
@@ -2076,6 +2153,9 @@ fn fly_report(
             }
         }
         if ended {
+            if let Some(elapsed) = s.elapsed.get() {
+                tp.say(&format!("fly elapsed {:.3} s (frame callbacks)", elapsed.as_secs_f64()));
+            }
             tp.say(&view.summary());
             tp.say(&format!(
                 "detached={} camera mismatches={}",
@@ -2200,7 +2280,36 @@ mod tests {
 
     #[test]
     fn parse_shot_marks_filters_sorts_and_dedups() {
-        let got = parse_shot_marks("2100, 300, -10, nan, 300.4, 5000, 1100, 0", 4698.6);
+        let got = parse_shot_marks("2100, , 300, -10, nan, inf, 300.4, 4698.6, 5000, 1100, 0", 4698.6);
         assert_eq!(got, vec![300.0, 1100.0, 2100.0]);
+        assert!(parse_shot_marks("", 4698.6).is_empty());
+        assert!(parse_shot_marks("4698.6", 4698.6).is_empty());
+    }
+
+    #[test]
+    fn view_check_does_not_latch_stall_when_first_target_is_real_start() {
+        let mut view = ViewCheck::default();
+        let now = Instant::now();
+        let cam = |pos: [f32; 3], presented: u64| larp_gpu::dlssfg::DriveCamera {
+            recorded: presented,
+            presented,
+            when: now,
+            position: pos,
+            forward: [0.0, 1.0, 0.0],
+            fov_degrees: 60.0,
+        };
+        for i in 0..10u64 {
+            let p = [-690.2f32, 170.8 + (i as f32) * 4.0, 9.7];
+            assert!(view.observe(p, Some(cam(p, i + 1)), now, |_| true).is_none());
+        }
+        assert!(!view.stalled);
+        assert!(view.valid());
+
+        // Reproduces the uninitialized [0, 0, 0] anchor bug that latched stalled=true.
+        let mut bad = ViewCheck::default();
+        let start = [-690.2f32, 170.8, 9.7];
+        assert!(bad.observe([0.0, 0.0, 0.0], Some(cam(start, 1)), now, |_| true).is_none());
+        assert!(bad.observe(start, Some(cam(start, 2)), now, |_| true).is_none());
+        assert!(bad.stalled);
     }
 }

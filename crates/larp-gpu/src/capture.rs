@@ -258,6 +258,11 @@ pub fn shoot(path: PathBuf) {
     *SHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
 }
 
+/// Whether a requested [`shoot`] frame has not yet been consumed by Present.
+pub fn shot_pending() -> bool {
+    SHOT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 pub(crate) fn take_shot() -> Option<PathBuf> {
     SHOT.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
