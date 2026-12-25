@@ -3129,7 +3129,7 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
-pub use thin::translators_awaited;
+pub use thin::{translators_awaited, wait_while_translators_awaited};
 /// Demand boosts granted to translators since start (hitch reports).
 pub(crate) use thin::boosts as thin_boosts;
 /// Queue an external operation onto an open thin list in command order.
