@@ -54,7 +54,7 @@ mod upload;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -80,6 +80,37 @@ const SPARE_IDLE_MS: u64 = 5_000;
 /// free after the world loaded. In 4 MiB heaps: 39 heaps holding 15-38 MB
 /// free, about 90 MB back to the texture streamer, fps unchanged (#5692).
 const FIXED_TILE_HEAP: u64 = 4 << 20;
+/// Larger fixed tile heaps on GPUs with >= [`SMALL_CARD`] VRAM to reduce
+/// heap-object churn from ray-tracing structures and positions.
+const LARGE_FIXED_TILE_HEAP: u64 = 32 << 20;
+
+fn parse_large_tile_heaps(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether cards with >= [`SMALL_CARD`] VRAM use 32 MiB [`Kind::CardTilesFixed`]
+/// heaps with background spare pre-growth (`LARP_LARGE_TILE_HEAPS`, default on;
+/// `0`/`off`/`false`/`no` keeps 4 MiB heaps and disables spare pre-growth).
+fn large_tile_heaps_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_large_tile_heaps(std::env::var("LARP_LARGE_TILE_HEAPS").ok().as_deref()))
+}
+
+fn fixed_tile_heap_for(dedicated: u64, enabled: bool) -> u64 {
+    if enabled && dedicated >= SMALL_CARD { LARGE_FIXED_TILE_HEAP } else { FIXED_TILE_HEAP }
+}
+
+fn fixed_tile_heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&size) = SIZE.get() {
+        return size;
+    }
+    let Some(host) = crate::host::host() else { return FIXED_TILE_HEAP };
+    *SIZE.get_or_init(|| fixed_tile_heap_for(host.adapter_memory(), large_tile_heaps_enabled()))
+}
 
 /// Whether geometry's heaps are sized for a tight card: by the effective
 /// budget (`crate::cardmem::tight_budget`), else by the card's own memory
@@ -165,7 +196,7 @@ fn heap_size_of(kind: Kind) -> u64 {
 
 fn heap_size_of_with(kind: Kind, automatic: impl FnOnce() -> u64, geometry: impl FnOnce() -> (u64, bool)) -> u64 {
     match kind {
-        Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        Kind::CardTilesFixed => fixed_tile_heap_size(),
         Kind::CardGeometryTiles => {
             let (chunk, tight) = geometry();
             geometry_heap_size(chunk, tight)
@@ -245,9 +276,8 @@ static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool {
     heaps: Vec::new(), growth: Growth::Ready, flow: upload::Flow::ZERO,
 } }; KINDS]);
 
-/// Buffers placed, buffers given back, pieces lost (a buffer that took no
-/// private data), heaps released.
-static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Buffers placed, buffers given back, heaps released.
+static COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -419,6 +449,80 @@ enum Purpose {
     Normal,
     Warm,
     Refill,
+    CardTileSpare,
+}
+
+/// Minimum local VRAM headroom kept above a pre-grown 32 MiB fixed-tile spare.
+const CARD_TILE_SPARE_HEADROOM: u64 = 512 << 20;
+
+fn card_tile_spare_room(memory: Option<[u64; 4]>) -> bool {
+    memory.is_some_and(|[budget, used, ..]| budget > 0 && used.saturating_add(CARD_TILE_SPARE_HEADROOM) <= budget)
+}
+
+fn card_tile_spare_wanted(
+    dedicated: u64,
+    free_bytes: u64,
+    empty_heaps: usize,
+    pressure: bool,
+    memory: Option<[u64; 4]>,
+    enabled: bool,
+) -> bool {
+    if !enabled || dedicated < SMALL_CARD || pressure || empty_heaps > 0 {
+        return false;
+    }
+    let block = fixed_tile_heap_for(dedicated, enabled);
+    if free_bytes >= block {
+        return false;
+    }
+    memory.is_some_and(|[budget, used, ..]| {
+        budget > 0 && used.saturating_add(block).saturating_add(CARD_TILE_SPARE_HEADROOM) <= budget
+    })
+}
+
+fn needs_card_tile_spare(pool: &Pool, block: u64) -> bool {
+    !PRESSURE.load(Ordering::Relaxed)
+        && pool.growth == Growth::Ready
+        && block >= LARGE_FIXED_TILE_HEAP
+        && pool.heaps.iter().flatten().all(|h| !h.empty())
+        && pool.heaps.iter().flatten().map(|h| h.free_bytes).sum::<u64>() < block
+}
+
+fn request_card_tile_growth(device: &ID3D12Device) {
+    use std::sync::{OnceLock, mpsc};
+    static WORKER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let device = device.clone();
+        let work = move || {
+            while rx.recv().is_ok() {
+                let i = Kind::CardTilesFixed as usize;
+                let _growth = GROWTH[i].lock().unwrap_or_else(|e| e.into_inner());
+                let Some(host) = crate::host::host() else { continue };
+                let enabled = large_tile_heaps_enabled();
+                let dedicated = host.adapter_memory();
+                let block = fixed_tile_heap_for(dedicated, enabled);
+                let (free_bytes, empty_heaps, ready) = {
+                    let pools = pools();
+                    let pool = &pools[i];
+                    let free_bytes: u64 = pool.heaps.iter().flatten().map(|h| h.free_bytes).sum();
+                    let empty_heaps = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
+                    (free_bytes, empty_heaps, pool.growth == Growth::Ready)
+                };
+                if !ready {
+                    continue;
+                }
+                let pressure = PRESSURE.load(Ordering::Relaxed);
+                let memory = host.video_memory();
+                if card_tile_spare_wanted(dedicated, free_bytes, empty_heaps, pressure, memory, enabled) {
+                    let _ = grow_sized(&device, Kind::CardTilesFixed, 0, block, Purpose::CardTileSpare);
+                }
+            }
+        };
+        std::thread::Builder::new().name("larp-tile-heaps".into()).spawn(work).ok().map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.try_send(());
+    }
 }
 
 fn publish_warm(holding: bool, pressure: bool, total: usize, empty: usize) -> bool {
@@ -502,9 +606,27 @@ fn cold_spare(
         .map(|(i, _)| i)
 }
 
+/// Whether the PC is short of memory: under 2 GiB of free RAM or commit, until
+/// both are back at 3 GiB. Sampled once a second ([`second`]).
+fn ram_short() -> bool {
+    static SHORT: AtomicBool = AtomicBool::new(false);
+    let free = crate::host::available_physical_ram().zip(crate::host::available_commit_headroom());
+    let short = ram_short_after(SHORT.load(Ordering::Relaxed), free);
+    SHORT.store(short, Ordering::Relaxed);
+    short
+}
+
+fn ram_short_after(previous: bool, free: Option<(u64, u64)>) -> bool {
+    let Some((physical, commit)) = free else { return previous };
+    commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
+}
+
 /// Trim one cold spare per tick, or all empty uploads under memory pressure.
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
+    if ram_short() {
+        crate::mips::trim_read_pool();
+    }
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }
@@ -641,9 +763,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             } else {
                 one && kind == Kind::Upload && len >= MOST / 2 && needs_room(pool)
             };
+            let tile_ahead = kind == Kind::CardTilesFixed && needs_card_tile_spare(pool, fixed_tile_heap_size());
             drop(pools);
             if ahead {
                 request_growth(device);
+            }
+            if tile_ahead {
+                request_card_tile_growth(device);
             }
             return Some(result);
         }
@@ -660,16 +786,22 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     let made = grow(device, kind, len)?;
     drop(growth);
-    let ahead = if active {
+    let (ahead, tile_ahead) = if active {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         pool.flow.missed();
-        after_take(pool, len, block)
+        (after_take(pool, len, block), false)
+    } else if kind == Kind::CardTilesFixed {
+        let pools = pools();
+        (false, needs_card_tile_spare(&pools[kind as usize], fixed_tile_heap_size()))
     } else {
-        one && kind == Kind::Upload && len >= MOST / 2 && heap_size_of(kind) - len < 2 * MOST
+        (one && kind == Kind::Upload && len >= MOST / 2 && heap_size_of(kind) - len < 2 * MOST, false)
     };
     if ahead {
         request_growth(device);
+    }
+    if tile_ahead {
+        request_card_tile_growth(device);
     }
     Some(made)
 }
@@ -733,14 +865,26 @@ fn grow_sized(
     };
     // The driver can take longer than a maintenance tick. This sample
     // already includes the new heap. Never charge for it a second time.
-    if purpose != Purpose::Normal && !warm_room(
-        crate::host::host().and_then(|h| h.video_memory()),
-        crate::host::available_physical_ram(), crate::host::available_commit_headroom(), false,
-    ) {
-        if purpose == Purpose::Refill {
-            pools()[kind as usize].flow.denied(crate::host::now_ms());
+    match purpose {
+        Purpose::Normal => {}
+        Purpose::Warm | Purpose::Refill => {
+            if !warm_room(
+                crate::host::host().and_then(|h| h.video_memory()),
+                crate::host::available_physical_ram(),
+                crate::host::available_commit_headroom(),
+                false,
+            ) {
+                if purpose == Purpose::Refill {
+                    pools()[kind as usize].flow.denied(crate::host::now_ms());
+                }
+                return None;
+            }
         }
-        return None;
+        Purpose::CardTileSpare => {
+            if !card_tile_spare_room(crate::host::host().and_then(|h| h.video_memory())) {
+                return None;
+            }
+        }
     }
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
@@ -778,6 +922,11 @@ fn grow_sized(
             Purpose::Refill => {
                 let target = pool.flow.target(crate::host::now_ms(), nominal);
                 !pressure && !holding && space(pool).needs(target, nominal)
+            }
+            Purpose::CardTileSpare => {
+                let empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
+                let free_bytes: u64 = pool.heaps.iter().flatten().map(|h| h.free_bytes).sum();
+                !pressure && empty == 0 && free_bytes < size
             }
             Purpose::Normal => unreachable!(),
         };
@@ -860,7 +1009,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
         crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        COUNT[2].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
 }
@@ -1004,6 +1153,16 @@ mod tests {
     }
 
     #[test]
+    fn card_tile_spare_room_checks_local_vram_only() {
+        let headroom = CARD_TILE_SPARE_HEADROOM;
+        let budget = 8 << 30;
+        assert!(card_tile_spare_room(Some([budget, budget - headroom, 0, 0])));
+        assert!(!card_tile_spare_room(Some([budget, budget - headroom + 1, 16 << 30, 0])));
+        assert!(!card_tile_spare_room(Some([0, 0, 16 << 30, 0])));
+        assert!(!card_tile_spare_room(None));
+    }
+
+    #[test]
     fn prewarm_rechecks_budget_before_creation_and_capacity_at_publication() {
         let limit = 6 << 30;
         let ram = Some(5 << 30);
@@ -1068,7 +1227,7 @@ mod tests {
         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert_eq!(Kind::CardGeometryTiles as usize, KINDS - 1);
-        assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
+        assert_eq!(heap_size_of(Kind::CardTilesFixed), fixed_tile_heap_size());
         assert_eq!(heap_size_of(Kind::Card), heap_size());
         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
         assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
@@ -1078,8 +1237,9 @@ mod tests {
         assert!(FIXED_TILE_HEAP >= 4 * (1 << 20));
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::CardTilesFixed);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 64 << 10), Kind::CardTilesFixed);
-        // Anything larger than a fixed heap keeps the card's buffer heaps.
-        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
+        // Anything larger than a fixed heap keeps the card's buffer heaps: past the large
+        // size, as a test that made the host first gives a card of 10 GiB or more those.
+        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, LARGE_FIXED_TILE_HEAP + STEP), Kind::Card);
         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
     }
 
@@ -1114,6 +1274,72 @@ mod tests {
     }
 
     #[test]
+    fn short_memory_needs_both_headrooms_to_recover() {
+        let gib = 1 << 30;
+        for sample in [(gib, 8 * gib), (8 * gib, gib)] {
+            assert!(ram_short_after(false, Some(sample)));
+        }
+        assert!(!ram_short_after(false, Some((2 * gib, 2 * gib))));
+        assert!(ram_short_after(true, Some((3 * gib, 3 * gib - 1))));
+        assert!(!ram_short_after(true, Some((3 * gib, 3 * gib))));
+        for previous in [true, false] {
+            assert_eq!(ram_short_after(previous, None), previous);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a fresh process for the global heap pool"]
+    fn private_data_failure_rolls_back_card_and_upload_buffers() {
+        use crate::hostmem;
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DDestructionNotifier};
+
+        static RETURNED_AT_DESTRUCTION: AtomicU64 = AtomicU64::new(u64::MAX);
+        unsafe extern "system" fn destroyed(_: *mut c_void) {
+            RETURNED_AT_DESTRUCTION.store(COUNT[1].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a live output slot and the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let purpose = hostmem::Pool::Copies;
+        for (kind, state) in [
+            (Kind::Card, D3D12_RESOURCE_STATE_COMMON),
+            (Kind::Upload, D3D12_RESOURCE_STATE_GENERIC_READ),
+        ] {
+            let place = kind.place() as usize;
+            let charged = || hostmem::now().pools[purpose as usize][place];
+            let before = charged();
+            let [placed, returned, ..] = counts();
+            RETURNED_AT_DESTRUCTION.store(u64::MAX, Ordering::Relaxed);
+            let mut address = 0;
+            let failed = buffer_with(&device, kind, purpose, STEP, state, D3D12_RESOURCE_FLAG_NONE, |b, _| {
+                assert_eq!(charged(), before + STEP);
+                let notifier = b.cast::<ID3DDestructionNotifier>().unwrap();
+                // SAFETY: a live buffer and a static callback using no context.
+                unsafe {
+                    address = b.GetGPUVirtualAddress();
+                    notifier.RegisterDestructionCallback(Some(destroyed), std::ptr::null()).unwrap();
+                }
+                Err(E_FAIL.into())
+            });
+            assert!(failed.is_none(), "{kind:?}: caller must fall back");
+            assert_eq!(RETURNED_AT_DESTRUCTION.load(Ordering::Relaxed), returned);
+            assert_eq!(&counts()[..3], &[placed + 1, returned + 1, 0]);
+            assert_eq!(charged(), before);
+            assert!(pools()[kind as usize].heaps[0].as_ref().unwrap().empty());
+            let retry = buffer(&device, kind, purpose, STEP, state, D3D12_RESOURCE_FLAG_NONE).unwrap();
+            // SAFETY: the retry is a live buffer on the same heap.
+            assert_eq!(unsafe { retry.GetGPUVirtualAddress() }, address);
+            assert_eq!(charged(), before + STEP);
+            drop(retry);
+            assert_eq!(charged(), before);
+            assert_eq!(&counts()[..3], &[placed + 2, returned + 2, 0]);
+        }
+    }
+
+    #[test]
     fn small_cards_get_smaller_buffer_heaps_that_still_hold_the_largest_buffer() {
         // (LarpCity PR #5691.)
         assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
@@ -1121,6 +1347,50 @@ mod tests {
         assert_eq!(heap_size_for(0), HEAP);
         assert!(SMALL_CARD_HEAP >= 2 * MOST);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
+    }
+
+    #[test]
+    fn large_cards_get_larger_fixed_tile_heaps() {
+        use super::{FIXED_TILE_HEAP, LARGE_FIXED_TILE_HEAP, STEP, fixed_tile_heap_for, parse_large_tile_heaps};
+        assert!(parse_large_tile_heaps(None));
+        assert!(parse_large_tile_heaps(Some("1")));
+        assert!(parse_large_tile_heaps(Some("on")));
+        assert!(!parse_large_tile_heaps(Some("0")));
+        assert!(!parse_large_tile_heaps(Some("off")));
+        assert!(!parse_large_tile_heaps(Some("false")));
+        assert!(!parse_large_tile_heaps(Some("no")));
+        assert!(!parse_large_tile_heaps(Some(" OFF ")));
+        assert_eq!(fixed_tile_heap_for(0, true), FIXED_TILE_HEAP);
+        assert_eq!(fixed_tile_heap_for(8 << 30, true), FIXED_TILE_HEAP);
+        assert_eq!(fixed_tile_heap_for(10 << 30, true), LARGE_FIXED_TILE_HEAP);
+        assert_eq!(fixed_tile_heap_for(16 << 30, true), LARGE_FIXED_TILE_HEAP);
+        assert_eq!(fixed_tile_heap_for(16 << 30, false), FIXED_TILE_HEAP);
+        assert_eq!(LARGE_FIXED_TILE_HEAP % STEP, 0);
+    }
+
+    #[test]
+    fn card_tile_spare_wanted_checks_card_size_pressure_empty_and_budget() {
+        use super::{CARD_TILE_SPARE_HEADROOM, LARGE_FIXED_TILE_HEAP, card_tile_spare_wanted};
+        let budget = 16u64 << 30;
+        let comfortable = Some([budget, 12u64 << 30, 0, 0]);
+        assert!(card_tile_spare_wanted(16 << 30, 0, 0, false, comfortable, true));
+        assert!(card_tile_spare_wanted(16 << 30, LARGE_FIXED_TILE_HEAP - 1, 0, false, comfortable, true));
+        // Opt-out disables spare growth.
+        assert!(!card_tile_spare_wanted(16 << 30, 0, 0, false, comfortable, false));
+        // Already have a full block free or an empty heap.
+        assert!(!card_tile_spare_wanted(16 << 30, LARGE_FIXED_TILE_HEAP, 0, false, comfortable, true));
+        assert!(!card_tile_spare_wanted(16 << 30, 0, 1, false, comfortable, true));
+        // Small or unknown card, or under pressure.
+        assert!(!card_tile_spare_wanted(0, 0, 0, false, comfortable, true));
+        assert!(!card_tile_spare_wanted(8 << 30, 0, 0, false, comfortable, true));
+        assert!(!card_tile_spare_wanted(16 << 30, 0, 0, true, comfortable, true));
+        // Unknown or tight local budget.
+        assert!(!card_tile_spare_wanted(16 << 30, 0, 0, false, None, true));
+        assert!(!card_tile_spare_wanted(16 << 30, 0, 0, false, Some([0, 0, 0, 0]), true));
+        let tight = Some([budget, budget - CARD_TILE_SPARE_HEADROOM - LARGE_FIXED_TILE_HEAP + 1, 0, 0]);
+        assert!(!card_tile_spare_wanted(16 << 30, 0, 0, false, tight, true));
+        let exact = Some([budget, budget - CARD_TILE_SPARE_HEADROOM - LARGE_FIXED_TILE_HEAP, 0, 0]);
+        assert!(card_tile_spare_wanted(16 << 30, 0, 0, false, exact, true));
     }
 }
 
@@ -1177,7 +1447,7 @@ impl Piece {
         // SAFETY: a live `Piece`.
         let left = unsafe { &*this.cast::<Piece>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
+            // SAFETY: the last reference: made by `Box::into_raw` in `buffer_with`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
             give(piece.kind, piece.heap, piece.at, piece.len);
@@ -1198,6 +1468,23 @@ pub(crate) fn buffer(
     size: u64,
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
+) -> Option<ID3D12Resource> {
+    buffer_with(device, kind, pool, size, state, flags, |buffer, owner| {
+        // SAFETY: a live buffer, which takes a reference until destruction.
+        unsafe { buffer.SetPrivateDataInterface(&KEY, owner) }
+    })
+}
+
+// Adapted from larp-more-better v0.8.0 b72e757d06 (GPL-3.0-or-later).
+#[track_caller]
+fn buffer_with(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    attach: impl FnOnce(&ID3D12Resource, &IUnknown) -> windows::core::Result<()>,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
@@ -1243,18 +1530,20 @@ pub(crate) fn buffer(
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
-    // SAFETY: a plain call on a live buffer; the host takes a reference of
-    // its own, and releases it when it destroys the buffer.
-    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
-    }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
+    // Piece::release balances both counters even on attachment failure.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
+    if let Err(error) = attach(&buffer, &unknown) {
+        // No caller has seen this resource. Destroy it before the last
+        // reference to its piece can make the range available again.
+        drop(buffer);
+        drop(unknown);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(
+            %error, ?kind, size, "placed buffer refused its heap piece, falling back to committed buffers"
+        ));
+        return None;
+    }
     Some(buffer)
 }
 
@@ -1312,6 +1601,71 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     Some(Tiles { heap, number, at, len, kind, pool })
 }
 
+/// Like [`tiles`], taking `count` pieces of `len` bytes under as few pool locks
+/// as possible. Each returned [`Tiles`] accounts for its own `hostmem` entry so
+/// returning `None` on a later growth failure cleanly returns all earlier pieces.
+pub(crate) fn tiles_many(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+    count: usize,
+) -> Option<Vec<Tiles>> {
+    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+        return None;
+    }
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if count == 1 {
+        return tiles(device, kind, pool, len).map(|t| vec![t]);
+    }
+    let kind = fixed_kind(kind, pool, len);
+    let mut out = Vec::with_capacity(count);
+    while out.len() < count {
+        let mut batch = Vec::new();
+        let tile_ahead = {
+            let mut pools = pools();
+            let p = &mut pools[kind as usize];
+            while out.len() + batch.len() < count {
+                let fullest = p
+                    .heaps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, h)| {
+                        let h = h.as_ref()?;
+                        let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+                        Some((h.free_bytes, i, at, n))
+                    })
+                    .min_by_key(|&(free, ..)| free);
+                let Some((_, i, at, n)) = fullest else { break };
+                let Some(h) = p.heaps[i].as_mut() else { break };
+                h.free.remove(&at);
+                if n > len {
+                    h.free.insert(at + len, n - len);
+                }
+                h.free_bytes -= len;
+                h.empty_since = None;
+                batch.push((h.heap.clone(), i, at));
+            }
+            kind == Kind::CardTilesFixed && !batch.is_empty() && needs_card_tile_spare(p, fixed_tile_heap_size())
+        };
+        if tile_ahead {
+            request_card_tile_growth(device);
+        }
+        for (heap, number, at) in batch {
+            crate::hostmem::piece(pool, kind.place(), len);
+            out.push(Tiles { heap, number, at, len, kind, pool });
+        }
+        if out.len() < count {
+            let (heap, number, at) = take(device, kind, len)?;
+            crate::hostmem::piece(pool, kind.place(), len);
+            out.push(Tiles { heap, number, at, len, kind, pool });
+        }
+    }
+    Some(out)
+}
+
 /// The kind a chunk of `len` bytes for `pool` asked of `kind` is taken from: the card's
 /// chunks of ray tracing (the structures' and positions' pool's, `crate::sparse`, which never
 /// move) go to heaps of their own of [`FIXED_TILE_HEAP`] (LarpCity #5692, `15e0c686`); streamed
@@ -1323,7 +1677,7 @@ fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
 
 fn fixed_kind_with(kind: Kind, pool: crate::hostmem::Pool, len: u64, geometry_chunk: impl FnOnce() -> u64) -> Kind {
     match kind {
-        Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
+        Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= fixed_tile_heap_size() => {
             Kind::CardTilesFixed
         }
         Kind::Card if matches!(pool, crate::hostmem::Pool::Geometry) && len == geometry_chunk() => {
@@ -1340,8 +1694,8 @@ pub(crate) fn counts() -> [u64; 5] {
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
-        COUNT[2].load(Ordering::Relaxed),
+        0, // Retain the lost-piece field for existing diagnostics.
         heaps,
-        COUNT[3].load(Ordering::Relaxed),
+        COUNT[2].load(Ordering::Relaxed),
     ]
 }

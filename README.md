@@ -8,7 +8,7 @@
 
 [VODKA](https://github.com/skuza-oss/vodka) made to run on **AMD Radeon cards**. VODKA is skuza's fast fork of `larp`, the Xbox Series compatibility layer, and it supports NVIDIA only: on AMD it crashes while compiling shaders. This fork fixes that. It runs the Xbox Series version of the game on a Windows PC from **your own copy**.
 
-> **This repository contains no game files, game assets, saves, caches, or proprietary SDK binaries.** Twelve replacement shaders in `shaders/replace`, also built into `vodka.exe`, come from VODKA and are derived from translations of the game's own shaders. You need your own copy of the game. The project is independent of the game's developer and publisher, and of VODKA's author.
+> **This repository contains no game files, game assets, saves, caches, or proprietary SDK binaries.** `shaders/replace` holds 13 guarded shaders and 1 Wine face-rig shader from VODKA plus 15 RDNA-optimized replacement shaders (29 total, all built into `vodka.exe` and derived from translations of the game's own shaders). You need your own copy of the game. The project is independent of the game's developer and publisher, and of VODKA's author.
 
 ## Status
 
@@ -21,7 +21,7 @@
 
 ## Quick start
 
-1. **Download** `vodka-rdna-win64.zip` from the [newest release](https://github.com/VGLALALA/vodka-rdna/releases) and extract it to a folder of its own, outside your game folder. To check the download, compare `Get-FileHash -Algorithm SHA256 .\vodka-rdna-win64.zip` with `SHA256SUMS.txt` from the same release.
+1. **Download** `vodka-rdna-win64.zip` from the [newest release](https://git.gtahub.st/VGLALALA/vodka-rdna/releases) and extract it to a folder of its own, outside your game folder. To check the download, compare `Get-FileHash -Algorithm SHA256 .\vodka-rdna-win64.zip` with `SHA256SUMS.txt` from the same release.
 2. **Update your AMD driver** (Adrenalin) if it is old.
 3. **Start `vodka-launcher.exe`**, point it to your game folder, let it fetch the runtimes, and press **Play**. Use FSR, not the DLSS options. Or, from the command line instead: **open PowerShell in the extracted folder** (Shift + right-click the folder, "Open PowerShell window here") and run, with your own game folder:
 
@@ -33,7 +33,7 @@
 
    The game folder is the one that holds `MicrosoftGame.config` and the executable it names. It is remembered, so later starts need only `.\play.ps1`.
 4. **The first start**
-   - It downloads VODKA's replacement shaders from [VODKA's own v0.6.1 release](https://github.com/skuza-oss/vodka/releases/tag/v0.6.1), and Microsoft's Direct3D 12 runtime and AMD FidelityFX from their publishers (`get-runtimes.ps1`, which checks each file against a pinned SHA-256; the launcher does the same on its Runtimes page). This repository and its releases hold no shader pack: only twelve of these shaders, with a fix for RDNA 4, are built into `vodka.exe` and used on AMD cards in place of the downloaded ones (`LARP_GUARDED_SHADERS=0` turns that off).
+   - It downloads VODKA's replacement shaders from [VODKA's newest release on git.gtahub.st](https://git.gtahub.st/github/skuza-oss--vodka/releases), and Microsoft's Direct3D 12 runtime and AMD FidelityFX from their publishers (`get-runtimes.ps1`, which checks each file against a pinned SHA-256; the launcher does the same on its Runtimes page). This repository and its releases hold no shader pack: the 13 RDNA 4-guarded shaders, 1 Wine face-rig shader, and 15 RDNA-optimized replacement shaders are built into `vodka.exe` and used on AMD cards in place of the downloaded ones (`LARP_GUARDED_SHADERS=0` disables the 13 guarded shaders, `LARP_RDNA_OPT=0` disables the 11 RDNA-optimized shaders, and `LARP_SMH_OPT=0` disables the 4 strand-simulation shaders).
    - The release's `play.ps1` and the launcher keep the shaders in `shader-replace` beside `vodka.exe`.
    - Then the game window opens and compiles shaders and pipelines at the start screen. That took about 10 minutes on a Ryzen 7 9800X3D; expect up to 25. Press A (or Enter) at the start screen; the game goes on when the compiling is done.
    - If the game closes during this first start, run `play.ps1` again. What was compiled is kept, and later starts take under a minute.
@@ -48,7 +48,7 @@
 
 Upscaling, frame generation and the other settings are in the in-game **F10** menu and in `settings.ini` (see the guide below). On AMD use FSR; the DLSS options need an NVIDIA card. The launcher and `play.ps1` share one place for saves and settings, `%APPDATA%\app.vglalala.vodka-rdna\data` (or a `data` folder beside the game's exe, if there is one), and for caches, `%APPDATA%\app.vglalala.vodka-rdna\cache`.
 
-**If something goes wrong**, open an [issue](https://github.com/VGLALALA/vodka-rdna/issues) with your card, driver version and `crashes.log` from the title's folder in that `data` folder.
+**If something goes wrong**, open an [issue](https://git.gtahub.st/VGLALALA/vodka-rdna/issues) with your card, driver version and `crashes.log` from the title's folder in that `data` folder.
 
 **Or let your own AI work on it first.** The release's `vodka-rdna-fix` folder is a skill for an AI assistant: it collects the logs of each try, checks the usual causes, searches the game's ~400 `LARP_*` switches (most of them are in no menu) and tests them one at a time in the launcher. What it can't fix, it leaves as a ready-made issue and a zip of logs for us.
 
@@ -224,7 +224,7 @@ Runs NVIDIA's DLSS 5 neural rendering network on the output of FSR or XeSS, on *
 
 **No model is shipped.** The weights are NVIDIA's: you make them from an `nvngx_dlssnr.dll` of your own, version 310.9.16 or 310.8.0.
 
-1. Download `vodka-nr-win64.zip` from the [release page](https://github.com/VGLALALA/vodka-rdna/releases) (1.4.2-pre.4 or later; the launcher's updater does not fetch it) and extract it beside `vodka.exe`, so that there is `nr\vodka_nr.dll`.
+1. Download `vodka-nr-win64.zip` from the [release page](https://git.gtahub.st/VGLALALA/vodka-rdna/releases) (1.4.2-pre.4 or later; the launcher's updater does not fetch it) and extract it beside `vodka.exe`, so that there is `nr\vodka_nr.dll`.
 2. In that folder, run:
 
    ```powershell

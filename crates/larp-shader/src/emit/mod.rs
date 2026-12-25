@@ -319,6 +319,11 @@ pub(crate) const FAST_FP: u32 = 512;
 /// only where a class check, an ordered or unordered compare, or a strict
 /// output can read the product (its backward cone), and take the host
 /// multiply elsewhere as programs without a check do.
+///
+/// Off unless `LARP_SHADER_OPT` names its bit: the host multiply turns the exact
+/// product's `+0` (`0 * -x`) into `-0`, and the cone misses uses that can tell them
+/// apart (a reciprocal, a value stored for another pass). HJY-hajiyang/VDL-FSR 0.6.1
+/// reports dark smears beside wires and poles from it on an RX 9070.
 pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -343,9 +348,9 @@ pub fn host_rx_9000() -> bool {
 
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass except fast floating-point math on AMD devices
-///   outside the RX 9000 allowlist. `LARP_AMD_FAST_FP=0/1` overrides both
-///   fast passes on AMD.
+/// - unset: every pass except 16384 (`CLASS_CONE_MUL`), and except fast
+///   floating-point math on AMD devices outside the RX 9000 allowlist.
+///   `LARP_AMD_FAST_FP=0/1` overrides both fast passes on AMD.
 /// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -366,6 +371,8 @@ pub fn host_rx_9000() -> bool {
 ///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
 ///   interval scan loop rewriting.
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
+///   16384 the host multiply where no class check reads the product, in
+///   programs with one (`CLASS_CONE_MUL`; needs 256 too).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -439,11 +446,10 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
-    let default = if amd && lighting_override(amd_fast) != Some(true) {
-        all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
-    } else {
-        all
-    };
+    let mut default = all & !CLASS_CONE_MUL;
+    if amd && lighting_override(amd_fast) != Some(true) {
+        default &= !(FAST_FP | FAST_MUL_LEGACY);
+    }
     parsed.map_or(default, |n| n & all)
 }
 
@@ -472,9 +478,20 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
 }
 
 #[test]
+fn class_cone_mul_runs_only_when_its_bit_is_asked_for() {
+    for value in [None, Some(""), Some("invalid")] {
+        for (fast, amd) in [(None, false), (Some("1"), false), (None, true), (Some("1"), true)] {
+            assert_eq!(shader_passes(value, fast, amd) & CLASS_CONE_MUL, 0, "{value:?} {fast:?} {amd}");
+        }
+    }
+    assert_eq!(shader_passes(Some("0x4000"), None, false), CLASS_CONE_MUL);
+    assert_eq!(shader_passes(Some("16383"), None, false) & CLASS_CONE_MUL, 0);
+}
+
+#[test]
 fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
     let all = shader_passes(None, None, false);
-    let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
+    let strict = all & !(FAST_FP | FAST_MUL_LEGACY);
     assert_ne!(strict, all);
     for mask in [None, Some(""), Some("bogus")] {
         for fast in [None, Some("0"), Some(" OFF "), Some("false"), Some("typo")] {
@@ -827,16 +844,27 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();
-    s.user_data = 1;
+    // The row plus the host's zero, as `lower::Lower::user_at` does (`USER_ZERO`).
+    let zeroed = lower::user_zero_wanted(HwStage::Ps);
+    s.user_data = 1 + u32::from(zeroed);
     let row = s.m.i32(0);
-    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    let mut r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    if zeroed {
+        let zero = s.m.extract(b, r, 1);
+        let row = s.m.bin(b, bitcode::Bin::Add, row, zero);
+        r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    }
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
+    let mut user_data = vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }];
+    if zeroed {
+        user_data.push(UserData { index: 1, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 });
+    }
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        user_data,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
@@ -1211,6 +1239,32 @@ thread_local! {
     /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
+    static PLACEMENT_SKIP: std::cell::Cell<Option<(u64, PlacementSkip)>> = const { std::cell::Cell::new(None) };
+    static PLACEMENT_AUDIT: std::cell::RefCell<Option<Vec<Result<(), String>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementSkip {
+    LoopLimit,
+    Pressure { before: usize, after: usize },
+}
+
+/// Check all placements retained during this offline translation, including retries.
+/// An empty list means no placement was kept. Preserve the enclosing scope on panic.
+pub fn audit_placement<R>(run: impl FnOnce() -> R) -> (R, Vec<Result<(), String>>) {
+    struct Restore(Option<Vec<Result<(), String>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLACEMENT_AUDIT.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(PLACEMENT_AUDIT.replace(Some(Vec::new())));
+    (run(), PLACEMENT_AUDIT.take().unwrap())
+}
+
+/// Take the most recent skip for the offline translator's report.
+pub fn take_placement_skip() -> Option<(u64, PlacementSkip)> {
+    PLACEMENT_SKIP.take()
 }
 
 /// Whether the last translation on this thread fell back to killed lanes leaving at the kill,

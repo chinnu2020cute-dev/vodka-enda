@@ -29,7 +29,7 @@ release already has it there.
 3. Do what it asks. Usually that is: close the launcher, play until it happens
    again, close the launcher again. The AI collects the logs after each try.
 4. At the end you get either a fix, or `issue.md` and a
-   `vodka-rdna-report-<time>.zip` to post on GitHub (see D).
+   `vodka-rdna-report-<time>.zip` to post on git.gtahub.st (see D).
 
 ## B. With a chat AI (ChatGPT, Claude.ai, DeepSeek, Kimi...)
 
@@ -63,11 +63,11 @@ zip on your Desktop.
 
 ## D. What to send us
 
-Open a [bug report](https://github.com/VGLALALA/vodka-rdna/issues/new?template=bug_report.yml).
+Open a [bug report](https://git.gtahub.st/VGLALALA/vodka-rdna/issues/new?template=.forgejo/ISSUE_TEMPLATE/bug_report.yml).
 If an issue for your problem is already open, add a comment there instead.
 
 - **The zip**: `vodka-rdna-report-<time>.zip` (or the one from Zip Logs for a
-  Report). Drag it into the text box. GitHub takes up to 25 MB; if it's bigger,
+  Report). Drag it into the text box. If it is refused as too large,
   delete the `.dmp` files from the older tries and bundle again.
 - **The form**: version, card and VRAM, AMD driver, CPU and RAM, Windows, Series
   X or S, resolution, upscaler and frame generation, when it happens. If your AI

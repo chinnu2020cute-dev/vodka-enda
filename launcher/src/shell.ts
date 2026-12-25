@@ -10,9 +10,10 @@ import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback
 import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
+import { resetPlaytime } from './pages/settings-launcher-rows'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
-import { launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
+import { gameFileWarning, launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
   drawSettingsTabContent,
@@ -226,6 +227,8 @@ function updateChrome(): void {
   const metaEl = el('topbar-meta')
   if (titleEl) titleEl.innerHTML = getPageTitleHtml()
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
+  const resetTime = el<HTMLButtonElement>('reset-playtime')
+  if (resetTime) resetTime.disabled = isBusyProcess() || state.updateInstalling
   const recheck = el<HTMLButtonElement>('setup-recheck')
   if (recheck) {
     recheck.hidden = state.tab !== 'System' || state.subTab === 'Runtimes'
@@ -713,6 +716,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'mods-open':
     case 'mods-clear':
     case 'mods-browse':
+    case 'mods-select':
+    case 'mods-new':
+    case 'mods-rename':
+    case 'mods-delete':
+    case 'mods-restore':
       await runModAction(name, triggerBtn)
       break
     case 'dismiss-shader-result':
@@ -765,6 +773,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         const row = (id && el('progress-' + id)?.closest('.runtime-row')) || el('runtime-section')
         row?.scrollIntoView({ block: 'center' })
       } else if (state.process?.active || state.process?.failed) selectTab('Logs')
+      else if (!state.firstRunPending && gameFileWarning()) selectTab('Setup', true)
       else selectTab(state.firstRunPending ? 'Play' : 'Settings')
       break
     case 'open-palette':
@@ -898,6 +907,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await runSetupAction(name, triggerBtn)
       updateSystemBadge()
       break
+    case 'reset-playtime':
+      await resetPlaytime()
+      break
     case 'show-saves':
       if (state.pathStates.dataDir.state !== 'ok') {
         selectSettingsSection('launcher', selectTab, 'dataDir')
@@ -1000,7 +1012,7 @@ function mountShell(): void {
         </nav>
         <div class="grow" data-tauri-drag-region></div>
         <div class="rail-links">
-          <button type="button" class="rail-link releases" data-action="open-link" data-link="releases" aria-label="${tx('VODKA-RDNA releases')}" title="${tx('VODKA-RDNA releases on GitHub (VGLALALA/vodka-rdna)')}">
+          <button type="button" class="rail-link releases" data-action="open-link" data-link="releases" aria-label="${tx('VODKA-RDNA releases')}" title="${tx('VODKA-RDNA releases on git.gtahub.st (VGLALALA/vodka-rdna)')}">
             <span class="rail-link-icon">${icons.download}</span>
             <span class="rail-link-text"><strong>${tx('Releases')}</strong><small>VGLALALA/vodka-rdna</small></span>
           </button>

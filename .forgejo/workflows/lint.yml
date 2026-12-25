@@ -4,7 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-  # Also started by claude-resolve.yml on the merge commits it pushes.
   workflow_dispatch:
 
 permissions:
@@ -58,7 +57,6 @@ jobs:
       - uses: actions/checkout@v5
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
       # On larp's and vodka's code: a failure is a correctness lint; style lints are
       # shown, not failed on, so larp's own files stay as larp has them and its updates merge
       # cleanly. not_unsafe_ptr_arg_deref: the entry points the title calls through raw
@@ -73,7 +71,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
       # Beside clippy, not after it: the two build different things. Tests that need a
       # real graphics card or the game's files are marked #[ignore] and stay out.
       - name: Tests

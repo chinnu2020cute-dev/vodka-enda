@@ -12,13 +12,15 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr::{self, null_mut};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use crate::fgstats::{Ledger, Picture, Report, Window};
 
 const PRESENT_THUNK_RVA: u32 = 0x25C0;
 const NATIVE_PRESENT_RVA: u32 = 0x21F730;
@@ -51,7 +53,6 @@ const PRESENT_THUNK_EXPECTED: [u8; THUNK_SIZE] = [
 
 const SAMPLE_COUNT: usize = 15;
 const SCHED_LOG_LIMIT: i32 = 12;
-const STATS_WINDOW_NS: i64 = 5_000_000_000;
 /// A gap between two burst starts longer than this (under 4 real frames a
 /// second) is a stall (loading, alt-tab, a hitch), not a frame: it is not
 /// taken as a sample, so the pacing does not stretch the next bursts by it.
@@ -89,7 +90,6 @@ struct State {
     sched_calls: i64,
     sched_refused: i64,
     sched_wait_qpc: i64,
-    last_multiplier: i64,
     burst_block_qpc: i64,
     ts_native: Option<TimestampFn>,
     ring: *mut u8,
@@ -100,12 +100,6 @@ struct State {
     ts_calls: i64,
     ts_rebased: i64,
     ts_clamped: i64,
-    last_paced_qpc: i64,
-    gap_sum_qpc: i64,
-    gap_min_qpc: i64,
-    gap_max_qpc: i64,
-    gap_count: i32,
-    stats_deadline: i64,
 }
 
 impl State {
@@ -132,7 +126,6 @@ impl State {
             sched_calls: 0,
             sched_refused: 0,
             sched_wait_qpc: 0,
-            last_multiplier: 0,
             burst_block_qpc: 0,
             ts_native: None,
             ring: null_mut(),
@@ -143,12 +136,6 @@ impl State {
             ts_calls: 0,
             ts_rebased: 0,
             ts_clamped: 0,
-            last_paced_qpc: 0,
-            gap_sum_qpc: 0,
-            gap_min_qpc: 0,
-            gap_max_qpc: 0,
-            gap_count: 0,
-            stats_deadline: 0,
         }
     }
 }
@@ -165,64 +152,76 @@ fn state_ptr() -> *mut State {
     STATE.0.get()
 }
 
+/// A switch that is on unless set to an off word.
+fn not_off(value: Option<&str>) -> bool {
+    !matches!(value.unwrap_or_default().trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_XESS_FG_PACING").unwrap_or_default().trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+    *ON.get_or_init(|| not_off(std::env::var("LARP_XESS_FG_PACING").ok().as_deref()))
 }
 
-/// What the frames actually did, as opposed to what the pacing asked them to
-/// do. Shared by both pacing paths so the numbers stay comparable.
-unsafe fn record_gap(s: &mut State, end_qpc: i64) {
-    if s.last_paced_qpc != 0 {
-        let gap = end_qpc - s.last_paced_qpc;
-        s.gap_sum_qpc += gap;
-        if s.gap_count == 0 || gap < s.gap_min_qpc {
-            s.gap_min_qpc = gap;
-        }
-        if gap > s.gap_max_qpc {
-            s.gap_max_qpc = gap;
-        }
-        s.gap_count += 1;
-    }
-    s.last_paced_qpc = end_qpc;
-
-    if s.stats_deadline == 0 {
-        reset_stats(s, end_qpc);
-    } else if end_qpc >= s.stats_deadline {
-        report_stats(s);
-        reset_stats(s, end_qpc);
-    }
+/// `LARP_XESS_FG_SCHED=0` (a test): the provider's scheduler and deadlines are
+/// left alone and the wall clock paces every generated frame ([`pace_frame`]).
+fn use_scheduler() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| not_off(std::env::var("LARP_XESS_FG_SCHED").ok().as_deref()))
 }
 
-fn reset_stats(s: &mut State, now_qpc: i64) {
-    s.gap_sum_qpc = 0;
-    s.gap_min_qpc = 0;
-    s.gap_max_qpc = 0;
-    s.gap_count = 0;
-    s.stats_deadline = now_qpc + qpc_from_ns(s.freq, STATS_WINDOW_NS);
+/// `LARP_XESS_FG_STALL_GAP=0` (a test): stalls ([`MAX_PERIOD_NS`]) are taken as
+/// frames.
+fn stall_filter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| not_off(std::env::var("LARP_XESS_FG_STALL_GAP").ok().as_deref()))
 }
 
-fn report_stats(s: &State) {
-    if s.gap_count <= 0 {
-        return;
+/// `LARP_XESS_FG_DEADLINE_SHIFT=<-3..3>` (a test): the slots every deadline given
+/// to the provider's scheduler is moved by; -1 is one slot earlier.
+fn deadline_shift() -> i64 {
+    static SHIFT: OnceLock<i64> = OnceLock::new();
+    *SHIFT.get_or_init(|| parse_shift(std::env::var("LARP_XESS_FG_DEADLINE_SHIFT").ok().as_deref()))
+}
+
+fn parse_shift(value: Option<&str>) -> i64 {
+    value.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0).clamp(-3, 3)
+}
+
+/// The pictures shown, for the report. The title's own present may come from
+/// another thread than the provider's, so it is not part of [`State`].
+static LEDGER: Mutex<Ledger> = Mutex::new(Ledger::new());
+
+/// Counts a picture that was just handed to the swap chain, and logs the
+/// window it closes. Reads [`State`] only for a generated picture, on the
+/// provider's present thread.
+unsafe fn note_picture(picture: Picture, freq: i64) {
+    let now_ns = ns_from_qpc(freq, now_qpc());
+    let window = LEDGER.lock().unwrap_or_else(|e| e.into_inner()).shown(picture, now_ns);
+    let report = match window {
+        Window::Open => return,
+        Window::Restarted => None,
+        Window::Closed(report) => Some(report),
+    };
+    let s = unsafe { &mut *state_ptr() };
+    if let Some(report) = report {
+        log_report(s, &report);
     }
-    let fed = f64::from_bits(FED_FRAME_TIME_BITS.load(Relaxed));
+    s.sched_calls = 0;
+    s.sched_refused = 0;
+    s.sched_wait_qpc = 0;
+    s.ts_calls = 0;
+    s.ts_rebased = 0;
+    s.ts_clamped = 0;
+}
+
+fn log_report(s: &State, report: &Report) {
     let period_ns = s.period_ns;
     tracing::info!(
-        "XeFG pacing: {}X, real frame {:.2} ms ({:.1} fps), target {:.2} ms/frame; gap {:.2} avg / {:.2} min / {:.2} max ms over {} frames; scheduler {} calls, {} refused, {:.2} ms avg inside; deadlines {} calls, {} rebased, {} clamped; render-est {:.2} ms, fed {:.2} ms",
-        s.last_multiplier,
+        "XeFG pacing: {}X, real frame {:.2} ms ({:.1} fps), target {:.2} ms/frame; {report}; scheduler {} calls, {} refused, {:.2} ms avg inside; deadlines {} calls, {} rebased, {} clamped; render-est {:.2} ms, fed {:.2} ms",
+        report.multiplier,
         period_ns as f64 / 1_000_000.0,
         if period_ns > 0 { 1e9 / period_ns as f64 } else { 0.0 },
         ms_from_qpc(s.freq, s.interval_qpc),
-        ms_from_qpc(s.freq, s.gap_sum_qpc / i64::from(s.gap_count)),
-        ms_from_qpc(s.freq, s.gap_min_qpc),
-        ms_from_qpc(s.freq, s.gap_max_qpc),
-        s.gap_count,
         s.sched_calls,
         s.sched_refused,
         if s.sched_calls > 0 { ms_from_qpc(s.freq, s.sched_wait_qpc / s.sched_calls) } else { 0.0 },
@@ -230,12 +229,17 @@ fn report_stats(s: &State) {
         s.ts_rebased,
         s.ts_clamped,
         RENDER_TIME_NS.load(Relaxed) as f64 / 1_000_000.0,
-        fed,
+        f64::from_bits(FED_FRAME_TIME_BITS.load(Relaxed)),
     );
 }
 
+/// Whether a time between two burst starts is a stall, not a frame.
+fn is_stall(ns: i64, filter: bool) -> bool {
+    filter && ns > MAX_PERIOD_NS
+}
+
 fn push_period(s: &mut State, ns: i64) {
-    if ns <= 0 || ns > MAX_PERIOD_NS {
+    if ns <= 0 || is_stall(ns, stall_filter()) {
         return;
     }
     s.samples[s.sample_pos as usize] = ns;
@@ -359,9 +363,6 @@ unsafe fn pace_frame(index: u64, count: u64) {
 
     wait_until(s.freq, s.target_qpc);
     s.paced_frames += 1;
-
-    let end = now_qpc();
-    unsafe { record_gap(s, end) };
 }
 
 /// Hands one generated frame to the provider's own scheduler.
@@ -417,7 +418,6 @@ unsafe fn schedule_frame(ctx: *mut c_void, burst: *const u8, index: u64) {
             median,
         );
     }
-    unsafe { record_gap(s, after) };
 }
 
 /// The provider's limiter already holds the burst's last frame back under
@@ -443,45 +443,47 @@ fn scheduler_usable(ctx: *mut c_void) -> bool {
 }
 
 /// Called from the present thunk: paces the burst loop's generated frames and
-/// the post-loop last frame, leaving every other caller untouched.
-unsafe fn try_pace(ctx: *mut c_void, arg5: *mut c_void, arg6: *mut c_void, arg7: u64, is_last: bool) {
+/// the post-loop last frame, leaving every other caller untouched. The frame's
+/// index and its burst's count, or `None` for a call it does not know.
+unsafe fn try_pace(
+    ctx: *mut c_void,
+    arg5: *mut c_void,
+    arg6: *mut c_void,
+    arg7: u64,
+    is_last: bool,
+) -> Option<(u64, u64)> {
     if arg5.is_null() {
-        return;
+        return None;
     }
 
     // arg7 is 1 for the loop's presents and 0 for the last one; anything else
     // is not a call this hook should be touching. Only the low byte is written.
     let flag = arg7 as u8;
     if (flag == 1) == is_last {
-        return;
+        return None;
     }
 
     let burst = unsafe { (arg5 as *const u8).offset(-0x38) };
     let count = unsafe { read_unaligned(burst.add(8).cast::<u64>()) };
     if !(1..=5).contains(&count) {
-        return;
+        return None;
     }
 
     let mut index = count;
     if !is_last {
         let frames = unsafe { read_unaligned(burst.cast::<*const u8>()) };
         if frames.is_null() || (arg6 as usize) < (frames as usize) {
-            return;
+            return None;
         }
         let offset = arg6 as usize - frames as usize;
         if offset % 8 != 0 {
-            return;
+            return None;
         }
         index = (offset / 8) as u64;
         // The loop presents frames 1..count-1.
         if index < 1 || index >= count {
-            return;
+            return None;
         }
-    }
-
-    {
-        let s = unsafe { &mut *state_ptr() };
-        s.last_multiplier = count as i64 + 1;
     }
 
     let scheduler_live = unsafe { (*state_ptr()).sched_native.is_some() } && scheduler_usable(ctx);
@@ -491,13 +493,10 @@ unsafe fn try_pace(ctx: *mut c_void, arg5: *mut c_void, arg6: *mut c_void, arg7:
         if !is_last {
             unsafe { schedule_frame(ctx, burst, index) };
         }
-        return;
+    } else if !(is_last && provider_paces_last_frame(ctx, burst, count)) {
+        unsafe { pace_frame(index, count) };
     }
-
-    if is_last && provider_paces_last_frame(ctx, burst, count) {
-        return;
-    }
-    unsafe { pace_frame(index, count) };
+    Some((index, count))
 }
 
 /// Provider's deadline arithmetic (`0x3430 -> 0x224B30`). The provider only
@@ -546,7 +545,7 @@ unsafe extern "system" fn ts_detour(
             }
         }
         let native_out = unsafe { *out };
-        s.next_deadline_ns = native_out + i64::from(index) * (unit - native_unit);
+        s.next_deadline_ns = native_out + i64::from(index) * (unit - native_unit) + deadline_shift() * unit;
         s.burst_step_ns = unit;
         s.ts_rebased += 1;
     } else {
@@ -606,21 +605,32 @@ unsafe extern "system" fn present_detour_impl(
     arg6: *mut c_void,
     arg7: u64,
 ) -> i64 {
-    let (enabled, base, native) = unsafe {
-        let s = &mut *state_ptr();
-        (s.enabled, s.base, s.native_present)
+    let (enabled, base, native, freq) = unsafe {
+        let s = &*state_ptr();
+        (s.enabled, s.base, s.native_present, s.freq)
     };
+    let mut picture = None;
     if enabled {
-        if caller == base.wrapping_add(PACED_CALLER_RVA as usize) {
-            unsafe { try_pace(ctx, arg5, arg6, arg7, false) };
-        } else if caller == base.wrapping_add(LAST_FRAME_CALLER_RVA as usize) {
-            unsafe { try_pace(ctx, arg5, arg6, arg7, true) };
+        let last = caller == base.wrapping_add(LAST_FRAME_CALLER_RVA as usize);
+        if last || caller == base.wrapping_add(PACED_CALLER_RVA as usize) {
+            if let Some((index, count)) = unsafe { try_pace(ctx, arg5, arg6, arg7, last) } {
+                let interval_ns = ns_from_qpc(freq, unsafe { (*state_ptr()).interval_qpc });
+                picture = Some(Picture::Generated { index: index as u32, count: count as u32, interval_ns });
+            }
+        } else {
+            // Taken, as VDL-FSR does, for the title's own picture: the thunk's other
+            // two callers are not checked further. Only the report rests on it.
+            picture = Some(Picture::Title);
         }
     }
-    match native {
+    let result = match native {
         Some(f) => unsafe { f(ctx, a2, a3, a4, arg5, arg6, arg7) },
         None => 0,
+    };
+    if let Some(picture) = picture {
+        unsafe { note_picture(picture, freq) };
     }
+    result
 }
 
 fn write_verified(dst: *mut u8, bytes: &[u8]) -> bool {
@@ -748,7 +758,11 @@ pub(crate) fn install(module: *mut c_void) -> bool {
         // wall clock fallback paces the frames instead.
         let sched_ok = std::slice::from_raw_parts(base.add(SCHED_THUNK_RVA as usize), THUNK_SIZE)
             == SCHED_THUNK_EXPECTED.as_slice();
-        if sched_ok {
+        if !use_scheduler() {
+            tracing::info!(
+                "XeFG pacing: the provider's scheduler is left out (LARP_XESS_FG_SCHED=0); the wall clock paces every generated frame"
+            );
+        } else if sched_ok {
             s.sched_native = Some(std::mem::transmute::<*const c_void, SchedFn>(
                 base.add(SCHED_FN_RVA as usize).cast(),
             ));
@@ -771,8 +785,9 @@ pub(crate) fn install(module: *mut c_void) -> bool {
                 ts_detour as *const () as *const c_void,
             ) {
                 tracing::info!(
-                    "XeFG pacing: deadlines come from the burst's own frame interval (thunk {:#x})",
+                    "XeFG pacing: deadlines come from the burst's own frame interval (thunk {:#x}), moved by {} slots",
                     TIMESTAMP_THUNK_RVA,
+                    deadline_shift(),
                 );
             } else {
                 s.ts_native = None;
@@ -893,6 +908,18 @@ mod tests {
         push_period(&mut s, MAX_PERIOD_NS + 1);
         assert_eq!(s.sample_count, 1);
         assert_eq!(s.period_ns, 16_000_000);
+        assert!(!is_stall(MAX_PERIOD_NS, true));
+        assert!(!is_stall(MAX_PERIOD_NS + 1, false), "LARP_XESS_FG_STALL_GAP=0");
+    }
+
+    #[test]
+    fn test_switches_default_to_the_usual_pacing() {
+        assert!(not_off(None) && not_off(Some("")) && not_off(Some("1")));
+        assert!(!not_off(Some("0")) && !not_off(Some(" Off ")));
+        assert_eq!(parse_shift(None), 0);
+        assert_eq!(parse_shift(Some("one")), 0);
+        assert_eq!(parse_shift(Some(" -1 ")), -1);
+        assert_eq!((parse_shift(Some("9")), parse_shift(Some("-9"))), (3, -3));
     }
 
     #[test]

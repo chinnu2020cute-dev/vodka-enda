@@ -10,10 +10,12 @@ mod hardware;
 mod instance;
 mod launch_profile;
 mod mods;
+mod memory;
 mod nr;
 mod pcsetup;
 mod platform;
 mod presets;
+mod playtime;
 mod process;
 mod profiles;
 mod quick_play;
@@ -868,12 +870,12 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ),
     (
         "releases",
-        "https://github.com/VGLALALA/vodka-rdna/releases",
+        "https://git.gtahub.st/VGLALALA/vodka-rdna/releases",
     ),
     ("report-issue", diagnostics::ISSUE_URL),
     (
         "vodka-releases",
-        "https://github.com/skuza-oss/vodka/releases",
+        "https://git.gtahub.st/github/skuza-oss--vodka/releases",
     ),
     (
         "nvidia-driver",
@@ -1080,6 +1082,24 @@ async fn zip_logs(state: State<'_, Launcher>, config: Config) -> Reply<String> {
 }
 
 #[tauri::command]
+fn list_mod_profiles(state: State<'_, Launcher>) -> Reply<mods::profiles::Summary> {
+    reply(mods::profiles::summary(&state.base))
+}
+
+#[tauri::command]
+fn edit_mod_profile(
+    state: State<'_, Launcher>,
+    config: Config,
+    action: mods::profiles::Action,
+    active: String,
+) -> Reply<Config> {
+    change_mod(&state, || {
+        platform::ready(&state.base)?;
+        mods::profiles::edit_checked(&state.base, config, action, &active)
+    })
+}
+
+#[tauri::command]
 fn check_mods_dir(config: Config, path: PathBuf) -> Reply<PathBuf> {
     reply(mods::validate_extra_dir(&config, &path))
 }
@@ -1282,6 +1302,8 @@ fn main() {
             export_profile,
             load_settings,
             load_vram_observed,
+            playtime::playtime_seconds,
+            playtime::reset_playtime,
             save_settings,
             load_bindings,
             save_bindings,
@@ -1302,6 +1324,8 @@ fn main() {
             open_logs,
             open_cache,
             list_mods,
+            list_mod_profiles,
+            edit_mod_profile,
             check_mods_dir,
             toggle_mod,
             open_mods_folder,
