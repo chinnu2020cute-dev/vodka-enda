@@ -10865,13 +10865,15 @@ impl Module {
 
     /// Eliminates legacy zero-guard selects `select(x == +0.0, +0.0, c * x)`
     /// (and the equivalent `or` form when `c == 0.0` is still present) when
-    /// `c` is a normal finite float constant and `fast_fp` is enabled, even
-    /// when `FAST_MUL_LEGACY` is off (e.g., NaN/Inf-safe AMD profiles).
+    /// `c` is a positive normal finite float constant (`c > 0.0`) and `fast_fp`
+    /// is enabled, even when `FAST_MUL_LEGACY` is off (e.g., NaN/Inf-safe AMD
+    /// profiles).
     ///
-    /// Because `c` is finite and non-zero, this never introduces `0 * Inf = NaN`
-    /// for normal, `±Inf`, or `NaN` inputs. Sign of zero can differ from the
-    /// select: `c < 0.0` turns `+0.0` into `-0.0`, and `c > 0.0` keeps `-0.0`
-    /// as `-0.0` instead of `+0.0` (consistent with `nsz` under `fast_fp`).
+    /// Because `c` is positive, finite, and non-zero, this never introduces
+    /// `0 * Inf = NaN` for normal, `±Inf`, or `NaN` inputs, and `+0.0 * c`
+    /// stays `+0.0` (never introducing the `+0.0 -> -0.0` flip that kept
+    /// `CLASS_CONE_MUL` default-off). Only `-0.0 * c = -0.0` can differ from
+    /// the select's `+0.0` (consistent with `nsz` under `fast_fp`).
     /// Values in [`Module::strict_fp_cone`] (`SV_Position`, `SV_Depth*`,
     /// clip/cull distances, `isSpecialFloat`, `ord`/`uno`), `self.class_inputs`,
     /// and the backward cone of `bitcast` / `dx.op.legacyF32ToF16` (including
@@ -10952,11 +10954,12 @@ impl Module {
                 let Some(&Op::Bin(Bin::Mul, a, b_op)) = self.op_of(prod) else {
                     continue;
                 };
+                let is_pos_normal = |v: V| self.float_k(v).is_some_and(|c| c.is_normal() && c > 0.0);
                 let is_normal_scale = if let Some(x) = self.match_oeq_pos_zero(cond) {
                     if x == a {
-                        self.float_k(b_op).is_some_and(f32::is_normal)
+                        is_pos_normal(b_op)
                     } else if x == b_op {
-                        self.float_k(a).is_some_and(f32::is_normal)
+                        is_pos_normal(a)
                     } else {
                         continue;
                     }
@@ -10965,8 +10968,7 @@ impl Module {
                         (self.match_oeq_pos_zero(c1), self.match_oeq_pos_zero(c2))
                     && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
                 {
-                    self.float_k(a).is_some_and(f32::is_normal)
-                        || self.float_k(b_op).is_some_and(f32::is_normal)
+                    is_pos_normal(a) || is_pos_normal(b_op)
                 } else {
                     continue;
                 };
@@ -15595,13 +15597,17 @@ mod tests {
             let cmp_x = s.m.cmp(b, pred::OEQ, x, zero);
             let cmp_y = s.m.cmp(b, pred::OEQ, zero, y);
             let cmp_k = s.m.cmp(b, pred::OEQ, pos_k, zero);
+            let cmp_neg_k = s.m.cmp(b, pred::OEQ, neg_k, zero);
             let or_xk = s.m.bin(b, Bin::Or, cmp_x, cmp_k);
             let or_kx = s.m.bin(b, Bin::Or, cmp_k, cmp_x);
+            let or_xnk = s.m.bin(b, Bin::Or, cmp_x, cmp_neg_k);
 
             let p_pos = s.m.bin(b, Bin::Mul, pos_k, x);
             let g_pos = s.m.select(b, cmp_x, zero, p_pos);
             let p_neg = s.m.bin(b, Bin::Mul, x, neg_k);
             let g_neg = s.m.select(b, cmp_x, zero, p_neg);
+            let p_neg_or = s.m.bin(b, Bin::Mul, x, neg_k);
+            let g_neg_or = s.m.select(b, or_xnk, zero, p_neg_or);
             let p_or = s.m.bin(b, Bin::Mul, x, pos_k);
             let g_or = s.m.select(b, or_xk, zero, p_or);
             let p_or_rev = s.m.bin(b, Bin::Mul, pos_k, x);
@@ -15654,7 +15660,8 @@ mod tests {
             let mut expected = Vec::new();
             for (g, prod, foldable) in [
                 (g_pos, p_pos, true),
-                (g_neg, p_neg, true),
+                (g_neg, p_neg, false),
+                (g_neg_or, p_neg_or, false),
                 (g_or, p_or, true),
                 (g_or_rev, p_or_rev, true),
                 (g_bck, p_bck, true),
