@@ -77,16 +77,23 @@ pub fn toggle() {
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static DISPLAYED: AtomicU64 = AtomicU64::new(0);
 
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
+    if crate::frametimes::enabled() {
+        sampler::record_displayed(None);
+    }
 }
 
 /// Frames shown by a present beyond the one it was given: those Streamline's
 /// frame generation adds to it.
 pub(crate) fn presented_more(n: u64) {
     PRESENTS.fetch_add(n, Ordering::Relaxed);
+    if crate::frametimes::enabled() {
+        sampler::record_displayed(Some(n));
+    }
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
@@ -373,7 +380,7 @@ fn cpu_percent() -> Option<Cpu> {
     last.1
 }
 
-pub(crate) use sampler::frame;
+pub(crate) use sampler::{displayed, frame};
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Uses
 /// `select_nth_unstable_by` for the mean duration of the slowest fraction.
@@ -425,7 +432,7 @@ mod sampler {
     use larp_overlay::PerfView;
 
     use crate::overlay::{self, advisor};
-    use super::{COPIED, Ordering, PRESENTS, Size, TOGGLES, toggles};
+    use super::{COPIED, DISPLAYED, Ordering, PRESENTS, Size, TOGGLES, toggles};
 
     const GRAPH_OVER_MS: f64 = 12_000.0;
     const GRAPH_MAX: usize = 3072;
@@ -566,6 +573,33 @@ mod sampler {
                 work.spare = Some(figures);
             }
         }
+    }
+
+    /// Pictures counted at each present, without rescaling earlier frames when generation pauses.
+    pub(crate) fn displayed() -> u64 {
+        DISPLAYED.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn record_displayed(additional: Option<u64>) {
+        count_displayed(&DISPLAYED, FrameGen::now(), additional);
+    }
+
+    fn count_displayed(total: &std::sync::atomic::AtomicU64, generation: FrameGen, additional: Option<u64>) {
+        let pictures = additional.unwrap_or_else(|| u64::from(generation.shown_each().max(1)));
+        total.fetch_add(pictures, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn displayed_count_preserves_frames_when_generation_pauses_and_resumes() {
+        let total = std::sync::atomic::AtomicU64::new(0);
+        for each in [2, 1, 2] {
+            count_displayed(&total, FrameGen { xess: Some(each), ..FrameGen::default() }, None);
+        }
+        assert_eq!(total.load(Ordering::Relaxed), 5);
+        count_displayed(&total, FrameGen { xess: Some(2), ..FrameGen::default() }, Some(3));
+        assert_eq!(total.load(Ordering::Relaxed), 8, "already-generated pictures must not be multiplied again");
+        count_displayed(&total, FrameGen { each: 2, amd_proxy: true, ..FrameGen::default() }, None);
+        assert_eq!(total.load(Ordering::Relaxed), 11);
     }
 
     /// One of the title's frames reached the host's present (on either

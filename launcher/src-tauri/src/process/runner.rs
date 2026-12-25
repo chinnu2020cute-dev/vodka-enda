@@ -2,6 +2,29 @@ use super::*;
 
 const MAX_LAUNCHER_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
+fn forward_user_frametimes(command: &mut Command, config: &Config, inherited: Option<std::ffi::OsString>) {
+    if crate::perf_history::custom_frametimes(config).is_none()
+        && let Some(value) = inherited
+    {
+        command.env("LARP_FRAMETIMES", value);
+    }
+}
+
+#[test]
+fn custom_frame_time_path_and_empty_disable_override_inherited_value() {
+    for configured in [Some("custom.frames"), Some(""), None] {
+        let mut config = Config::default();
+        let mut command = Command::new("unused");
+        if let Some(value) = configured {
+            config.launch.custom_env.insert("larp_frametimes".into(), value.into());
+            command.env("LARP_FRAMETIMES", value);
+        }
+        forward_user_frametimes(&mut command, &config, Some("inherited.frames".into()));
+        let value = command.get_envs().find(|(key, _)| *key == "LARP_FRAMETIMES").unwrap().1.unwrap();
+        assert_eq!(value, configured.unwrap_or("inherited.frames"));
+    }
+}
+
 fn open_launcher_log(logs: &Path) -> std::io::Result<File> {
     fs::create_dir_all(logs)?;
     let path = logs.join("launcher.log");
@@ -353,6 +376,31 @@ impl Runner {
         }
         fs::create_dir_all(&logs)?;
         first.env("LARP_CRASH_DUMP_DIR", &logs);
+        // Frame times for the Benchmark tab (`perf_history`). A value the user set themselves wins. The
+        // Windows child drops managed variables from the launcher's own environment, so a
+        // process-level value is handed back to the game here.
+        let user_frametimes = std::env::var_os("LARP_FRAMETIMES").filter(|v| !v.is_empty());
+        let perf = if kind == Kind::Play {
+            let saved = match &config.session_settings {
+                Some(path) => settings::load_file(path),
+                None => settings::load(&config.paths.data_dir),
+            }
+            .unwrap_or_default();
+            crate::perf_history::begin(
+                base,
+                &config,
+                &hardware,
+                &saved,
+                ctx.inherited("LARP_FRAMETIMES").is_some() || user_frametimes.is_some(),
+            )
+        } else {
+            None
+        };
+        if let Some(perf) = &perf {
+            first.env("LARP_FRAMETIMES", perf.frames_path());
+        } else {
+            forward_user_frametimes(&mut first, &config, user_frametimes);
+        }
         let log = open_launcher_log(&logs)?;
         let mut output = Output {
             installation,
@@ -360,6 +408,7 @@ impl Runner {
             log,
             history: self.history.clone(),
             status: Status::starting(kind),
+            perf,
         };
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
@@ -764,6 +813,16 @@ impl Runner {
             Instant::now(),
         );
         // The Unix wrapper's PID cannot identify a guest crash record.
+        let mut recording = (output.status.kind == Kind::Play)
+            .then(|| output.perf.take())
+            .flatten()
+            .map(|pending| {
+                crate::perf_history::Recording::start(
+                    pending,
+                    crate::platform::WRAPPED,
+                    Instant::now(),
+                )
+            });
         let pid = if !crate::platform::WRAPPED {
             running.child.id()
         } else {
@@ -828,12 +887,18 @@ impl Runner {
                     if let Some(session) = &mut playtime {
                         session.guest_started(Instant::now());
                     }
+                    if let Some(session) = &mut recording {
+                        session.guest_started(Instant::now());
+                    }
                     output.message("Game running");
                     if minimize_window && let Some(window) = output.app.get_webview_window("main") {
                         let _ = window.minimize();
                     }
                 }
                 diagnostics.observe(output.status.kind, line, &lower);
+                if let Some(session) = &mut recording {
+                    session.log_line(&lower);
+                }
                 if crate::platform::WRAPPED && output.status.kind == Kind::Shaders {
                     diagnostics.preparation.combined(line);
                 }
@@ -862,6 +927,11 @@ impl Runner {
                     && session.observe(Instant::now(), &polled)
                 {
                     let _ = output.app.emit("playtime-changed", ());
+                }
+                if let Some(session) = &mut recording
+                    && session.observe(Instant::now(), &polled, cancelled)
+                {
+                    let _ = output.app.emit("perf-changed", ());
                 }
                 exit = match polled {
                     Ok(status) => status,

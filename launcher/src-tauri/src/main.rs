@@ -13,6 +13,7 @@ mod mods;
 mod memory;
 mod nr;
 mod pcsetup;
+mod perf_history;
 mod platform;
 mod presets;
 mod playtime;
@@ -1206,8 +1207,9 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
     })?;
     #[cfg(windows)]
     pcsetup::rdna::set_base(&base);
-    app.manage(Launcher::new(base));
+    app.manage(Launcher::new(base.clone()));
     instance::enter(app)?;
+    perf_history::recover_in_background(app, base);
     if platform::UPDATES {
         updater::cleanup_old_launcher();
     }
@@ -1304,6 +1306,13 @@ fn main() {
             load_vram_observed,
             playtime::playtime_seconds,
             playtime::reset_playtime,
+            perf_history::perf_list,
+            perf_history::perf_rename,
+            perf_history::perf_exclude,
+            perf_history::perf_include,
+            perf_history::perf_delete,
+            perf_history::perf_clear,
+            perf_history::perf_export,
             save_settings,
             load_bindings,
             save_bindings,

@@ -147,6 +147,7 @@ fn portable_launch(json: &str) -> Result<LaunchOptions> {
         "disableNativeMods",
         "autoMinimize",
         "autoRuntimes",
+        "recordPerformance",
         "gpuCrashDiagnostics",
     ] {
         fields.remove(local_key);

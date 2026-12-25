@@ -165,7 +165,13 @@ pub(super) fn flush(s: &mut State) -> bool {
 fn commit(s: &mut State, item: Item, index: Pick) {
     match item {
         Item::Control(id) => {
+            let before = controls::index(id);
             let result = index.map_or_else(|| controls::reset(id), |i| controls::apply(id, i));
+            // A benchmark segment starts only where the running game's
+            // behaviour changed, not for a step back to the same value.
+            if result.is_ok() && controls::index(id) != before {
+                larp_gpu::frametimes::mark("settings");
+            }
             let label = controls::words(id).0;
             let saved = if zh::enabled() { format!("{label}：已保存。") } else { format!("{label} saved.") };
             s.menu.report(result, &saved);
@@ -234,6 +240,7 @@ pub(super) fn change_option(s: &mut State, o: usize, to: Pick, apply: bool) {
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
+            larp_gpu::frametimes::mark("settings");
             if apply {
                 apply_ours(def, to.map(|i| def.choices[i].value));
             }
@@ -245,6 +252,7 @@ pub(super) fn change_option(s: &mut State, o: usize, to: Pick, apply: bool) {
         }
         w @ (When::Now | When::Reset) => {
             opt.queued = Some(to);
+            larp_gpu::frametimes::mark("settings");
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
             if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
         }
