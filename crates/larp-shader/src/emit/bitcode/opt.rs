@@ -2257,11 +2257,11 @@ impl Module {
         {
             self.contract_non_strict_fmad();
         }
+        let mut lmul_changed = false;
         if self.fast_fp && passes & (FOLD | DEAD) == (FOLD | DEAD) {
             if nextgen_codegen() && self.simplify_nextgen_idioms() {
                 self.drop_dead();
             }
-            let mut lmul_changed = false;
             for _ in 0..3 {
                 if !self.simplify_legacy_muls() {
                     break;
@@ -2269,27 +2269,28 @@ impl Module {
                 lmul_changed = true;
                 self.drop_dead();
             }
-            if lmul_changed && passes & GUARDS != 0 && !self.blocks.is_empty() {
-                let mut extra_guards = false;
-                for _ in 0..2 {
-                    if !self.remove_guarded_selects() {
-                        break;
-                    }
-                    extra_guards = true;
-                }
-                if extra_guards {
-                    self.simplify_select_trees();
-                }
-            }
         }
+        let mut guard_followup = lmul_changed;
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             // Run after our explicit DXIL FMad pass. Driver contraction
             // under fast-math flags is still up to the driver.
             self.fold_scaled_integer_guards();
-            if self.fast_fp {
-                self.fold_const_nonzero_legacy_muls();
+            if self.fast_fp && self.fold_const_nonzero_legacy_muls() {
+                guard_followup = true;
             }
             self.merge_linear_blocks();
+        }
+        if guard_followup && passes & GUARDS != 0 && !self.blocks.is_empty() {
+            let mut extra_guards = false;
+            for _ in 0..2 {
+                if !self.remove_guarded_selects() {
+                    break;
+                }
+                extra_guards = true;
+            }
+            if extra_guards {
+                self.simplify_select_trees();
+            }
         }
         if passes & WIDE != 0 {
             if Self::bindless_wide() && self.abi_wide() && passes & DEAD != 0 {
@@ -10551,19 +10552,6 @@ impl Module {
             }
         }
 
-        let match_oeq_zero = |m: &Module, v: V| -> Option<V> {
-            let &Op::Cmp(pred::OEQ, x, y) = m.op_of(v)? else {
-                return None;
-            };
-            if m.f32_value(y).map(f32::to_bits) == Some(0) {
-                Some(x)
-            } else if m.f32_value(x).map(f32::to_bits) == Some(0) {
-                Some(y)
-            } else {
-                None
-            }
-        };
-
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         let mut any_repl = false;
@@ -10590,7 +10578,8 @@ impl Module {
                 let b_fin = self.bounded(b_op, bdepth).is_some() || !self.may_be_non_finite(b_op, 4);
 
                 if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond)
-                    && let (Some(x1), Some(x2)) = (match_oeq_zero(self, c1), match_oeq_zero(self, c2))
+                    && let (Some(x1), Some(x2)) =
+                        (self.match_oeq_pos_zero(c1), self.match_oeq_pos_zero(c2))
                     && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
                 {
                     let (c_a, c_b) = if x1 == a { (c1, c2) } else { (c2, c1) };
@@ -10618,7 +10607,7 @@ impl Module {
                     continue;
                 }
 
-                if let Some(x) = match_oeq_zero(self, cond)
+                if let Some(x) = self.match_oeq_pos_zero(cond)
                     && (x == a || x == b_op)
                 {
                     let other_fin = if x == a { b_fin } else { a_fin };
@@ -10861,49 +10850,97 @@ impl Module {
         }
     }
 
+    fn match_oeq_pos_zero(&self, v: V) -> Option<V> {
+        let &Op::Cmp(pred::OEQ, x, y) = self.op_of(v)? else {
+            return None;
+        };
+        if self.f32_value(y).map(f32::to_bits) == Some(0) {
+            Some(x)
+        } else if self.f32_value(x).map(f32::to_bits) == Some(0) {
+            Some(y)
+        } else {
+            None
+        }
+    }
+
     /// Eliminates legacy zero-guard selects `select(x == +0.0, +0.0, c * x)`
     /// (and the equivalent `or` form when `c == 0.0` is still present) when
     /// `c` is a normal finite float constant and `fast_fp` is enabled, even
     /// when `FAST_MUL_LEGACY` is off (e.g., NaN/Inf-safe AMD profiles).
     ///
-    /// For every IEEE-754 input `x` (normal, `±Inf`, `NaN`, and `+0.0`), `c * x`
-    /// agrees with the guarded select, so this never introduces `0 * Inf = NaN`.
+    /// Because `c` is finite and non-zero, this never introduces `0 * Inf = NaN`
+    /// for normal, `±Inf`, or `NaN` inputs. Sign of zero can differ from the
+    /// select: `c < 0.0` turns `+0.0` into `-0.0`, and `c > 0.0` keeps `-0.0`
+    /// as `-0.0` instead of `+0.0` (consistent with `nsz` under `fast_fp`).
     /// Values in [`Module::strict_fp_cone`] (`SV_Position`, `SV_Depth*`,
-    /// clip/cull distances, `isSpecialFloat`, `ord`/`uno`) and values consumed
-    /// directly by a `bitcast` (which could observe `-0.0`) are preserved.
+    /// clip/cull distances, `isSpecialFloat`, `ord`/`uno`), `self.class_inputs`,
+    /// and the backward cone of `bitcast` / `dx.op.legacyF32ToF16` (including
+    /// indirect `phi`, `select`, `fsub -0.0, _`, and LDS load/store chains)
+    /// are preserved.
     fn fold_const_nonzero_legacy_muls(&mut self) -> bool {
-        let strict_cone = self.strict_fp_cone();
+        let mut protected = self.strict_fp_cone();
         let reached = self.reached();
-        let mut bitcast_used = vec![false; self.insts.len()];
+        let mut sign_seeds: Vec<V> = self.class_inputs.clone();
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
                 continue;
             }
             for &id in &blk.body {
-                if let Op::Cast(Cast::Bitcast, V::Inst(u)) = self.insts[id as usize].op {
-                    bitcast_used[u as usize] = true;
+                match &self.insts[id as usize].op {
+                    Op::Cast(Cast::Bitcast, v) => sign_seeds.push(*v),
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.legacyF32ToF16" =>
+                    {
+                        sign_seeds.extend(args.iter().copied());
+                    }
+                    _ => {}
                 }
             }
         }
-        let match_oeq_pos_zero = |m: &Module, v: V| -> Option<V> {
-            let &Op::Cmp(pred::OEQ, x, y) = m.op_of(v)? else {
-                return None;
+        if !sign_seeds.is_empty() {
+            // Walk backward through SSA operands (phi, select, fsub ±0.0, ...)
+            // and through same-pointer loads/stores without tainting unrelated
+            // globals (unlike `backward_cone`, which seeds every `Op::Store`).
+            let mut work: Vec<u32> = Vec::new();
+            let mut seen_ptrs: Vec<V> = Vec::new();
+            let push_v = |v: V, prot: &mut [bool], w: &mut Vec<u32>| {
+                if let V::Inst(idx) = v
+                    && !prot[idx as usize]
+                {
+                    prot[idx as usize] = true;
+                    w.push(idx);
+                }
             };
-            if m.f32_value(y).map(f32::to_bits) == Some(0) {
-                Some(x)
-            } else if m.f32_value(x).map(f32::to_bits) == Some(0) {
-                Some(y)
-            } else {
-                None
+            for &v in &sign_seeds {
+                push_v(v, &mut protected, &mut work);
             }
-        };
+            while let Some(i) = work.pop() {
+                if let Op::Load(ptr) = self.insts[i as usize].op
+                    && !seen_ptrs.contains(&ptr)
+                {
+                    seen_ptrs.push(ptr);
+                    for blk in &self.blocks {
+                        for &st in &blk.body {
+                            if let Op::Store(dst, val) = self.insts[st as usize].op
+                                && dst == ptr
+                            {
+                                push_v(val, &mut protected, &mut work);
+                            }
+                        }
+                    }
+                }
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    push_v(v, &mut protected, &mut work);
+                });
+            }
+        }
         let mut replacements: Option<Vec<Option<V>>> = None;
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
                 continue;
             }
             for &id in &blk.body {
-                if strict_cone[id as usize] || bitcast_used[id as usize] {
+                if protected[id as usize] {
                     continue;
                 }
                 let Op::Select(cond, zero, prod) = self.insts[id as usize].op else {
@@ -10915,29 +10952,25 @@ impl Module {
                 let Some(&Op::Bin(Bin::Mul, a, b_op)) = self.op_of(prod) else {
                     continue;
                 };
-                let (x, scale) = if let Some(x) = match_oeq_pos_zero(self, cond) {
+                let is_normal_scale = if let Some(x) = self.match_oeq_pos_zero(cond) {
                     if x == a {
-                        (a, b_op)
+                        self.float_k(b_op).is_some_and(f32::is_normal)
                     } else if x == b_op {
-                        (b_op, a)
+                        self.float_k(a).is_some_and(f32::is_normal)
                     } else {
                         continue;
                     }
                 } else if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond)
                     && let (Some(x1), Some(x2)) =
-                        (match_oeq_pos_zero(self, c1), match_oeq_pos_zero(self, c2))
+                        (self.match_oeq_pos_zero(c1), self.match_oeq_pos_zero(c2))
                     && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
                 {
-                    if self.float_k(a).is_some_and(f32::is_normal) {
-                        (b_op, a)
-                    } else {
-                        (a, b_op)
-                    }
+                    self.float_k(a).is_some_and(f32::is_normal)
+                        || self.float_k(b_op).is_some_and(f32::is_normal)
                 } else {
                     continue;
                 };
-                let _ = x;
-                if self.float_k(scale).is_some_and(f32::is_normal) {
+                if is_normal_scale {
                     let repl = replacements.get_or_insert_with(|| vec![None; self.insts.len()]);
                     repl[id as usize] = Some(prod);
                 }
@@ -15557,10 +15590,13 @@ mod tests {
             let neg_zero = s.m.f32((-0.0f32).to_bits());
             let pos_k = s.m.f32(255.0f32.to_bits());
             let neg_k = s.m.f32((-2.0f32).to_bits());
+            let bc_bits = s.m.i32(4.0f32.to_bits());
+            let bc_k = s.m.cast(b, Cast::Bitcast, bc_bits, s.t.f32);
             let cmp_x = s.m.cmp(b, pred::OEQ, x, zero);
             let cmp_y = s.m.cmp(b, pred::OEQ, zero, y);
             let cmp_k = s.m.cmp(b, pred::OEQ, pos_k, zero);
             let or_xk = s.m.bin(b, Bin::Or, cmp_x, cmp_k);
+            let or_kx = s.m.bin(b, Bin::Or, cmp_k, cmp_x);
 
             let p_pos = s.m.bin(b, Bin::Mul, pos_k, x);
             let g_pos = s.m.select(b, cmp_x, zero, p_pos);
@@ -15568,13 +15604,21 @@ mod tests {
             let g_neg = s.m.select(b, cmp_x, zero, p_neg);
             let p_or = s.m.bin(b, Bin::Mul, x, pos_k);
             let g_or = s.m.select(b, or_xk, zero, p_or);
-            // Must remain guarded: dynamic partner, negative zero, mismatch cmp, subnormal/inf/nan.
+            let p_or_rev = s.m.bin(b, Bin::Mul, pos_k, x);
+            let g_or_rev = s.m.select(b, or_kx, zero, p_or_rev);
+            let p_bck = s.m.bin(b, Bin::Mul, x, bc_k);
+            let g_bck = s.m.select(b, cmp_x, zero, p_bck);
+            // Must remain guarded: dynamic partner, negative zero, mismatch cmp, ±0.0/subnormal/inf/nan.
             let p_dyn = s.m.bin(b, Bin::Mul, x, y);
             let g_dyn = s.m.select(b, cmp_x, zero, p_dyn);
             let p_nz = s.m.bin(b, Bin::Mul, pos_k, x);
             let g_nz = s.m.select(b, cmp_x, neg_zero, p_nz);
             let p_mis = s.m.bin(b, Bin::Mul, pos_k, x);
             let g_mis = s.m.select(b, cmp_y, zero, p_mis);
+            let p_zk = s.m.bin(b, Bin::Mul, x, zero);
+            let g_zk = s.m.select(b, cmp_x, zero, p_zk);
+            let p_nzk = s.m.bin(b, Bin::Mul, x, neg_zero);
+            let g_nzk = s.m.select(b, cmp_x, zero, p_nzk);
             let sub_k = s.m.f32(1);
             let p_sub = s.m.bin(b, Bin::Mul, x, sub_k);
             let g_sub = s.m.select(b, cmp_x, zero, p_sub);
@@ -15584,10 +15628,20 @@ mod tests {
             let nan_k = s.m.f32(f32::NAN.to_bits());
             let p_nan = s.m.bin(b, Bin::Mul, x, nan_k);
             let g_nan = s.m.select(b, cmp_x, zero, p_nan);
-            // Must remain guarded: bitcast user and strict output cone.
+            // Must remain guarded: direct & indirect bitcast users, class_inputs, legacyF32ToF16, strict output cone.
             let p_bc = s.m.bin(b, Bin::Mul, pos_k, x);
             let g_bc = s.m.select(b, cmp_x, zero, p_bc);
             let bc = s.m.cast(b, Cast::Bitcast, g_bc, s.t.i32);
+            let p_ibc = s.m.bin(b, Bin::Mul, pos_k, x);
+            let g_ibc = s.m.select(b, cmp_x, zero, p_ibc);
+            let ibc_neg = s.m.bin(b, Bin::Sub, neg_zero, g_ibc);
+            let ibc = s.m.cast(b, Cast::Bitcast, ibc_neg, s.t.i32);
+            let p_cls = s.m.bin(b, Bin::Mul, pos_k, x);
+            let g_cls = s.m.select(b, cmp_x, zero, p_cls);
+            s.m.note_class_input(g_cls);
+            let p_f16 = s.m.bin(b, Bin::Mul, pos_k, x);
+            let g_f16 = s.m.select(b, cmp_x, zero, p_f16);
+            let f16 = s.op(b, "legacyF32ToF16", Attr::ReadNone, s.t.i32, 1, &[g_f16]);
             let id0 = s.m.i32(0);
             let col0 = s.m.i8(0);
             // Separate non-LDS input for the strict output so `strict_fp_cone`'s
@@ -15602,17 +15656,25 @@ mod tests {
                 (g_pos, p_pos, true),
                 (g_neg, p_neg, true),
                 (g_or, p_or, true),
+                (g_or_rev, p_or_rev, true),
+                (g_bck, p_bck, true),
                 (g_dyn, p_dyn, false),
                 (g_nz, p_nz, false),
                 (g_mis, p_mis, false),
+                (g_zk, p_zk, false),
+                (g_nzk, p_nzk, false),
                 (g_sub, p_sub, false),
                 (g_inf, p_inf, false),
                 (g_nan, p_nan, false),
+                (g_cls, p_cls, false),
+                (g_f16, p_f16, false),
             ] {
                 s.m.store(b, out, g);
                 expected.push(if fast && foldable { prod } else { g });
             }
             s.m.store(b, out_i, bc);
+            s.m.store(b, out_i, ibc);
+            s.m.store(b, out_i, f16);
             s.op(
                 b,
                 "storeOutput.f32",
@@ -15622,10 +15684,12 @@ mod tests {
                 &[id0, id0, col0, g_strict],
             );
             s.m.terminate(b, Term::Ret);
-            // Call the pass directly so non-AMD default `FAST_MUL_LEGACY` in
-            // `simplify_legacy_muls` does not conflate assertions on `g_sub`.
             if fast {
-                s.m.fold_const_nonzero_legacy_muls();
+                assert!(s.m.fold_const_nonzero_legacy_muls(), "expected fold under fast_fp");
+                assert!(!s.m.fold_const_nonzero_legacy_muls(), "second pass should be idempotent");
+            } else {
+                // Exercise the real `optimise_with_limits` gate when `fast_fp == false`.
+                s.m.optimise(FOLD | DEAD);
             }
 
             let stored: Vec<_> = s.m.blocks[b]
@@ -15640,6 +15704,10 @@ mod tests {
             assert!(matches!(
                 s.m.op_of(bc),
                 Some(Op::Cast(Cast::Bitcast, v)) if *v == g_bc
+            ));
+            assert!(matches!(
+                s.m.op_of(ibc_neg),
+                Some(Op::Bin(Bin::Sub, z, v)) if *z == neg_zero && *v == g_ibc
             ));
             let strict_val = s.m.blocks[b]
                 .body
