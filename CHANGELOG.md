@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.5.0-pre.4.1 — replacement shaders from git.gtahub.st
 
-- **Replacement shaders come from git.gtahub.st.** The launcher and `get-runtimes.ps1` take them from its copy of skuza-oss/vodka and no longer ask GitHub. The other runtimes still come from their publishers.
+A launcher patch on 1.5.0-pre.4; the game program is unchanged.
+
+- **Replacement shaders come from git.gtahub.st.** The launcher, `play.ps1` and `get-runtimes.ps1` take them from its copy of skuza-oss/vodka and no longer ask GitHub. They are still checked against that release's SHA-256 list. The other runtimes still come from their publishers.
+- **The newest shaders there are from VODKA 0.9.0.** If the launcher had already fetched newer ones from GitHub, the next check replaces them with those of 0.9.0.
 
 ## 1.5.0-pre.4 — faster AMD shaders and less CPU work on the GPU path, mod profiles, playtime, updates from git.gtahub.st
 
