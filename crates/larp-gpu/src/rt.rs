@@ -2206,6 +2206,12 @@ impl Lease {
         })
     }
 
+    /// A range taken strictly from existing slab free space without allocating a
+    /// new `Kind::CardRt` buffer.
+    fn take_existing(size: u64, compacted: bool) -> Option<Lease> {
+        Self::take_with(size, compacted, segregate_slabs(), slab_size(), |_| None)
+    }
+
     fn take_with(
         size: u64,
         compacted: bool,
@@ -6416,6 +6422,49 @@ fn rt_compact_pressure(figures: Option<crate::cardmem::Figures>) -> bool {
     figures.is_some_and(|f| f.budget != 0 && f.used > f.target())
 }
 
+fn rt_compact_over_budget(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.used > f.budget)
+}
+
+const COMPACT_FRAME_CAP_NORMAL: u64 = 64 << 20;
+const COMPACT_FRAME_CAP_PRESSURE: u64 = 128 << 20;
+const COMPACT_FRAME_CAP_OVER_BUDGET: u64 = 32 << 20;
+const COMPACT_IN_FLIGHT_CAP_NORMAL: u64 = 128 << 20;
+const COMPACT_IN_FLIGHT_CAP_OVER_BUDGET: u64 = 64 << 20;
+
+static COMPACT_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+struct CompactInFlightGuard {
+    counter: &'static AtomicU64,
+    bytes: u64,
+}
+
+impl CompactInFlightGuard {
+    fn acquire(bytes: u64) -> Self {
+        Self::acquire_from(&COMPACT_IN_FLIGHT, bytes)
+    }
+
+    fn acquire_from(counter: &'static AtomicU64, bytes: u64) -> Self {
+        if bytes != 0 {
+            counter.fetch_add(bytes, Ordering::AcqRel);
+        }
+        Self { counter, bytes }
+    }
+
+    fn take(&mut self) -> Self {
+        let bytes = std::mem::replace(&mut self.bytes, 0);
+        Self { counter: self.counter, bytes }
+    }
+}
+
+impl Drop for CompactInFlightGuard {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CompactCandidate {
     name: u64,
@@ -6441,18 +6490,45 @@ struct CompactBudget {
 }
 
 impl CompactBudget {
-    fn reserve(&mut self, frame: u64, pressure: bool, found: &mut Vec<CompactCandidate>) {
+    fn reserve(
+        &mut self,
+        frame: u64,
+        pressure: bool,
+        over_budget: bool,
+        in_flight: u64,
+        found: &mut Vec<CompactCandidate>,
+    ) {
         if self.frame < frame {
             self.frame = frame;
             self.bytes = 0;
         }
-        let limit = if pressure { 128 << 20 } else { 64 << 20 };
+        let frame_limit = if over_budget {
+            COMPACT_FRAME_CAP_OVER_BUDGET
+        } else if pressure {
+            COMPACT_FRAME_CAP_PRESSURE
+        } else {
+            COMPACT_FRAME_CAP_NORMAL
+        };
+        let in_flight_cap = if over_budget {
+            COMPACT_IN_FLIGHT_CAP_OVER_BUDGET
+        } else {
+            COMPACT_IN_FLIGHT_CAP_NORMAL
+        };
+        if in_flight >= in_flight_cap {
+            found.clear();
+            return;
+        }
+        let mut queued = in_flight;
         for (i, c) in found.iter().enumerate() {
-            if self.bytes != 0 && self.bytes.saturating_add(c.old_len) > limit {
+            let over_frame = self.bytes.saturating_add(c.old_len) > frame_limit;
+            let over_flight = queued.saturating_add(c.old_len) > in_flight_cap;
+            let allow_single_oversized = !over_budget && self.bytes == 0 && in_flight == 0;
+            if !allow_single_oversized && (over_frame || over_flight) {
                 found.truncate(i);
                 break;
             }
             self.bytes += c.old_len;
+            queued += c.old_len;
         }
     }
 }
@@ -6470,6 +6546,7 @@ struct PrebuiltCompaction {
 struct RetiredPrebuilt {
     _old: Vec<(Arc<Lease>, ID3D12Resource)>,
     _copies: Vec<PrebuiltCompaction>,
+    _in_flight: CompactInFlightGuard,
 }
 
 // SAFETY: D3D12 objects and `Arc<Lease>` are free-threaded.
@@ -6508,6 +6585,7 @@ fn prebuilt_drop_action(
 struct PrebuiltLanded {
     copies: Vec<PrebuiltCompaction>,
     submitted: Arc<std::sync::atomic::AtomicBool>,
+    in_flight: CompactInFlightGuard,
 }
 
 // SAFETY: D3D12 objects and Arc<Lease> are free-threaded; Landed drops only
@@ -6575,7 +6653,11 @@ impl Drop for PrebuiltLanded {
         // Hold old leases and resources past all in-flight GPU submissions
         // outside `map()` so no active TLAS/trace can read overwritten bytes.
         if submitted {
-            crate::host::retire(RetiredPrebuilt { _old: to_retire, _copies: copies });
+            crate::host::retire(RetiredPrebuilt {
+                _old: to_retire,
+                _copies: copies,
+                _in_flight: self.in_flight.take(),
+            });
         }
     }
 }
@@ -6624,17 +6706,37 @@ fn prebuilt_candidates(most: usize, largest_first: bool) -> Vec<CompactCandidate
 
 fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     static BUDGET: Mutex<CompactBudget> = Mutex::new(CompactBudget { frame: 0, bytes: 0 });
-    let pressure = rt_compact_pressure(crate::cardmem::figures());
+    let figures = crate::cardmem::figures();
+    let pressure = rt_compact_pressure(figures);
+    let over_budget = rt_compact_over_budget(figures);
+    let in_flight_now = COMPACT_IN_FLIGHT.load(Ordering::Acquire);
     let frame = crate::frame::current();
     let mut found = prebuilt_candidates(compact_most(pressure), pressure && segregate_slabs());
     if found.is_empty() {
         return;
     }
-    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).reserve(frame, pressure, &mut found);
+    BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reserve(frame, pressure, over_budget, in_flight_now, &mut found);
+    if found.is_empty() {
+        return;
+    }
     let mut taken = Vec::with_capacity(found.len());
     for c in found {
-        // Allocate outside `map()`.
-        let Some(new_lease) = Lease::take(c.size, true) else { break };
+        // Allocate outside `map()`. While over OS budget, reuse only existing
+        // free slab runs so compaction cannot grow `Kind::CardRt` heaps.
+        let new_lease = if over_budget {
+            match Lease::take_existing(c.size, true) {
+                Some(l) => l,
+                None => continue,
+            }
+        } else {
+            match Lease::take(c.size, true) {
+                Some(l) => l,
+                None => break,
+            }
+        };
         taken.push((c, Arc::new(new_lease)));
     }
     if taken.is_empty() {
@@ -6714,7 +6816,9 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         l.keep(&c.old_resource);
         l.keep(&c.new_lease.resource);
     }
-    l.hold(Box::new(PrebuiltLanded { copies, submitted }));
+    let reserved: u64 = copies.iter().map(|c| c.old_lease.len).sum();
+    let in_flight = CompactInFlightGuard::acquire(reserved);
+    l.hold(Box::new(PrebuiltLanded { copies, submitted, in_flight }));
 }
 
 /// Whether a global wait stands between the position copies and the builds: NVIDIA under Wine.
@@ -9167,18 +9271,67 @@ mod triangles_shader_tests {
         assert!(compact_worthwhile(2048, 4096));
 
         // CompactBudget caps normal frames at 64 MiB and pressure frames at 128 MiB,
-        // always admitting at least one oversized entry on a fresh frame.
+        // allowing a single oversized entry only when not over budget and nothing is in flight.
         let mut budget = CompactBudget::default();
         let make = |name, old_len| CompactCandidate { name, build_gen: 1, old_len, size: old_len / 2 };
         let mut batch = vec![make(1, 50 << 20), make(2, 40 << 20)];
-        budget.reserve(10, false, &mut batch);
+        budget.reserve(10, false, false, 0, &mut batch);
         assert_eq!(batch.len(), 1);
         let mut pressure_batch = vec![make(1, 80 << 20), make(2, 40 << 20), make(3, 40 << 20)];
-        budget.reserve(11, true, &mut pressure_batch);
+        budget.reserve(11, true, false, 0, &mut pressure_batch);
         assert_eq!(pressure_batch.len(), 2);
         let mut huge = vec![make(1, 200 << 20), make(2, 1024)];
-        budget.reserve(12, false, &mut huge);
+        budget.reserve(12, false, false, 0, &mut huge);
         assert_eq!(huge.len(), 1);
+        // Over-budget caps frame work to 32 MiB, refuses oversized entries, and respects the 64 MiB in-flight cap.
+        let mut over = vec![make(1, 20 << 20), make(2, 20 << 20)];
+        budget.reserve(13, true, true, 0, &mut over);
+        assert_eq!(over.len(), 1);
+        let mut over_huge = vec![make(1, 40 << 20)];
+        budget.reserve(14, true, true, 0, &mut over_huge);
+        assert!(over_huge.is_empty());
+        let mut over_flight = vec![make(1, 20 << 20), make(2, 20 << 20)];
+        budget.reserve(15, true, true, 40 << 20, &mut over_flight);
+        assert_eq!(over_flight.len(), 1);
+        let mut stalled = vec![make(1, 1 << 20)];
+        budget.reserve(16, true, true, COMPACT_IN_FLIGHT_CAP_OVER_BUDGET, &mut stalled);
+        assert!(stalled.is_empty());
+        let mut normal_stalled = vec![make(1, 1 << 20)];
+        budget.reserve(17, false, false, COMPACT_IN_FLIGHT_CAP_NORMAL, &mut normal_stalled);
+        assert!(normal_stalled.is_empty());
+        // Cross-frame huge entry is blocked while another compaction copy is still in flight.
+        let mut huge_busy = vec![make(1, 200 << 20)];
+        budget.reserve(18, false, false, 1 << 20, &mut huge_busy);
+        assert!(huge_busy.is_empty());
+    }
+
+    #[test]
+    fn compact_in_flight_guard_accounts_and_releases_across_transfer() {
+        static TEST_FLIGHT: AtomicU64 = AtomicU64::new(0);
+        let mut g1 = CompactInFlightGuard::acquire_from(&TEST_FLIGHT, 12 << 20);
+        assert_eq!(TEST_FLIGHT.load(Ordering::Acquire), 12 << 20);
+        let g2 = g1.take();
+        drop(g1);
+        assert_eq!(TEST_FLIGHT.load(Ordering::Acquire), 12 << 20);
+        drop(g2);
+        assert_eq!(TEST_FLIGHT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rt_compact_over_budget_matches_os_budget_and_take_existing_refuses_allocation() {
+        let mk = |used, budget| crate::cardmem::Figures { used, budget, system: budget };
+        assert!(!rt_compact_over_budget(None));
+        assert!(!rt_compact_over_budget(Some(mk(7 << 30, 0))));
+        assert!(!rt_compact_over_budget(Some(mk(7 << 30, 7 << 30))));
+        assert!(rt_compact_over_budget(Some(mk((7 << 30) + 1, 7 << 30))));
+        let mut called = false;
+        let got = Lease::take_with(4096, true, true, 16 << 20, |_| {
+            called = true;
+            None
+        });
+        assert!(got.is_none());
+        assert!(called);
+        assert!(Lease::take_existing(4096, true).is_none());
     }
 
     #[test]
