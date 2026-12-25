@@ -1060,6 +1060,12 @@ impl Drop for Pending {
     }
 }
 
+pub(crate) fn custom_frametimes(config: &Config) -> Option<&str> {
+    config.launch.custom_env.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("LARP_FRAMETIMES"))
+        .map(|(_, value)| value.as_str())
+}
+
 /// Reserves the files of a Play session. `None` when recording is off, the user
 /// set `LARP_FRAMETIMES` themselves (`user_set`, from the environment) or the files
 /// cannot be created: a launch never fails over its history.
@@ -1070,14 +1076,10 @@ pub(crate) fn begin(
     saved: &Values,
     user_set: bool,
 ) -> Option<Pending> {
-    let custom = config
-        .launch
-        .custom_env
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("LARP_FRAMETIMES"));
-    if !config.launch.record_performance || user_set || custom {
+    if !config.launch.record_performance || user_set || custom_frametimes(config).is_some() {
         return None;
     }
+
     let mut pending = create(
         base,
         snapshot_hardware(hardware),

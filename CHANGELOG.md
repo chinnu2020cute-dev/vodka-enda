@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Benchmark capture correctness:** explicit custom frame-time paths (including an empty value to disable capture) take precedence over inherited values. Displayed-picture counts accumulate at each present, so frame-generation pauses cannot retroactively rescale earlier pictures.
+
 - **Benchmark graph selection:** the normal graph shows only the saved gameplay range. Editing restores the full chart, with excluded frames grayed out and the included range colored live as the handles move.
 
 - **Visual benchmark timeline editor:** drag start/end handles or click the expanded graph to select gameplay to **include**. Only whole frames inside that range count; outside frames and other settings segments are ignored. Floating readouts show endpoint time and chart-sample FPS while dragging; arrow keys fine-tune the selection. Restore original recording undoes the trim.

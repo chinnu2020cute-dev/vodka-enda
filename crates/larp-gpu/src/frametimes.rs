@@ -19,6 +19,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(true);
 /// A `# presents` line about every this many microseconds of play.
 const PRESENTS_EVERY_US: u64 = 5_000_000;
 
+pub(crate) fn enabled() -> bool {
+    STATE.load(Relaxed) == 2
+}
+
 /// Notes one time between presents, in microseconds.
 pub(crate) fn note(us: u64) {
     let state = match STATE.load(Relaxed) {

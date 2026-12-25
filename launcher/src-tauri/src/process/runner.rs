@@ -2,6 +2,29 @@ use super::*;
 
 const MAX_LAUNCHER_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
+fn forward_user_frametimes(command: &mut Command, config: &Config, inherited: Option<std::ffi::OsString>) {
+    if crate::perf_history::custom_frametimes(config).is_none()
+        && let Some(value) = inherited
+    {
+        command.env("LARP_FRAMETIMES", value);
+    }
+}
+
+#[test]
+fn custom_frame_time_path_and_empty_disable_override_inherited_value() {
+    for configured in [Some("custom.frames"), Some(""), None] {
+        let mut config = Config::default();
+        let mut command = Command::new("unused");
+        if let Some(value) = configured {
+            config.launch.custom_env.insert("larp_frametimes".into(), value.into());
+            command.env("LARP_FRAMETIMES", value);
+        }
+        forward_user_frametimes(&mut command, &config, Some("inherited.frames".into()));
+        let value = command.get_envs().find(|(key, _)| *key == "LARP_FRAMETIMES").unwrap().1.unwrap();
+        assert_eq!(value, configured.unwrap_or("inherited.frames"));
+    }
+}
+
 fn open_launcher_log(logs: &Path) -> std::io::Result<File> {
     fs::create_dir_all(logs)?;
     let path = logs.join("launcher.log");
@@ -375,8 +398,8 @@ impl Runner {
         };
         if let Some(perf) = &perf {
             first.env("LARP_FRAMETIMES", perf.frames_path());
-        } else if let Some(value) = user_frametimes {
-            first.env("LARP_FRAMETIMES", value);
+        } else {
+            forward_user_frametimes(&mut first, &config, user_frametimes);
         }
         let log = open_launcher_log(&logs)?;
         let mut output = Output {
