@@ -50,7 +50,7 @@ fn the_quit_button_asks_before_it_quits() {
         menu: Menu::default(),
         manager: None,
         live: false,
-        applied: false,
+        applied: None,
     };
     let now = Instant::now();
     let poll = |s: &mut State, held| input::poll_at(s, held, held != 0, &[], now);
@@ -102,7 +102,7 @@ fn the_page_buttons_reach_the_quit_button_past_the_last_tab() {
         menu: Menu::default(),
         manager: None,
         live: false,
-        applied: false,
+        applied: None,
     };
     let now = Instant::now();
     let poll = |s: &mut State, held| input::poll_at(s, held, held != 0, &[], now);
@@ -153,7 +153,7 @@ fn turned_off_the_quit_button_is_gone_and_the_tabs_wrap() {
         menu: Menu::default(),
         manager: None,
         live: false,
-        applied: false,
+        applied: None,
     };
     let now = Instant::now();
     let poll = |s: &mut State, held| input::poll_at(s, held, held != 0, &[], now);
