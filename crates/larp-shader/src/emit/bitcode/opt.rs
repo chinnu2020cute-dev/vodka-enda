@@ -2286,6 +2286,9 @@ impl Module {
             // Run after our explicit DXIL FMad pass. Driver contraction
             // under fast-math flags is still up to the driver.
             self.fold_scaled_integer_guards();
+            if self.fast_fp {
+                self.fold_const_nonzero_legacy_muls();
+            }
             self.merge_linear_blocks();
         }
         if passes & WIDE != 0 {
@@ -10858,6 +10861,99 @@ impl Module {
         }
     }
 
+    /// Eliminates legacy zero-guard selects `select(x == +0.0, +0.0, c * x)`
+    /// (and the equivalent `or` form when `c == 0.0` is still present) when
+    /// `c` is a normal finite float constant and `fast_fp` is enabled, even
+    /// when `FAST_MUL_LEGACY` is off (e.g., NaN/Inf-safe AMD profiles).
+    ///
+    /// For every IEEE-754 input `x` (normal, `±Inf`, `NaN`, and `+0.0`), `c * x`
+    /// agrees with the guarded select, so this never introduces `0 * Inf = NaN`.
+    /// Values in [`Module::strict_fp_cone`] (`SV_Position`, `SV_Depth*`,
+    /// clip/cull distances, `isSpecialFloat`, `ord`/`uno`) and values consumed
+    /// directly by a `bitcast` (which could observe `-0.0`) are preserved.
+    fn fold_const_nonzero_legacy_muls(&mut self) -> bool {
+        let strict_cone = self.strict_fp_cone();
+        let reached = self.reached();
+        let mut bitcast_used = vec![false; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if let Op::Cast(Cast::Bitcast, V::Inst(u)) = self.insts[id as usize].op {
+                    bitcast_used[u as usize] = true;
+                }
+            }
+        }
+        let match_oeq_pos_zero = |m: &Module, v: V| -> Option<V> {
+            let &Op::Cmp(pred::OEQ, x, y) = m.op_of(v)? else {
+                return None;
+            };
+            if m.f32_value(y).map(f32::to_bits) == Some(0) {
+                Some(x)
+            } else if m.f32_value(x).map(f32::to_bits) == Some(0) {
+                Some(y)
+            } else {
+                None
+            }
+        };
+        let mut replacements: Option<Vec<Option<V>>> = None;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if strict_cone[id as usize] || bitcast_used[id as usize] {
+                    continue;
+                }
+                let Op::Select(cond, zero, prod) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if self.f32_value(zero).map(f32::to_bits) != Some(0) {
+                    continue;
+                }
+                let Some(&Op::Bin(Bin::Mul, a, b_op)) = self.op_of(prod) else {
+                    continue;
+                };
+                let (x, scale) = if let Some(x) = match_oeq_pos_zero(self, cond) {
+                    if x == a {
+                        (a, b_op)
+                    } else if x == b_op {
+                        (b_op, a)
+                    } else {
+                        continue;
+                    }
+                } else if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond)
+                    && let (Some(x1), Some(x2)) =
+                        (match_oeq_pos_zero(self, c1), match_oeq_pos_zero(self, c2))
+                    && ((x1 == a && x2 == b_op) || (x1 == b_op && x2 == a))
+                {
+                    if self.float_k(a).is_some_and(f32::is_normal) {
+                        (b_op, a)
+                    } else {
+                        (a, b_op)
+                    }
+                } else {
+                    continue;
+                };
+                let _ = x;
+                if self.float_k(scale).is_some_and(f32::is_normal) {
+                    let repl = replacements.get_or_insert_with(|| vec![None; self.insts.len()]);
+                    repl[id as usize] = Some(prod);
+                }
+            }
+        }
+        if let Some(repl) = replacements {
+            self.blocks.iter_mut().for_each(|blk| {
+                blk.body.retain(|&i| repl[i as usize].is_none());
+            });
+            self.rewrite_values(&repl);
+            self.drop_dead();
+            return true;
+        }
+        false
+    }
+
     /// Contracts single-use, same-block `fmul` + `fadd` (and `fmul` + `fsub` with
     /// a finite constant) into `dx.op.tertiary.f32(FMad)` ONLY for instructions
     /// outside [`Module::strict_fp_insts`], preserving 100% bit-exact `SV_Position`
@@ -15442,6 +15538,123 @@ mod tests {
                 .iter()
                 .all(|&i| !matches!(m.insts[i as usize].op, Op::Cast(..)))
         );
+    }
+
+    #[test]
+    fn const_nonzero_legacy_mul_respects_fast_fp_strict_cone_and_bitcast() {
+        for fast in [false, true] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            s.m.set_fast_fp(fast);
+            s.m.set_strict_outputs(vec![0]);
+            let p = s.m.global("vals", s.t.f32, 3);
+            let out = s.m.global("out", s.t.f32, 3);
+            let out_i = s.m.global("out_i", s.t.i32, 3);
+            let p2 = s.m.global("vals2", s.t.f32, 3);
+            let x = s.m.load(b, p);
+            let y = s.m.load(b, p2);
+            let zero = s.m.f32(0);
+            let neg_zero = s.m.f32((-0.0f32).to_bits());
+            let pos_k = s.m.f32(255.0f32.to_bits());
+            let neg_k = s.m.f32((-2.0f32).to_bits());
+            let cmp_x = s.m.cmp(b, pred::OEQ, x, zero);
+            let cmp_y = s.m.cmp(b, pred::OEQ, zero, y);
+            let cmp_k = s.m.cmp(b, pred::OEQ, pos_k, zero);
+            let or_xk = s.m.bin(b, Bin::Or, cmp_x, cmp_k);
+
+            let p_pos = s.m.bin(b, Bin::Mul, pos_k, x);
+            let g_pos = s.m.select(b, cmp_x, zero, p_pos);
+            let p_neg = s.m.bin(b, Bin::Mul, x, neg_k);
+            let g_neg = s.m.select(b, cmp_x, zero, p_neg);
+            let p_or = s.m.bin(b, Bin::Mul, x, pos_k);
+            let g_or = s.m.select(b, or_xk, zero, p_or);
+            // Must remain guarded: dynamic partner, negative zero, mismatch cmp, subnormal/inf/nan.
+            let p_dyn = s.m.bin(b, Bin::Mul, x, y);
+            let g_dyn = s.m.select(b, cmp_x, zero, p_dyn);
+            let p_nz = s.m.bin(b, Bin::Mul, pos_k, x);
+            let g_nz = s.m.select(b, cmp_x, neg_zero, p_nz);
+            let p_mis = s.m.bin(b, Bin::Mul, pos_k, x);
+            let g_mis = s.m.select(b, cmp_y, zero, p_mis);
+            let sub_k = s.m.f32(1);
+            let p_sub = s.m.bin(b, Bin::Mul, x, sub_k);
+            let g_sub = s.m.select(b, cmp_x, zero, p_sub);
+            let inf_k = s.m.f32(f32::INFINITY.to_bits());
+            let p_inf = s.m.bin(b, Bin::Mul, x, inf_k);
+            let g_inf = s.m.select(b, cmp_x, zero, p_inf);
+            let nan_k = s.m.f32(f32::NAN.to_bits());
+            let p_nan = s.m.bin(b, Bin::Mul, x, nan_k);
+            let g_nan = s.m.select(b, cmp_x, zero, p_nan);
+            // Must remain guarded: bitcast user and strict output cone.
+            let p_bc = s.m.bin(b, Bin::Mul, pos_k, x);
+            let g_bc = s.m.select(b, cmp_x, zero, p_bc);
+            let bc = s.m.cast(b, Cast::Bitcast, g_bc, s.t.i32);
+            let id0 = s.m.i32(0);
+            let col0 = s.m.i8(0);
+            // Separate non-LDS input for the strict output so `strict_fp_cone`'s
+            // conservative LDS tainting doesn't mark every unrelated `Op::Store`.
+            let sx = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[id0, id0, col0, id0]);
+            let cmp_sx = s.m.cmp(b, pred::OEQ, sx, zero);
+            let p_strict = s.m.bin(b, Bin::Mul, pos_k, sx);
+            let g_strict = s.m.select(b, cmp_sx, zero, p_strict);
+
+            let mut expected = Vec::new();
+            for (g, prod, foldable) in [
+                (g_pos, p_pos, true),
+                (g_neg, p_neg, true),
+                (g_or, p_or, true),
+                (g_dyn, p_dyn, false),
+                (g_nz, p_nz, false),
+                (g_mis, p_mis, false),
+                (g_sub, p_sub, false),
+                (g_inf, p_inf, false),
+                (g_nan, p_nan, false),
+            ] {
+                s.m.store(b, out, g);
+                expected.push(if fast && foldable { prod } else { g });
+            }
+            s.m.store(b, out_i, bc);
+            s.op(
+                b,
+                "storeOutput.f32",
+                Attr::NoUnwind,
+                s.t.void,
+                5,
+                &[id0, id0, col0, g_strict],
+            );
+            s.m.terminate(b, Term::Ret);
+            // Call the pass directly so non-AMD default `FAST_MUL_LEGACY` in
+            // `simplify_legacy_muls` does not conflate assertions on `g_sub`.
+            if fast {
+                s.m.fold_const_nonzero_legacy_muls();
+            }
+
+            let stored: Vec<_> = s.m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&i| match s.m.insts[i as usize].op {
+                    Op::Store(dst, value) if dst == out => Some(value),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stored, expected, "fast={fast}");
+            assert!(matches!(
+                s.m.op_of(bc),
+                Some(Op::Cast(Cast::Bitcast, v)) if *v == g_bc
+            ));
+            let strict_val = s.m.blocks[b]
+                .body
+                .iter()
+                .find_map(|&i| match &s.m.insts[i as usize].op {
+                    Op::Call(f, args)
+                        if s.m.funcs[*f as usize].name == "dx.op.storeOutput.f32" =>
+                    {
+                        Some(args[4])
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(strict_val, g_strict);
+        }
     }
 
     #[test]
