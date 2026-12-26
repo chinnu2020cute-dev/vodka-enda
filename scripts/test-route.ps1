@@ -36,6 +36,10 @@ Seconds a run may take, start included, before it is closed. Default 1800 (the f
 compiles for a long time).
 .PARAMETER Game
 The game's folder or executable. Default: the one play.ps1 remembers (play.txt).
+.PARAMETER ExportJson
+Writes a versioned benchmark.json beside summary.csv. It contains run completion,
+scene and route metadata, ordered segments and both FPS-low definitions. It omits
+local paths and environment values.
 .EXAMPLE
 .\test-route.ps1 -Pack D:\vr-tests -Scene day-street -Freeze
 .EXAMPLE
@@ -54,7 +58,8 @@ param(
     [string]$Game,
     [ValidateSet('series-x', 'series-s')] [string]$Console = 'series-x',
     [string]$Resolution,
-    [ValidateRange(20, 240)] [int]$FrameRate = 60
+    [ValidateRange(20, 240)] [int]$FrameRate = 60,
+    [switch]$ExportJson
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -140,12 +145,22 @@ function Measure-Segment($segment) {
     $mean = ($sorted | Measure-Object -Average).Average
     $at = { param($q) $sorted[[math]::Min($n - 1, [int][math]::Floor($q * $n))] }
     $f = { param($us) if ($us -gt 0) { [math]::Round(1e6 / $us, 1) } else { 0 } }
+    $slowLow = {
+        param($share)
+        if ($n -lt $share) { return $null }
+        $count = [math]::Ceiling($n / [double]$share)
+        $slowestUs = ($sorted | Select-Object -Last $count | Measure-Object -Sum).Sum
+        & $f ($slowestUs / $count)
+    }
     [pscustomobject]@{
         Segment   = $segment.Label
         Frames    = $n
+        ElapsedUs = if ($n -gt 0) { [math]::Round(($sorted | Measure-Object -Sum).Sum) } else { 0 }
         AvgFps    = & $f $mean
         Low1Fps   = & $f (& $at 0.99)
         Low01Fps  = & $f (& $at 0.999)
+        SlowLow1Fps  = & $slowLow 100
+        SlowLow01Fps = & $slowLow 1000
         LongestMs = [math]::Round($sorted[$n - 1] / 1000, 1)
     }
 }
@@ -293,6 +308,7 @@ $previous = Get-ChildItem -LiteralPath $results -Directory -ErrorAction Silently
 $batch = Join-Path $results (Get-Date -Format 'yyyyMMdd-HHmmss')
 New-Item -ItemType Directory -Force -Path $batch | Out-Null
 $rows = [System.Collections.Generic.List[object]]::new()
+$jsonRuns = [System.Collections.Generic.List[object]]::new()
 
 foreach ($name in $scenes) {
     $dir = Join-Path $Pack $name
@@ -318,18 +334,55 @@ foreach ($name in $scenes) {
         Remove-Item -LiteralPath $data -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath (Join-Path $out 'done') -ErrorAction SilentlyContinue
         $measured = @(Read-Segments (Join-Path $out 'frametimes.txt') | ForEach-Object { Measure-Segment $_ })
+        $completed = $how -eq 'done'
+        $routeRevision = (Get-FileHash -LiteralPath $route -Algorithm SHA256).Hash.ToLowerInvariant()
+        $markers = [System.Collections.Generic.List[object]]::new()
+        foreach ($line in Get-Content -LiteralPath $route) {
+            $mark = [regex]::Match($line, '^w([0-9.]+)\s+mark\s+(.+?)\s*$')
+            if ($mark.Success) {
+                $markers.Add([pscustomobject]@{
+                    seconds = [math]::Round([double]::Parse($mark.Groups[1].Value, [cultureinfo]::InvariantCulture), 3)
+                    name = $mark.Groups[2].Value.Trim()
+                })
+            }
+        }
+        $jsonSegments = [System.Collections.Generic.List[object]]::new()
         $lines = @("scene $name, run ${run}: $how", ($measured | Format-Table -AutoSize | Out-String -Width 200).TrimEnd())
         Set-Content -LiteralPath (Join-Path $out 'summary.txt') -Value $lines -Encoding utf8
         foreach ($m in $measured) {
             $rows.Add([pscustomobject]@{
                     Scene = $name; Run = $run; Result = $how; Segment = $m.Segment; Frames = $m.Frames
+                    Completed = $completed
                     # Export-Csv formats numbers in the local culture. Keep summary.csv portable.
                     AvgFps = $m.AvgFps.ToString([cultureinfo]::InvariantCulture)
-                    Low1Fps = $m.Low1Fps.ToString([cultureinfo]::InvariantCulture)
-                    Low01Fps = $m.Low01Fps.ToString([cultureinfo]::InvariantCulture)
+                    FpsFromP99Ms = $m.Low1Fps.ToString([cultureinfo]::InvariantCulture)
+                    FpsFromP999Ms = $m.Low01Fps.ToString([cultureinfo]::InvariantCulture)
+                    FpsFromSlowest1PctMean = if ($null -ne $m.SlowLow1Fps) { $m.SlowLow1Fps.ToString([cultureinfo]::InvariantCulture) } else { '' }
+                    FpsFromSlowest01PctMean = if ($null -ne $m.SlowLow01Fps) { $m.SlowLow01Fps.ToString([cultureinfo]::InvariantCulture) } else { '' }
                     LongestMs = $m.LongestMs.ToString([cultureinfo]::InvariantCulture)
                 })
+            $jsonSegments.Add([pscustomobject]@{
+                segmentId = $m.Segment
+                intervalCount = $m.Frames
+                elapsedUs = $m.ElapsedUs
+                fps = [pscustomobject]@{
+                    averageGameFps = $m.AvgFps
+                    fpsFromP99Ms = $m.Low1Fps
+                    fpsFromP999Ms = $m.Low01Fps
+                    fpsFromSlowest1PctMeanMs = $m.SlowLow1Fps
+                    fpsFromSlowest01PctMeanMs = $m.SlowLow01Fps
+                }
+            })
         }
+        $jsonRuns.Add([pscustomobject]@{
+            scene = $name
+            routeRevision = $routeRevision
+            run = $run
+            completed = $completed
+            result = $how
+            markers = @($markers)
+            segments = @($jsonSegments)
+        })
         $crash = if (Test-Path -LiteralPath (Join-Path $out 'crashes.log')) { ', crashes.log kept' } else { '' }
         Write-Host "[$name $run/$Runs] $how$crash"
     }
@@ -339,9 +392,23 @@ $csv = Join-Path $batch 'summary.csv'
 # Windows PowerShell 5.1 writes a type line without -NoTypeInformation; 7 warns that it is obsolete.
 $noType = if ($PSVersionTable.PSVersion.Major -lt 6) { @{ NoTypeInformation = $true } } else { @{} }
 $rows | Export-Csv -LiteralPath $csv -Encoding utf8 @noType
+if ($ExportJson) {
+    $benchmarkJson = [pscustomobject]@{
+        format = 'vodka-route-benchmark'
+        version = 1
+        scene = $null
+        runs = @($jsonRuns)
+    }
+    ConvertTo-Json -InputObject $benchmarkJson -Depth 8 |
+        Set-Content -LiteralPath (Join-Path $batch 'benchmark.json') -Encoding utf8
+}
 
 # This batch beside the one before: each scene's segments in route order, averaged over runs.
 function Get-Means($table) {
+    function Test-Completed($row) {
+        if ($row.PSObject.Properties.Name -notcontains 'Completed') { return $true }
+        return ([string]$row.Completed -match '^True$')
+    }
     $groups = [ordered]@{}
     foreach ($r in $table) {
         $key = "$($r.Scene)|$($r.Segment)"
@@ -349,11 +416,17 @@ function Get-Means($table) {
         $groups[$key].Add($r)
     }
     foreach ($key in $groups.Keys) {
-        $g = $groups[$key]
+        $g = @($groups[$key] | Where-Object { Test-Completed $_ })
+        if ($g.Count -eq 0) { continue }
         [pscustomobject]@{
             Key       = $key; Scene = $g[0].Scene; Segment = $g[0].Segment
             AvgFps    = [math]::Round(($g | ForEach-Object { [double]$_.AvgFps } | Measure-Object -Average).Average, 1)
-            Low1Fps   = [math]::Round(($g | ForEach-Object { [double]$_.Low1Fps } | Measure-Object -Average).Average, 1)
+            FpsFromP99Ms = [math]::Round(($g | ForEach-Object {
+                if ($_.PSObject.Properties.Name -contains 'FpsFromP99Ms') { [double]$_.FpsFromP99Ms } else { [double]$_.Low1Fps }
+            } | Measure-Object -Average).Average, 1)
+            FpsFromP999Ms = [math]::Round(($g | ForEach-Object {
+                if ($_.PSObject.Properties.Name -contains 'FpsFromP999Ms') { [double]$_.FpsFromP999Ms } else { [double]$_.Low01Fps }
+            } | Measure-Object -Average).Average, 1)
             LongestMs = ($g | ForEach-Object { [double]$_.LongestMs } | Measure-Object -Maximum).Maximum
         }
     }
@@ -365,8 +438,16 @@ if ($previous) {
     # Old summaries used local decimal separators and no grouping. A direct [double] cast
     # reads "28,5" as 285. Normalize only the metrics used in the comparison, never labels.
     foreach ($row in $prior) {
-        foreach ($field in 'AvgFps', 'Low1Fps', 'LongestMs') {
-            $row.$field = $row.$field -replace '[,\u066B]', '.'
+        foreach ($field in 'AvgFps', 'FpsFromP99Ms', 'FpsFromP999Ms', 'Low1Fps', 'Low01Fps', 'LongestMs') {
+            if ($row.PSObject.Properties.Name -contains $field) {
+                $row.$field = $row.$field -replace '[,\u066B]', '.'
+            }
+        }
+        if ($row.PSObject.Properties.Name -contains 'Low1Fps' -and -not ($row.PSObject.Properties.Name -contains 'FpsFromP99Ms')) {
+            $row | Add-Member -NotePropertyName FpsFromP99Ms -NotePropertyValue $row.Low1Fps
+        }
+        if ($row.PSObject.Properties.Name -contains 'Low01Fps' -and -not ($row.PSObject.Properties.Name -contains 'FpsFromP999Ms')) {
+            $row | Add-Member -NotePropertyName FpsFromP999Ms -NotePropertyValue $row.Low01Fps
         }
     }
     foreach ($b in Get-Means $prior) { $before[$b.Key] = $b }
@@ -378,8 +459,8 @@ $compare = $now | ForEach-Object {
         Segment       = $_.Segment
         AvgFps        = $_.AvgFps
         AvgBefore     = if ($b) { $b.AvgFps } else { '' }
-        Low1Fps       = $_.Low1Fps
-        Low1Before    = if ($b) { $b.Low1Fps } else { '' }
+        FpsFromP99Ms  = $_.FpsFromP99Ms
+        P99Before     = if ($b) { $b.FpsFromP99Ms } else { '' }
         LongestMs     = $_.LongestMs
         LongestBefore = if ($b) { $b.LongestMs } else { '' }
     }

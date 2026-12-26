@@ -77,6 +77,7 @@ export interface BenchExclusion {
   segmentIndex: number
   startSeconds: number
   endSeconds: number
+  reason?: 'manual' | 'included-range'
 }
 
 export interface BenchSession {

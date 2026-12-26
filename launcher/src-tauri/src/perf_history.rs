@@ -182,6 +182,14 @@ pub(crate) struct Fg {
     multiplier: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ExclusionReason {
+    #[default]
+    Manual,
+    IncludedRange,
+}
+
 /// A reversible range on a segment's original counted-time axis.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +197,8 @@ pub(crate) struct Exclusion {
     segment_index: u32,
     start_seconds: f64,
     end_seconds: f64,
+    #[serde(default)]
+    reason: ExclusionReason,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -673,6 +683,9 @@ fn summarize_counted(counted: Vec<u64>, paused_us: u64) -> Summary {
     let mut sorted = counted;
     sorted.sort_unstable();
     let low = |share: usize| {
+        if frames < share {
+            return 0.0;
+        }
         let n = frames.div_ceil(share).max(1);
         let slowest: u64 = sorted[frames - n..].iter().sum();
         1e6 / (slowest as f64 / n as f64)
@@ -1839,6 +1852,7 @@ fn include_in(base: &Path, id: &str, selection: Exclusion) -> Result<bool> {
                     segment_index: index,
                     start_seconds: 0.0,
                     end_seconds: end,
+                    reason: ExclusionReason::IncludedRange,
                 });
             } else {
                 if selection.start_seconds > 0.0 {
@@ -1846,6 +1860,7 @@ fn include_in(base: &Path, id: &str, selection: Exclusion) -> Result<bool> {
                         segment_index: index,
                         start_seconds: 0.0,
                         end_seconds: selection.start_seconds,
+                        reason: ExclusionReason::IncludedRange,
                     });
                 }
                 if selection.end_seconds < end {
@@ -1853,6 +1868,7 @@ fn include_in(base: &Path, id: &str, selection: Exclusion) -> Result<bool> {
                         segment_index: index,
                         start_seconds: selection.end_seconds,
                         end_seconds: end,
+                        reason: ExclusionReason::IncludedRange,
                     });
                 }
             }
@@ -2297,6 +2313,7 @@ const FIELD_DOCS: &[(&str, &str)] = &[
     ("exclusions[].segmentIndex", "Segment to which the exclusion applies."),
     ("exclusions[].startSeconds", "Start in original counted seconds within that segment."),
     ("exclusions[].endSeconds", "End in original counted seconds within that segment."),
+    ("exclusions[].reason", "Why the range is excluded: 'manual' for a user trim or 'included-range' for the complement created when a range is selected for inclusion."),
     ("editable", "Whether retained original frame times are currently available locally. Raw captures are not included in exports."),
 ];
 
@@ -2397,7 +2414,7 @@ fn to_json(sessions: &[Session]) -> Result<Vec<u8>> {
         .as_secs();
     Ok(serde_json::to_vec_pretty(&serde_json::json!({
         "format": "vodka-benchmark",
-        "version": 2,
+        "version": 3,
         "exportedAt": iso8601(now),
         "readme": readme(),
         "sessions": sessions,
@@ -2509,6 +2526,9 @@ mod tests {
             (short.avg_fps, short.avg_fps)
         );
         assert_eq!(summarize(&[8_000; 60]).series, vec![125.0]);
+        let eighty_four = summarize(&[20_000; 84]).stats.unwrap();
+        assert_eq!(eighty_four.low1_fps, 0.0);
+        assert_eq!(eighty_four.low01_fps, 0.0);
     }
 
     #[test]
@@ -2623,6 +2643,7 @@ mod tests {
             segment_index: 0,
             start_seconds: 0.0,
             end_seconds: 1.0,
+            reason: ExclusionReason::Manual,
         }];
         let edited = parse_excluded(raw.as_bytes(), &ranges);
         assert_eq!(edited.headline.stats.as_ref().unwrap().frames, 100);
@@ -2652,6 +2673,7 @@ mod tests {
             segment_index: 0,
             start_seconds: 1.0,
             end_seconds: 2.0,
+            reason: ExclusionReason::Manual,
         }];
         let edited = parse_excluded(raw.as_bytes(), &ranges);
         assert_eq!(edited.segments[0].stats.as_ref().unwrap().frames, 100);
@@ -2683,11 +2705,13 @@ mod tests {
                     segment_index: 0,
                     start_seconds: 1.0,
                     end_seconds: 1.25,
+                    reason: ExclusionReason::Manual,
                 },
                 Exclusion {
                     segment_index: 0,
                     start_seconds: 1.25,
                     end_seconds: 1.5,
+                    reason: ExclusionReason::Manual,
                 },
             ],
         )
@@ -2699,7 +2723,7 @@ mod tests {
         assert_eq!(stats.frames, 200);
         assert_eq!(stats.avg_fps, 100.0);
         assert_eq!(stats.low1_fps, 100.0);
-        assert_eq!(stats.low01_fps, 100.0);
+        assert_eq!(stats.low01_fps, 0.0);
         assert_eq!(stats.stutters, 0);
         assert_eq!(stats.excluded_seconds, 0.5);
         assert_eq!(
@@ -2743,6 +2767,7 @@ mod tests {
                 segment_index: 1,
                 start_seconds: 2.0,
                 end_seconds: 4.0,
+                reason: ExclusionReason::IncludedRange,
             },
         )
         .unwrap();
@@ -2764,6 +2789,7 @@ mod tests {
                     segment_index: 1,
                     start_seconds: 0.0,
                     end_seconds: 8.01,
+                    reason: ExclusionReason::IncludedRange,
                 }
             )
             .is_err()
@@ -2775,6 +2801,7 @@ mod tests {
                 segment_index: 1,
                 start_seconds: 0.0,
                 end_seconds: 8.0,
+                reason: ExclusionReason::IncludedRange,
             },
         )
         .unwrap();
@@ -2815,6 +2842,7 @@ mod tests {
                     segment_index: 0,
                     start_seconds: 0.5,
                     end_seconds: 1.5,
+                    reason: ExclusionReason::IncludedRange,
                 }
             )
             .unwrap()
@@ -2852,6 +2880,7 @@ mod tests {
                         segment_index: 0,
                         start_seconds: start,
                         end_seconds: end,
+                        reason: ExclusionReason::Manual,
                     }]
                 )
                 .is_err()
@@ -3823,6 +3852,7 @@ mod tests {
             segment_index: 0,
             start_seconds: 0.0,
             end_seconds: 0.5,
+            reason: ExclusionReason::Manual,
         }];
         full.stats.as_mut().unwrap().displayed_fps = Some(1.0);
         let mut text = Vec::new();
@@ -3866,7 +3896,7 @@ mod tests {
         let bytes = to_json(&[session_with_stats(1)]).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["format"], "vodka-benchmark");
-        assert_eq!(value["version"], 2);
+        assert_eq!(value["version"], 3);
         assert!(value["exportedAt"].as_str().unwrap().ends_with('Z'));
         assert!(value["readme"]["fields"]["stats.low1Fps"].is_string());
         assert_eq!(
@@ -3894,7 +3924,7 @@ mod tests {
         export_in(&base, &out, &["2".into()], "json").unwrap();
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
         assert_eq!(value["format"], "vodka-benchmark");
-        assert_eq!(value["version"], 2);
+        assert_eq!(value["version"], 3);
         assert_eq!(value["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(value["sessions"][0]["id"], "2");
         assert_eq!(value["sessions"][0]["outcome"], "exited");

@@ -106,6 +106,7 @@ export function normalizeSession(value: unknown): BenchSession {
       segmentIndex: finite(item.segmentIndex) ?? 0,
       startSeconds: finite(item.startSeconds) ?? 0,
       endSeconds: finite(item.endSeconds) ?? 0,
+      reason: item.reason === 'included-range' ? 'included-range' : 'manual',
     })),
     editable: raw.editable === true,
   }

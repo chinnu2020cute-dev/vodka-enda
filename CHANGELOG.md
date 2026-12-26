@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.0-pre.4.10 — verifiable benchmark JSON
+
+- Added benchmark JSON schema version 3 with every segment, separate percentile and slowest-frame low calculations, and reasons for timeline exclusions.
+- Added `-ExportJson` to `test-route.ps1`, plus route completion, scene, marker and route-revision metadata.
+- Withheld F9 1% and 0.1% lows until enough intervals exist, and excluded unfinished scripted runs from completed-route averages.
+
 ## 1.5.0-pre.4.9 — shadow shader and AMD alias-pool safeguards
 
 - **[Upstream PR #32](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/32)** (`e4c91e3eb4a9a320982900d1395c419258c5293d`): support matching narrow and wide shadow-tile shaders.
