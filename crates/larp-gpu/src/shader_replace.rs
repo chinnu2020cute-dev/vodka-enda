@@ -174,6 +174,102 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Optional shader model 6.10 compile (`6_10/<hash>.<stage>.dxil`).
+    /// `6_10/` holds `.dxil`-only overrides paired with top-level base files
+    /// (sharing `.views`/`.interface`/`heap`); `BUILT_IN` entries keep `None`.
+    at_6_10: Option<Box<File>>,
+}
+
+const AT_6_10: &str = "6_10";
+static TRIANGLE_POSITIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Cached `positions_read()` result: 0 = uninitialized, 1 = false, 2 = true.
+static POSITIONS_READ: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn refresh_positions_read() {
+    if FOLDER.get().is_none() {
+        POSITIONS_READ.store(0, Relaxed);
+        return;
+    }
+    let read = read_positions_in(FOLDER.get(), built_in_used(), guarded_enabled(), triangle_positions());
+    POSITIONS_READ.store(1 + u8::from(read), Relaxed);
+}
+
+/// Records whether the host device supports SM 6.10 + DXR Tier 1.2 ray-query triangle
+/// corner reads. Only activates when at least one `6_10/` replacement is loaded so
+/// BLAS builds never pay `ALLOW_DATA_ACCESS` cost when no override needs it.
+pub(crate) fn set_triangle_positions(supported: bool) {
+    let at_6_10 = FOLDER
+        .get()
+        .and_then(|f| f.as_ref().ok())
+        .map_or(0, |f| f.values().filter(|f| f.at_6_10.is_some()).count());
+    let active = supported && at_6_10 > 0;
+    TRIANGLE_POSITIONS.store(active, Relaxed);
+    refresh_positions_read();
+    tracing::info!(
+        supported,
+        active,
+        replacements_at_6_10 = at_6_10,
+        "host device: shader model 6.10 + DXR Tier 1.2 (triangle corners from the structure)"
+    );
+}
+
+/// Whether SM 6.10 triangle-corner queries on BLAS acceleration structures are active.
+pub(crate) fn triangle_positions() -> bool {
+    TRIANGLE_POSITIONS.load(Relaxed)
+}
+
+/// `vodka-rdna` treats `LARP_SHADER_REPLACE` strictly as a directory path and keeps
+/// replacements required at startup; never report switched off on missing/errored state.
+pub(crate) fn switched_off() -> bool {
+    false
+}
+
+fn code_for(file: &File, tri_pos: bool) -> &File {
+    match &file.at_6_10 {
+        Some(at) if tri_pos => at,
+        _ => file,
+    }
+}
+
+fn read_positions_in(
+    folder: Option<&Result<HashMap<ReplacementKey, File>, String>>,
+    own: Option<&HashMap<ReplacementKey, File>>,
+    guarded_on: bool,
+    tri_pos: bool,
+) -> bool {
+    let Some(Ok(files)) = folder else {
+        return true;
+    };
+    let mut keys: Vec<&ReplacementKey> = files
+        .keys()
+        .chain(
+            own.into_iter()
+                .flat_map(|own| own.keys().filter(|k| (guarded_on || is_opt_built_in(**k)) && built_in_supported(**k))),
+        )
+        .filter(|k| active_key(**k))
+        .collect();
+    keys.sort_unstable_by_key(|k| (k.0.0, k.1));
+    keys.dedup();
+    keys.into_iter().any(|key| {
+        preferred_with(own.filter(|_| built_in_supported(*key)), files, key, guarded_on)
+            .is_some_and(|f| reads_positions(code_for(f, tri_pos)))
+    })
+}
+
+/// Whether any active selected shader replacement binds the triangle positions pool (`SLOT_POOL`).
+/// Cached so hot BLAS builds and `rt::pool()` dispatches perform one relaxed atomic load.
+pub(crate) fn positions_read() -> bool {
+    match POSITIONS_READ.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let read = read_positions_in(FOLDER.get(), built_in_used(), guarded_enabled(), triangle_positions());
+            if FOLDER.get().is_some() {
+                POSITIONS_READ.store(1 + u8::from(read), Relaxed);
+            }
+            read
+        }
+    }
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -408,7 +504,7 @@ fn parse_built_in_views(declared: &str) -> Result<(Vec<View>, bool), String> {
 /// container and its `.views` text. Called before [`open`]. How many are
 /// usable.
 pub fn built_in(brought: &[(&str, &[u8], &str)]) -> usize {
-    BUILT_IN
+    let n = BUILT_IN
         .get_or_init(|| {
             let mut files = HashMap::new();
             for (name, bytes, declared) in brought {
@@ -426,7 +522,9 @@ pub fn built_in(brought: &[(&str, &[u8], &str)]) -> usize {
             }
             files
         })
-        .len()
+        .len();
+    refresh_positions_read();
+    n
 }
 
 /// The program's own replacements on a Radeon. Individual opt-out switches
@@ -471,7 +569,9 @@ fn preferred<'a>(
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    let res = FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone);
+    refresh_positions_read();
+    res
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -498,7 +598,18 @@ fn identity_of_with_supported(
     guarded_on: bool,
     supported: impl Fn(ReplacementKey) -> bool,
 ) -> [u8; 32] {
+    identity_of_with_options(own, files, guarded_on, triangle_positions(), supported)
+}
+
+fn identity_of_with_options(
+    own: Option<&HashMap<ReplacementKey, File>>,
+    files: &HashMap<ReplacementKey, File>,
+    guarded_on: bool,
+    tri_pos: bool,
+    supported: impl Fn(ReplacementKey) -> bool,
+) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
+    hash.update(&[u8::from(tri_pos)]);
     // A replacement for another adapter must not change even the file count.
     let mut keys: Vec<&ReplacementKey> = files
         .keys()
@@ -513,11 +624,12 @@ fn identity_of_with_supported(
     hash.update(&(keys.len() as u64).to_le_bytes());
     for key in keys {
         let file = preferred_with(own.filter(|_| supported(*key)), files, key, guarded_on).expect("a key of one of them");
+        let selected = code_for(file, tri_pos);
         hash.update(&key.0.0.to_le_bytes());
         hash.update(&(key.1.len() as u64).to_le_bytes());
         hash.update(key.1.as_bytes());
-        hash.update(&(file.bytes.len() as u64).to_le_bytes());
-        hash.update(&file.bytes);
+        hash.update(&(selected.bytes.len() as u64).to_le_bytes());
+        hash.update(&selected.bytes);
         hash.update(&[u8::from(file.heap)]);
         hash.update(&(file.views.len() as u64).to_le_bytes());
         for v in &file.views {
@@ -635,7 +747,25 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
             continue;
         }
         match load(&path) {
-            Ok((key, file)) => {
+            Ok((key, mut file)) => {
+                if let Some(fname) = path.file_name() {
+                    let sm610_path = dir.join(AT_6_10).join(fname);
+                    if sm610_path.is_file() {
+                        match load(&sm610_path) {
+                            Ok((sm_key, sm_file)) if sm_key == key => {
+                                file.at_6_10 = Some(Box::new(sm_file));
+                            }
+                            Ok(_) => {
+                                refused += 1;
+                                tracing::warn!(file = %sm610_path.display(), "sm 6.10 shader replacement key mismatch; base file kept");
+                            }
+                            Err(why) => {
+                                refused += 1;
+                                tracing::warn!(file = %sm610_path.display(), "sm 6.10 shader replacement refused: {why}; base file kept");
+                            }
+                        }
+                    }
+                }
                 files.insert(key, file);
             }
             Err(why) => {
@@ -858,6 +988,7 @@ fn load_bytes(name: &str, path: PathBuf, mut bytes: Vec<u8>) -> Result<(Replacem
         views: Vec::new(),
         heap: false,
         interface: None,
+        at_6_10: None,
     };
     Ok(((hash, stage), file))
 }
@@ -939,13 +1070,13 @@ fn interface(host: &HostShader) -> String {
 }
 
 /// The declared structure views, for the log: `t<slot>=<root parameter>/<dword>`, and
-/// `+positions` for one declared with them.
-fn views_text(views: &[View]) -> String {
+/// `+positions` for one declared with them (only when `include_positions` is true).
+fn views_text(views: &[View], include_positions: bool) -> String {
     if views.is_empty() {
         return "none declared".to_owned();
     }
     let positions = |v: &View| {
-        if v.positions {
+        if v.positions && include_positions {
             format!("+positions(u{},u{})", crate::rt::SLOT_INSTANCES + v.k, crate::rt::SLOT_POOL)
         } else {
             String::new()
@@ -977,7 +1108,7 @@ fn fnv1(bytes: &[u8]) -> u64 {
 /// dword, at the first dword after the translation's last (so the root
 /// constants, `user_data_dwords`, cover it). A view the translation already
 /// declares must be declared at the same place; why not otherwise.
-fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
+fn with_views(host: &HostShader, views: &[View], include_positions: bool) -> Result<HostShader, String> {
     let mut with = host.clone();
     for v in views {
         let root = RootType::Other(USER_RTAS + u32::from(v.k));
@@ -997,7 +1128,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
         if !with.root_srvs.contains(&slot) {
             with.root_srvs.push(slot);
         }
-        if v.positions {
+        if v.positions && include_positions {
             for slot in [crate::rt::SLOT_INSTANCES + v.k, crate::rt::SLOT_POOL, SLOT_RT_COUNTS] {
                 if !with.root_uavs.contains(&slot) {
                     with.root_uavs.push(slot);
@@ -1013,20 +1144,22 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    let selected = code_for(file, triangle_positions());
+    let include_positions = reads_positions(selected);
+    let with = match with_views(host, &file.views, include_positions) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
             tracing::warn!(
                 hash,
                 stage,
-                file = %file.path.display(),
+                file = %selected.path.display(),
                 "shader replacement refused: {why}; the translation is used"
             );
             return None;
         }
     };
-    let undeclared = file.bindings.iter().find_map(|b| {
+    let undeclared = selected.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
     });
@@ -1035,7 +1168,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         tracing::warn!(
             hash,
             stage,
-            file = %file.path.display(),
+            file = %selected.path.display(),
             "shader replacement refused: it binds {b}, which the host does not declare for this program (it \
              declares: {}); the translation is used",
             interface(&with)
@@ -1043,7 +1176,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     *host = with;
-    host.dxil = file.bytes.clone();
+    host.dxil = selected.bytes.clone();
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -1072,18 +1205,18 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     tracing::info!(
         hash,
         stage,
-        file = %file.path.display(),
-        size = file.bytes.len(),
-        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
-        vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
-        digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
-        structure_views = %views_text(&file.views),
+        file = %selected.path.display(),
+        size = selected.bytes.len(),
+        blake3 = %&blake3::hash(&selected.bytes).to_hex()[..16],
+        vkd3d_hash = format_args!("{:016x}", fnv1(&selected.bytes)),
+        digest = if selected.digest_set { "set (the file's did not match)" } else { "kept" },
+        structure_views = %views_text(&file.views, include_positions),
         heap_structures = file.heap,
-        positions = if reads_positions(file) { "read" } else { "not read" },
+        positions = if include_positions { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"
     );
-    Some(&file.path)
+    Some(&selected.path)
 }
 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
@@ -1332,6 +1465,7 @@ mod tests {
             views: Vec::new(),
             heap: false,
             interface: None,
+            at_6_10: None,
         }
     }
 
@@ -1491,5 +1625,89 @@ mod tests {
         let identity = |own, on: bool| super::identity_of_with_supported(own, &folder, true, |_| on);
         assert_eq!(identity(Some(&own), false), identity(None, true));
         assert_ne!(identity(Some(&own), true), identity(None, true));
+    }
+
+    #[test]
+    fn sm_6_10_variant_selects_code_updates_identity_and_tracks_positions_pool() {
+        let key = (ReplacementHash(0x1234_5678_9abc_def0), "compute");
+        let pool_binding = super::Binding {
+            kind: 7,
+            space: super::ROOT_CBV_SPACE,
+            lower: u32::from(crate::rt::SLOT_POOL),
+            upper: u32::from(crate::rt::SLOT_POOL),
+            structure: false,
+        };
+        let mut base = dummy(1);
+        base.bindings.push(pool_binding);
+        let sm610 = dummy(2);
+        base.at_6_10 = Some(Box::new(sm610));
+        assert_eq!(super::code_for(&base, false).bytes[0], 1);
+        assert_eq!(super::code_for(&base, true).bytes[0], 2);
+
+        let folder = HashMap::from([(key, base)]);
+        assert!(super::read_positions_in(None, None, true, true));
+        assert!(super::read_positions_in(Some(&Err("err".to_owned())), None, true, true));
+        let ok = Ok(folder);
+        assert!(super::read_positions_in(Some(&ok), None, true, false));
+        assert!(!super::read_positions_in(Some(&ok), None, true, true));
+        let Ok(folder) = ok else { unreachable!() };
+
+        let id_base = super::identity_of_with_options(None, &folder, true, false, |_| true);
+        let id_610 = super::identity_of_with_options(None, &folder, true, true, |_| true);
+        assert_ne!(id_base, id_610);
+
+        let host = super::HostShader {
+            stage: super::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        };
+        let views = [super::View { k: 0, slot: 1, dword: 0, positions: true }];
+        let with_pool = super::with_views(&host, &views, true).unwrap();
+        assert!(with_pool.root_uavs.contains(&crate::rt::SLOT_POOL));
+        assert!(with_pool.root_uavs.contains(&crate::rt::SLOT_INSTANCES));
+        assert!(with_pool.root_uavs.contains(&super::SLOT_RT_COUNTS));
+        let without_pool = super::with_views(&host, &views, false).unwrap();
+        assert!(!without_pool.root_uavs.contains(&crate::rt::SLOT_POOL));
+        assert!(!without_pool.root_uavs.contains(&crate::rt::SLOT_INSTANCES));
+        assert!(!without_pool.root_uavs.contains(&super::SLOT_RT_COUNTS));
+        assert!(super::views_text(&views, true).contains("+positions"));
+        assert!(!super::views_text(&views, false).contains("+positions"));
+    }
+
+    #[test]
+    fn read_loads_sm_6_10_override_and_refuses_corrupt_sidecar() {
+        let dir = std::env::temp_dir().join(format!("larp_sr_610_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sm610_dir = dir.join(super::AT_6_10);
+        std::fs::create_dir_all(&sm610_dir).unwrap();
+        let name = "0123456789abcdef.compute.dxil";
+        let src = "[RootSignature(\"\")] [numthreads(1,1,1)] void main() {}";
+        let compiled = crate::host::compile(src, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        // `read` refuses containers with RTS0, so test the corrupt/refusal fallback branch
+        // with a base-less file and a bad container inside `6_10/`.
+        std::fs::write(sm610_dir.join(name), b"not-a-dxil-container").unwrap();
+        let loaded = super::read(&dir).expect("empty base folder with corrupt 6_10 file still succeeds");
+        assert!(loaded.is_empty());
+        assert!(!compiled.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

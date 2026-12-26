@@ -37,6 +37,45 @@ use crate::native::RootType;
 /// setting this static flag lets the GPU driver/RT cores take the hardware
 /// triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+/// Bounded `Proceed` loop cap (ported from `larp-more-better`, GPL-3.0-or-later)
+/// to avoid unbounded GPU loops / TDRs on malformed acceleration structures.
+const RAY_QUERY_PROCEED_CAP: u32 = 4095;
+
+fn proceed_at_cap(s: &mut super::Shader, block: usize, count: V) -> V {
+    let cap = s.m.i32(RAY_QUERY_PROCEED_CAP);
+    s.m.cmp(block, pred::IUGE, count, cap)
+}
+
+fn abort_query(s: &mut super::Shader, block: usize, rq: V) {
+    s.op(block, "rayQuery_Abort", Attr::NoUnwind, s.t.void, 181, &[rq]);
+}
+
+/// Emits a bounded `Proceed` loop after `trace` branches into `walk`: caps iterations
+/// at `RAY_QUERY_PROCEED_CAP` and calls `rayQuery_Abort` on overflow before joining `done`.
+fn emit_opaque_proceed_loop(s: &mut super::Shader, trace: usize, rq: V) -> usize {
+    let (i1, i32t) = (s.t.i1, s.t.i32);
+    let (walk, step, next, abort, done) = (
+        s.m.new_block(),
+        s.m.new_block(),
+        s.m.new_block(),
+        s.m.new_block(),
+        s.m.new_block(),
+    );
+    s.m.terminate(trace, Term::Br(walk));
+    let count = s.m.phi(walk, i32t);
+    let at_cap = proceed_at_cap(s, walk, count);
+    s.m.terminate(walk, Term::CondBr(at_cap, abort, step));
+    abort_query(s, abort, rq);
+    s.m.terminate(abort, Term::Br(done));
+    let more = s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+    s.m.terminate(step, Term::CondBr(more, next, done));
+    let one = s.m.i32(1);
+    let incremented = s.m.bin(next, Bin::Add, count, one);
+    s.m.terminate(next, Term::Br(walk));
+    let zero = s.m.i32(0);
+    s.m.set_phi(count, vec![(zero, trace), (incremented, next)]);
+    done
+}
 
 /// What [`Lower::ray_query`] gives.
 struct Traced {
@@ -134,8 +173,7 @@ impl<'a> Lower<'a> {
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let valid = self.ray_valid(tmin, tmax, origin, direction);
-        let (trace, walk, done, join) =
-            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
@@ -146,10 +184,8 @@ impl<'a> Lower<'a> {
         args.extend(direction);
         args.push(tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
-        self.s.m.terminate(trace, Term::Br(walk));
-        // Every candidate is an opaque triangle: nothing to decide between the steps.
-        let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        // Every candidate is an opaque triangle: cap steps so malformed structures cannot hang the GPU.
+        let done = emit_opaque_proceed_loop(&mut self.s, trace, rq);
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
@@ -601,5 +637,36 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proceed_cap_is_4095_and_emits_bounded_abort_loop() {
+        assert_eq!(RAY_QUERY_PROCEED_CAP, 4095);
+        let mut s = Shader::new(false);
+        let trace = s.entry;
+        let rq = s.m.i32(0);
+        let done = emit_opaque_proceed_loop(&mut s, trace, rq);
+        let Some(Term::Br(walk)) = s.m.term(trace) else {
+            panic!("trace must branch directly into walk");
+        };
+        let Some(Term::CondBr(_, abort, step)) = s.m.term(walk) else {
+            panic!("walk must branch on proceed cap to (abort, step)");
+        };
+        assert_eq!(s.m.term(abort), Some(Term::Br(done)));
+        let Some(Term::CondBr(_, next, step_done)) = s.m.term(step) else {
+            panic!("step must branch on Proceed result to (next, done)");
+        };
+        assert_eq!(step_done, done);
+        assert_eq!(s.m.term(next), Some(Term::Br(walk)));
+        assert!(s.m.existing_dx_op("rayQuery_Abort", s.t.void, s.t.i32, &[rq]).is_some());
+        assert!(s.m.existing_dx_op("rayQuery_Proceed.i1", s.t.i1, s.t.i32, &[rq]).is_some());
+        s.m.terminate(done, Term::Ret);
+        let bitcode = s.finish();
+        assert!(!bitcode.is_empty());
     }
 }

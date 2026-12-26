@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 118] = [
+const RUNTIME_ONLY: [&str; 121] = [
     // Which mips are streamed, the title's own order of work, which generator there is and the
     // pages of the title's memory.
     "LARP_MIP_REPAIR",
@@ -179,6 +179,9 @@ const RUNTIME_ONLY: [&str; 118] = [
     "LARP_RT_PARALLEL_SIZING",
     "LARP_RT_SPAN_CACHE",
     "LARP_RT_DEFER_COALESCE",
+    "LARP_PTLAS",
+    "LARP_PTLAS_REBUILD_EVERY",
+    "LARP_RT_BROKEN_POINTS",
 ];
 /// Startup allocation and retention policies never change shader input.
 const UPLOAD_RUNTIME_ONLY: &[&str] = &[
@@ -204,7 +207,12 @@ const VRAM_RUNTIME_ONLY: &[&str] = &[
     "LARP_LARGE_TILE_HEAPS",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
+    "LARP_PRELOAD_",
+    "LARP_LOG_",
+    "LARP_FRAME_WARP",
+    "LARP_OPT_RT_",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -863,6 +871,7 @@ mod tests {
             "LARP_RDNA_OPT",
             "LARP_SMH_OPT",
             "LARP_GUARDED_SHADERS",
+            "LARP_SM_6_10",
         ]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
@@ -874,6 +883,14 @@ mod tests {
         for knob in VRAM_RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
             assert!(!larp_shader::SWITCHES.contains(knob), "{knob} is a description input");
+        }
+        for knob in [
+            "LARP_PTLAS",
+            "LARP_PTLAS_REBUILD_EVERY",
+            "LARP_RT_BROKEN_POINTS",
+            "LARP_OPT_RT_PREBUILD_MEMO",
+        ] {
+            assert!(!affects_blobs(OsStr::new(knob)), "{knob} should be runtime-only");
         }
     }
 

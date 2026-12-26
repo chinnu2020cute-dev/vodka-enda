@@ -2389,6 +2389,26 @@ fn create() -> windows::core::Result<Host> {
         // lane going on past their kills (`LARP_KILLS_GO_ON`).
         let wine = on_wine();
         larp_shader::emit::set_host_wine(wine);
+        // Shader model 6.10 (0x6A) + DXR Tier 1.2 (12): inline ray queries expose committed
+        // triangle corners when BLASes are built with `ALLOW_DATA_ACCESS` (0x100).
+        // `LARP_SM_6_10=0`/`off`/`false`/`no` disables it.
+        const D3D12_RAYTRACING_TIER_1_2: i32 = 12;
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL(0x6A) };
+        let mut rt_opts = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let sm610_ok = device
+            .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
+            .is_ok();
+        let dxr12_ok = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut rt_opts).cast(), size_of_val(&rt_opts) as u32)
+            .is_ok()
+            && rt_opts.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_2;
+        let corners = sm610_ok
+            && model.HighestShaderModel.0 >= 0x6A
+            && dxr12_ok
+            && !std::env::var("LARP_SM_6_10").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
+        crate::shader_replace::set_triangle_positions(corners);
         if amd && let Some(d) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
             crate::pipeline::set_glass_safe_device(d.DeviceId);
         }

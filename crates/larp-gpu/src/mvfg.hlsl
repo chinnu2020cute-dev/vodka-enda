@@ -421,6 +421,8 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float wNone = inA != inB ? (inA ? 1.0 : 0.0) : 1.0 - t;
     const float wA = (shA + shB) > 0.0 ? shA / (shA + shB) : wNone;
     float4 o = cA * wA + cB * (1.0 - wA);
+    const float3 dw3 = abs(cA.rgb - cB.rgb);
+    const float dw = max(dw3.r, max(dw3.g, dw3.b));
     const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
     const float3 dd = abs(a0.rgb - b0.rgb);
     const float du = max(dd.r, max(dd.g, dd.b));
@@ -434,8 +436,7 @@ bool near_edge(bool inA_, int2 q, float zP)
         float kdis = 1.0;
         if (visA && visB && wA > 0.05 && wA < 0.95 && (flags & (F_NOCORE | F_NOBOTH)) == 0u)
         {
-            const float3 dw3 = abs(cA.rgb - cB.rgb);
-            kdis = saturate((max(dw3.r, max(dw3.g, dw3.b)) - 10.0) / 10.0);
+            kdis = saturate((dw - 10.0) / 10.0);
             if (min(fA, fB) < 1.0)
                 kdis = max(kdis, saturate((abs(wA - 0.5) * 2.0 - 0.1) / 0.8));
             want = kdis > 0.0;
@@ -502,8 +503,6 @@ bool near_edge(bool inA_, int2 q, float zP)
     // barely changed -> the same place
     else if (visA && visB && !thin)
     {
-        const float3 dwv = abs(cA.rgb - cB.rgb);
-        const float dw = max(dwv.r, max(dwv.g, dwv.b));
         if (du < 0.25 * dw && du < 24.0 && dw > 48.0)
             o = a0 * (1.0 - t) + b0 * t;
     }
