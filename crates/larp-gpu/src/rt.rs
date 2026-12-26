@@ -6548,10 +6548,6 @@ struct CompactInFlightGuard {
 }
 
 impl CompactInFlightGuard {
-    fn acquire(bytes: u64) -> Self {
-        Self::acquire_from(&COMPACT_IN_FLIGHT, bytes)
-    }
-
     fn acquire_from(counter: &'static AtomicU64, bytes: u64) -> Self {
         if bytes != 0 {
             counter.fetch_add(bytes, Ordering::AcqRel);
@@ -6559,8 +6555,18 @@ impl CompactInFlightGuard {
         Self { counter, bytes }
     }
 
+    /// Allocation or generation checks can reject part of a reserved batch.
+    /// Return only the unused bytes. Drop still owns the surviving copies.
+    fn retain_bytes(&mut self, kept: u64) {
+        let refund = self.bytes.checked_sub(kept).expect("compaction exceeded reservation");
+        self.bytes = kept;
+        if refund != 0 {
+            self.counter.fetch_sub(refund, Ordering::AcqRel);
+        }
+    }
+
     fn take(&mut self) -> Self {
-        let bytes = std::mem::replace(&mut self.bytes, 0);
+        let bytes = std::mem::take(&mut self.bytes);
         Self { counter: self.counter, bytes }
     }
 }
@@ -6598,13 +6604,26 @@ struct CompactBudget {
 }
 
 impl CompactBudget {
+    /// Admission and charging both run under BUDGET. Retirements may only
+    /// decrease the snapshot while we hold the lock. Allocation stays outside.
+    fn admit(
+        &mut self,
+        frame: u64,
+        figures: Option<crate::cardmem::Figures>,
+        counter: &'static AtomicU64,
+        found: &mut Vec<CompactCandidate>,
+    ) -> CompactInFlightGuard {
+        let bytes = self.reserve(frame, figures, counter.load(Ordering::Acquire), found);
+        CompactInFlightGuard::acquire_from(counter, bytes)
+    }
+
     fn reserve(
         &mut self,
         frame: u64,
         figures: Option<crate::cardmem::Figures>,
         in_flight: u64,
         found: &mut Vec<CompactCandidate>,
-    ) {
+    ) -> u64 {
         if self.frame < frame {
             self.frame = frame;
             self.bytes = 0;
@@ -6617,27 +6636,23 @@ impl CompactBudget {
         } else {
             COMPACT_IN_FLIGHT_CAP_NORMAL
         };
-        if in_flight >= in_flight_cap {
-            found.clear();
-            return;
-        }
         let mut queued = in_flight;
         found.retain(|c| {
-            let new_bytes = c.size.next_multiple_of(256);
-            let next_frame = self.bytes.saturating_add(new_bytes);
-            let next_flight = queued.saturating_add(new_bytes);
-            if next_frame <= frame_limit && next_flight <= in_flight_cap {
-                self.bytes = next_frame;
-                queued = next_flight;
-                true
-            } else if !tight && !over_budget && self.bytes == 0 && queued == 0 {
-                self.bytes = new_bytes;
-                queued = new_bytes;
-                true
-            } else {
-                false
+            let Some(new_bytes) = c.size.checked_next_multiple_of(256) else { return false };
+            // A single large BLAS may exceed a fresh frame's pacing allowance,
+            // but never the hard limit on outstanding allocations.
+            let first = !tight && !over_budget && self.bytes == 0 && queued == 0;
+            if new_bytes == 0
+                || new_bytes > in_flight_cap.saturating_sub(queued)
+                || (!first && new_bytes > frame_limit.saturating_sub(self.bytes))
+            {
+                return false;
             }
+            self.bytes += new_bytes;
+            queued += new_bytes;
+            true
         });
+        queued - in_flight
     }
 }
 
@@ -6834,7 +6849,6 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     let figures = crate::cardmem::figures();
     let pressure = rt_compact_pressure(figures);
     let over_budget = rt_compact_over_budget(figures);
-    let in_flight_now = COMPACT_IN_FLIGHT.load(Ordering::Acquire);
     let frame = crate::frame::current();
     let mut found = prebuilt_candidates(
         compact_most(figures),
@@ -6844,10 +6858,10 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     if found.is_empty() {
         return;
     }
-    BUDGET
+    let mut in_flight = BUDGET
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .reserve(frame, figures, in_flight_now, &mut found);
+        .admit(frame, figures, &COMPACT_IN_FLIGHT, &mut found);
     if found.is_empty() {
         return;
     }
@@ -6916,6 +6930,9 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     if copies.is_empty() {
         return;
     }
+    // Rejected leases have dropped. Keep the frame charge to bound retries,
+    // but only count actual aligned leases against subsequent submissions.
+    in_flight.retain_bytes(copies.iter().map(|c| c.new_lease.len).sum());
     let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mark = submitted.clone();
     l.defer_host(move || mark.store(true, Ordering::Release));
@@ -6945,8 +6962,6 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         l.keep(&c.old_resource);
         l.keep(&c.new_lease.resource);
     }
-    let reserved: u64 = copies.iter().map(|c| c.new_lease.len).sum();
-    let in_flight = CompactInFlightGuard::acquire(reserved);
     l.hold(Box::new(PrebuiltLanded { copies, submitted, in_flight }));
 }
 
@@ -9526,11 +9541,11 @@ mod triangles_shader_tests {
         budget.reserve(12, figs(8192, 8152), 0, &mut tight);
         assert_eq!(tight.iter().map(|c| c.name).collect::<Vec<_>>(), vec![2]);
         // Healthy headroom admits one oversized BLAS on a fresh frame when nothing is in flight.
-        let mut huge = vec![make(1, 200 << 20), make(2, 1024)];
+        let mut huge = vec![make(1, 96 << 20), make(2, 1024)];
         budget.reserve(13, figs(8192, 6000), 0, &mut huge);
         assert_eq!(huge.iter().map(|c| c.name).collect::<Vec<_>>(), vec![1]);
         // Cross-frame huge entry is blocked while another compaction copy is still in flight.
-        let mut huge_busy = vec![make(1, 200 << 20)];
+        let mut huge_busy = vec![make(1, 96 << 20)];
         budget.reserve(14, figs(8192, 6000), 1 << 20, &mut huge_busy);
         assert!(huge_busy.is_empty());
         // Over-budget caps frame work at 8 MiB floor, refuses oversized entries, and enforces 64 MiB in-flight cap.
@@ -9570,6 +9585,48 @@ mod triangles_shader_tests {
         );
         budget.reserve(20, tight_figs, 0, &mut selected);
         assert_eq!(selected.iter().map(|c| c.name).collect::<Vec<_>>(), vec![103, 102, 101, 100]);
+    }
+
+    #[test]
+    fn compaction_charges_before_another_recorder_and_refunds_unused_leases() {
+        static FLIGHT: AtomicU64 = AtomicU64::new(0);
+        let pending = CompactInFlightGuard::acquire_from(&FLIGHT, 112 << 20);
+        let budget = Mutex::new(CompactBudget::default());
+        let candidate = |name, size| CompactCandidate { name, size, old_len: 32 << 20, build_gen: 1 };
+
+        // Recorder B enters after A's admission but before A acquires any leases.
+        let mut a = vec![candidate(1, (8 << 20) - 5), candidate(2, 8 << 20)];
+        let mut first = budget.lock().unwrap().admit(1, None, &FLIGHT, &mut a);
+        assert_eq!(a.len(), 2);
+        assert_eq!(FLIGHT.load(Ordering::Acquire), 128 << 20);
+        let mut b = vec![candidate(3, 16 << 20)];
+        let blocked = budget.lock().unwrap().admit(1, None, &FLIGHT, &mut b);
+        assert!(b.is_empty());
+        drop(blocked);
+
+        // One stale generation, one real lease. Simulate an abandoned second list.
+        first.retain_bytes(8 << 20);
+        assert_eq!(FLIGHT.load(Ordering::Acquire), 120 << 20);
+        let mut c = vec![candidate(4, 8 << 20)];
+        let cancelled = budget.lock().unwrap().admit(2, None, &FLIGHT, &mut c);
+        assert_eq!(FLIGHT.load(Ordering::Acquire), 128 << 20);
+        drop(cancelled);
+        assert_eq!(FLIGHT.load(Ordering::Acquire), 120 << 20);
+        drop((pending, first));
+        assert_eq!(FLIGHT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn compaction_never_bypasses_the_hard_cap_for_the_first_candidate() {
+        let mut budget = CompactBudget::default();
+        let make = |size| CompactCandidate { name: 1, size, old_len: 180 << 20, build_gen: 1 };
+        let mut batch = vec![make(144 << 20), make(COMPACT_IN_FLIGHT_CAP_NORMAL + 1), make(256)];
+        assert_eq!(budget.reserve(1, None, 0, &mut batch), 256);
+        assert_eq!(batch, vec![make(256)]);
+        let pressure = Some(crate::cardmem::Figures { budget: 1024, system: 2048, used: 1025 });
+        let mut batch = vec![make(512), make(255)];
+        assert_eq!(budget.reserve(2, pressure, COMPACT_IN_FLIGHT_CAP_OVER_BUDGET - 256, &mut batch), 256);
+        assert_eq!(batch, vec![make(255)]);
     }
 
     #[test]
