@@ -5139,10 +5139,10 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
-pub(crate) fn zeros() -> Option<u64> {
+/// Length of the shared zero buffer ([`zeros`], [`zeros_resource`]).
+pub(crate) const ZEROS_LEN: u64 = NULL_PAGE;
+
+fn zeros_entry() -> Option<&'static (ID3D12Resource, u64)> {
     static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
     ZEROS
         .get_or_init(|| {
@@ -5154,7 +5154,18 @@ pub(crate) fn zeros() -> Option<u64> {
             Some((buffer, gpu))
         })
         .as_ref()
-        .map(|z| z.1)
+}
+
+/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
+/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
+/// or `None` if it could not be made.
+pub(crate) fn zeros() -> Option<u64> {
+    zeros_entry().map(|z| z.1)
+}
+
+/// The shared 64 KiB zero buffer resource ([`ZEROS_LEN`]), for GPU-side zeroing copies.
+pub(crate) fn zeros_resource() -> Option<&'static ID3D12Resource> {
+    zeros_entry().map(|z| &z.0)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in

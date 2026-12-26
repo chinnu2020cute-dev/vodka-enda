@@ -1217,7 +1217,9 @@ impl Structure {
 /// A layer buffer the host builds of one call write their compacted sizes into
 /// (D3D12 post-build information), a qword a structure built with `ALLOW_COMPACTION`: mapped,
 /// zero until the card has written it. Held by the structures whose sizes it has (read at a
-/// compaction copy) and by the list that writes it.
+/// compaction copy) and by the list that writes it; any transient device-local UAV staging
+/// buffer (`LARP_RT_STAGE_POST_BUILD`) lives on [`PreparedRecord`] so it releases as soon as
+/// the recording command list finishes.
 struct PostBuild {
     resource: ID3D12Resource,
     data: *mut u8,
@@ -4638,6 +4640,9 @@ pub(crate) struct PreparedRecord {
     writes: Vec<(usize, Arc<Range>)>,
     tops: Vec<PreparedTop>,
     post: Option<Arc<PostBuild>>,
+    /// Transient device-local UAV staging buffer for `post` (`LARP_RT_STAGE_POST_BUILD`);
+    /// dropped with `PreparedRecord` after `record_prepared_chunk_on` hands it to `l.keep`.
+    post_staging: Option<(ID3D12Resource, u64)>,
     olds: Vec<Structure>,
 }
 
@@ -4896,9 +4901,16 @@ fn prepare_record(
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
     // (one taken by a structure skipped below stays unused).
-    let post = {
+    let (post, post_staging) = {
         let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
-        (compactable > 0).then(|| post_build(compactable)).flatten()
+        if compactable > 0 {
+            match post_build(compactable) {
+                Some((post, staging)) => (Some(post), staging),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        }
     };
     let mut slots = 0u32;
     let mut tops: Vec<PreparedTop> = Vec::new();
@@ -5227,6 +5239,7 @@ fn prepare_record(
         writes,
         tops,
         post,
+        post_staging,
         olds,
     }
 }
@@ -5672,21 +5685,51 @@ fn record_prepared_chunk_on(
         }
         return;
     }
-    let mut post_resources: Vec<ID3D12Resource> = Vec::new();
+    let zeros = chunk
+        .iter()
+        .any(|p| p.post.is_some() && p.post_staging.is_some())
+        .then(crate::shadow::zeros_resource)
+        .flatten();
+    let mut post_resources: Vec<(ID3D12Resource, bool)> = Vec::new();
+    let mut post_staged: Vec<(ID3D12Resource, ID3D12Resource, u64)> = Vec::new();
     for p in &chunk {
         if let Some(post) = &p.post {
-            collect_build_resource(&mut post_resources, &post.resource);
+            let staged_buf = zeros.as_ref().and(p.post_staging.as_ref());
+            let target = staged_buf.map_or(&post.resource, |(s, _)| s);
+            if post_resources.iter().all(|(r, _)| r.as_raw() != target.as_raw()) {
+                post_resources.push((target.clone(), staged_buf.is_some()));
+            }
+            if let Some((staging, bytes)) = staged_buf {
+                post_staged.push((post.resource.clone(), staging.clone(), *bytes));
+            }
         }
+    }
+    if let Some(zeros) = zeros
+        && !post_staged.is_empty()
+    {
+        for (_, staging, bytes) in &post_staged {
+            for (offset, len) in zero_chunks(*bytes, crate::shadow::ZEROS_LEN) {
+                // SAFETY: an open list; `staging` starts in COMMON (promoted to COPY_DEST),
+                // `zeros` is immutable and kept alive below.
+                unsafe { l4.CopyBufferRegion(staging, offset, zeros, 0, len) };
+            }
+        }
+        l.keep(zeros);
     }
     let mut before = Vec::new();
     if !passes {
         before.push(uav_barrier());
     }
-    for post in &post_resources {
-        before.push(transition(post, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    for (post, staged) in &post_resources {
+        let from = if *staged {
+            D3D12_RESOURCE_STATE_COPY_DEST
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        before.push(transition(post, from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     if !before.is_empty() {
-        // SAFETY: an open list; each post-build buffer starts in common.
+        // SAFETY: an open list; each post-build buffer starts in common (or copy-dest if zeroed).
         unsafe { l4.ResourceBarrier(&before) };
     }
     l.note_rt_write();
@@ -5700,8 +5743,7 @@ fn record_prepared_chunk_on(
         write_copies_batch(&ready.copies, l, &chunk, &skipped);
         passes = true;
         if order_position_copies() {
-            // NVIDIA under vkd3d-proton can hang when builds overlap the position copies'
-            // dispatches (upstream vodka #6204); apart from the inter-build waits.
+            // Order preceding position-copy dispatches before acceleration structure builds.
             // SAFETY: an open list, after the position copies and before any build.
             unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
         }
@@ -5711,7 +5753,7 @@ fn record_prepared_chunk_on(
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
-        let mut batch = (descs.len() > 1).then(BuildBatch::default);
+        let mut batch = (descs.len() > 1).then(|| BuildBatch::with_limit(rt_max_batch()));
         for ((desc, rec_idx, job_idx, slot), (scratch_gpu, scratch_size, result_size)) in
             descs.iter_mut().zip(build_memory)
         {
@@ -5728,9 +5770,15 @@ fn record_prepared_chunk_on(
                 l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
             }
             let info = slot.and_then(|s| {
-                chunk[*rec_idx].post.as_ref().map(|post| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                    DestBuffer: post.resource.GetGPUVirtualAddress() + 8 * u64::from(s),
-                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                chunk[*rec_idx].post.as_ref().map(|post| {
+                    let target = zeros
+                        .as_ref()
+                        .and(chunk[*rec_idx].post_staging.as_ref())
+                        .map_or(&post.resource, |(st, _)| st);
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: target.GetGPUVirtualAddress() + 8 * u64::from(s),
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    }
                 })
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
@@ -5754,10 +5802,23 @@ fn record_prepared_chunk_on(
         } else {
             vec![uav_barrier()]
         };
-        for post in &post_resources {
+        for (post, _) in &post_resources {
             after.push(transition(post, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
         l4.ResourceBarrier(&after);
+        if !post_staged.is_empty() {
+            let mut to_copy_source = Vec::with_capacity(post_staged.len());
+            for (readback, staging, bytes) in &post_staged {
+                l.keep(staging);
+                l4.CopyBufferRegion(readback, 0, staging, 0, *bytes);
+                to_copy_source.push(transition(
+                    readback,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ));
+            }
+            l4.ResourceBarrier(&to_copy_source);
+        }
     }
     for (r, p) in chunk.iter().enumerate() {
         for top in &p.tops {
@@ -5821,9 +5882,15 @@ struct BuildBatch {
     top: Option<bool>,
     results: BTreeMap<u64, u64>,
     scratch: BTreeMap<u64, u64>,
+    max_batch: u32,
+    count: u32,
 }
 
 impl BuildBatch {
+    fn with_limit(max_batch: u32) -> Self {
+        Self { max_batch, ..Self::default() }
+    }
+
     /// Adds a build and says whether a UAV barrier must precede it.
     fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
         let dest_end = dest.saturating_add(result_size.max(1));
@@ -5831,12 +5898,17 @@ impl BuildBatch {
         let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
             ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
         };
-        let barrier = self.top.is_some_and(|old| old != top)
+        let full = self.max_batch != 0 && self.count >= self.max_batch;
+        let barrier = full
+            || self.top.is_some_and(|old| old != top)
             || overlaps(&self.results, dest, dest_end)
             || overlaps(&self.scratch, scratch, scratch_end);
         if barrier {
             self.results.clear();
             self.scratch.clear();
+            self.count = 1;
+        } else {
+            self.count += 1;
         }
         self.top = Some(top);
         self.results.insert(dest, dest_end);
@@ -6002,17 +6074,29 @@ mod build_batch_tests {
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 
-/// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
-/// made, and then the call's structures have no compacted size.
-fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
-    let (resource, data) = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, qwords * 8).or_else(|| {
+/// A [`PostBuild`] of `qwords` qwords, zeroed, plus an optional transient
+/// device-local UAV staging buffer (`LARP_RT_STAGE_POST_BUILD`); `None`
+/// (counted: no buffer) when the readback buffer cannot be made, and then the
+/// call's structures have no compacted size.
+fn post_build(qwords: u64) -> Option<(Arc<PostBuild>, Option<(ID3D12Resource, u64)>)> {
+    let bytes = qwords * 8;
+    let (resource, data) = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, bytes).or_else(|| {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
         None
     })?;
     crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
     // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
-    Some(Arc::new(PostBuild { resource, data }))
+    unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+    let staging = if rt_stage_post_build() && crate::shadow::zeros_resource().is_some() {
+        let buf = buffer(bytes, D3D12_RESOURCE_STATE_COMMON, "host ray tracing: compacted sizes (staging)");
+        if let Some(b) = &buf {
+            crate::host::name(b, || "host ray tracing: compacted sizes, card side".into());
+        }
+        buf.map(|b| (b, bytes))
+    } else {
+        None
+    };
+    Some((Arc::new(PostBuild { resource, data }), staging))
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
@@ -6411,11 +6495,38 @@ fn compact_worthwhile(size: u64, len: u64) -> bool {
     size != 0 && size.checked_next_multiple_of(256).is_some_and(|n| n <= len - len.div_ceil(10))
 }
 
-fn compact_most(pressure: bool) -> usize {
+const COMPACT_BUDGET_NORMAL: u64 = 64 << 20;
+const COMPACT_BUDGET_FLOOR: u64 = 8 << 20;
+
+fn compact_byte_limit(figures: Option<crate::cardmem::Figures>) -> u64 {
+    let Some(f) = figures.filter(|f| f.budget != 0) else {
+        return COMPACT_BUDGET_NORMAL;
+    };
+    let headroom = f.budget.saturating_sub(f.used);
+    (headroom / 4).clamp(COMPACT_BUDGET_FLOOR, COMPACT_BUDGET_NORMAL)
+}
+
+fn compact_tight_max_size(figures: Option<crate::cardmem::Figures>) -> Option<u64> {
+    figures
+        .is_some_and(|f| f.budget != 0 && f.budget.saturating_sub(f.used) < COMPACT_BUDGET_NORMAL)
+        .then(|| compact_byte_limit(figures))
+}
+
+fn compact_most_for(asked: Option<usize>, figures: Option<crate::cardmem::Figures>) -> usize {
+    if let Some(n) = asked {
+        return n;
+    }
+    match compact_byte_limit(figures) {
+        limit if limit >= 48 << 20 => 64,
+        limit if limit >= 24 << 20 => 32,
+        _ => 16,
+    }
+}
+
+fn compact_most(figures: Option<crate::cardmem::Figures>) -> usize {
     static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
-    LIMIT
-        .get_or_init(|| std::env::var("LARP_RT_COMPACT_MOST").ok()?.trim().parse().ok())
-        .unwrap_or(if pressure { 256 } else { 64 })
+    let asked = *LIMIT.get_or_init(|| std::env::var("LARP_RT_COMPACT_MOST").ok()?.trim().parse().ok());
+    compact_most_for(asked, figures)
 }
 
 fn rt_compact_pressure(figures: Option<crate::cardmem::Figures>) -> bool {
@@ -6426,9 +6537,6 @@ fn rt_compact_over_budget(figures: Option<crate::cardmem::Figures>) -> bool {
     figures.is_some_and(|f| f.budget != 0 && f.used > f.budget)
 }
 
-const COMPACT_FRAME_CAP_NORMAL: u64 = 64 << 20;
-const COMPACT_FRAME_CAP_PRESSURE: u64 = 128 << 20;
-const COMPACT_FRAME_CAP_OVER_BUDGET: u64 = 32 << 20;
 const COMPACT_IN_FLIGHT_CAP_NORMAL: u64 = 128 << 20;
 const COMPACT_IN_FLIGHT_CAP_OVER_BUDGET: u64 = 64 << 20;
 
@@ -6493,8 +6601,7 @@ impl CompactBudget {
     fn reserve(
         &mut self,
         frame: u64,
-        pressure: bool,
-        over_budget: bool,
+        figures: Option<crate::cardmem::Figures>,
         in_flight: u64,
         found: &mut Vec<CompactCandidate>,
     ) {
@@ -6502,13 +6609,9 @@ impl CompactBudget {
             self.frame = frame;
             self.bytes = 0;
         }
-        let frame_limit = if over_budget {
-            COMPACT_FRAME_CAP_OVER_BUDGET
-        } else if pressure {
-            COMPACT_FRAME_CAP_PRESSURE
-        } else {
-            COMPACT_FRAME_CAP_NORMAL
-        };
+        let frame_limit = compact_byte_limit(figures);
+        let over_budget = rt_compact_over_budget(figures);
+        let tight = compact_tight_max_size(figures).is_some();
         let in_flight_cap = if over_budget {
             COMPACT_IN_FLIGHT_CAP_OVER_BUDGET
         } else {
@@ -6519,17 +6622,22 @@ impl CompactBudget {
             return;
         }
         let mut queued = in_flight;
-        for (i, c) in found.iter().enumerate() {
-            let over_frame = self.bytes.saturating_add(c.old_len) > frame_limit;
-            let over_flight = queued.saturating_add(c.old_len) > in_flight_cap;
-            let allow_single_oversized = !over_budget && self.bytes == 0 && in_flight == 0;
-            if !allow_single_oversized && (over_frame || over_flight) {
-                found.truncate(i);
-                break;
+        found.retain(|c| {
+            let new_bytes = c.size.next_multiple_of(256);
+            let next_frame = self.bytes.saturating_add(new_bytes);
+            let next_flight = queued.saturating_add(new_bytes);
+            if next_frame <= frame_limit && next_flight <= in_flight_cap {
+                self.bytes = next_frame;
+                queued = next_flight;
+                true
+            } else if !tight && !over_budget && self.bytes == 0 && queued == 0 {
+                self.bytes = new_bytes;
+                queued = new_bytes;
+                true
+            } else {
+                false
             }
-            self.bytes += c.old_len;
-            queued += c.old_len;
-        }
+        });
     }
 }
 
@@ -6662,7 +6770,29 @@ impl Drop for PrebuiltLanded {
     }
 }
 
-fn prebuilt_candidates(most: usize, largest_first: bool) -> Vec<CompactCandidate> {
+fn select_prebuilt_candidates(
+    mut found: Vec<CompactCandidate>,
+    most: usize,
+    largest_first: bool,
+    regular: u64,
+    max_size: Option<u64>,
+) -> Vec<CompactCandidate> {
+    if let Some(max) = max_size {
+        found.retain(|c| c.size.checked_next_multiple_of(256).is_some_and(|n| n <= max));
+    }
+    if largest_first {
+        if found.len() > most {
+            found.select_nth_unstable_by_key(most, |c| c.priority(regular));
+            found.truncate(most);
+        }
+        found.sort_unstable_by_key(|c| c.priority(regular));
+    } else if found.len() > most {
+        found.truncate(most);
+    }
+    found
+}
+
+fn prebuilt_candidates(most: usize, largest_first: bool, max_size: Option<u64>) -> Vec<CompactCandidate> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut found = Vec::new();
     if most == 0 {
@@ -6686,6 +6816,9 @@ fn prebuilt_candidates(most: usize, largest_first: bool) -> Vec<CompactCandidate
         if !compact_worthwhile(size, lease.len) {
             continue;
         }
+        if max_size.is_some_and(|max| size.checked_next_multiple_of(256).is_none_or(|n| n > max)) {
+            continue;
+        }
         found.push(CompactCandidate { name, build_gen: s.build_gen, old_len: lease.len, size });
         if !largest_first && found.len() == most {
             break;
@@ -6693,15 +6826,7 @@ fn prebuilt_candidates(most: usize, largest_first: bool) -> Vec<CompactCandidate
     }
     NEXT.store(next, Ordering::Relaxed);
     drop(guard);
-    if largest_first {
-        let regular = slab_size();
-        if found.len() > most {
-            found.select_nth_unstable_by_key(most, |c| c.priority(regular));
-            found.truncate(most);
-        }
-        found.sort_unstable_by_key(|c| c.priority(regular));
-    }
-    found
+    select_prebuilt_candidates(found, most, largest_first, slab_size(), max_size)
 }
 
 fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
@@ -6711,14 +6836,18 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     let over_budget = rt_compact_over_budget(figures);
     let in_flight_now = COMPACT_IN_FLIGHT.load(Ordering::Acquire);
     let frame = crate::frame::current();
-    let mut found = prebuilt_candidates(compact_most(pressure), pressure && segregate_slabs());
+    let mut found = prebuilt_candidates(
+        compact_most(figures),
+        pressure && segregate_slabs(),
+        compact_tight_max_size(figures),
+    );
     if found.is_empty() {
         return;
     }
     BUDGET
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .reserve(frame, pressure, over_budget, in_flight_now, &mut found);
+        .reserve(frame, figures, in_flight_now, &mut found);
     if found.is_empty() {
         return;
     }
@@ -6816,15 +6945,102 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         l.keep(&c.old_resource);
         l.keep(&c.new_lease.resource);
     }
-    let reserved: u64 = copies.iter().map(|c| c.old_lease.len).sum();
+    let reserved: u64 = copies.iter().map(|c| c.new_lease.len).sum();
     let in_flight = CompactInFlightGuard::acquire(reserved);
     l.hold(Box::new(PrebuiltLanded { copies, submitted, in_flight }));
 }
 
-/// Whether a global wait stands between the position copies and the builds: NVIDIA under Wine.
+fn parse_rt_bool(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+fn order_position_copies_for(asked: Option<bool>, nvidia_wine: bool, rdna2: bool) -> bool {
+    asked.unwrap_or(nvidia_wine || rdna2)
+}
+
+/// Whether a global wait stands between the position copies and the builds
+/// (`LARP_RT_ORDER_POSITION_COPIES`, default ON on RDNA 2 and NVIDIA under Wine).
 fn order_position_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_shader::emit::host_nvidia() && crate::host::on_wine())
+    *ON.get_or_init(|| {
+        let asked = parse_rt_bool(std::env::var("LARP_RT_ORDER_POSITION_COPIES").ok().as_deref());
+        let nvidia_wine = larp_shader::emit::host_nvidia() && crate::host::on_wine();
+        let rdna2 = crate::host::host_is_rdna2_gpu();
+        let on = order_position_copies_for(asked, nvidia_wine, rdna2);
+        if on || asked.is_some() {
+            tracing::info!(
+                on,
+                auto = asked.is_none(),
+                rdna2,
+                "host ray tracing: position-copy barrier before builds (LARP_RT_ORDER_POSITION_COPIES)"
+            );
+        }
+        on
+    })
+}
+
+fn rt_max_batch_for(asked: Option<u32>, rdna2: bool) -> u32 {
+    asked.unwrap_or(if rdna2 { 4 } else { 0 })
+}
+
+/// Maximum number of acceleration-structure builds allowed between barriers in a call
+/// (`LARP_RT_MAX_BATCH`, `0` = unlimited, default `4` on RDNA 2).
+fn rt_max_batch() -> u32 {
+    static LIMIT: OnceLock<u32> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let asked = std::env::var("LARP_RT_MAX_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        let rdna2 = crate::host::host_is_rdna2_gpu();
+        let limit = rt_max_batch_for(asked, rdna2);
+        if limit != 0 || asked.is_some() {
+            tracing::info!(
+                limit,
+                auto = asked.is_none(),
+                rdna2,
+                "host ray tracing: max builds between barriers (LARP_RT_MAX_BATCH)"
+            );
+        }
+        limit
+    })
+}
+
+fn rt_stage_post_build_for(asked: Option<bool>, rdna2: bool) -> bool {
+    asked.unwrap_or(rdna2)
+}
+
+/// Whether post-build compacted sizes are written to a device-local UAV staging buffer
+/// (cleared each run) before copying to host readback memory (`LARP_RT_STAGE_POST_BUILD`,
+/// default ON on RDNA 2).
+fn rt_stage_post_build() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = parse_rt_bool(std::env::var("LARP_RT_STAGE_POST_BUILD").ok().as_deref());
+        let rdna2 = crate::host::host_is_rdna2_gpu();
+        let on = rt_stage_post_build_for(asked, rdna2);
+        if on || asked.is_some() {
+            tracing::info!(
+                on,
+                auto = asked.is_none(),
+                rdna2,
+                "host ray tracing: GPU-staged post-build compacted sizes (LARP_RT_STAGE_POST_BUILD)"
+            );
+        }
+        on
+    })
+}
+
+/// Splits `bytes` into `CopyBufferRegion` chunks of at most `max_chunk` bytes (minimum 8).
+fn zero_chunks(bytes: u64, max_chunk: u64) -> impl Iterator<Item = (u64, u64)> {
+    let most = max_chunk.max(8);
+    (0..bytes.div_ceil(most)).map(move |i| {
+        let offset = i * most;
+        (offset, (bytes - offset).min(most))
+    })
 }
 
 /// The UAV barriers that must precede a build whose batch cannot overlap
@@ -9270,39 +9486,90 @@ mod triangles_shader_tests {
         assert!(compact_worthwhile(3584, 4096));
         assert!(compact_worthwhile(2048, 4096));
 
-        // CompactBudget caps normal frames at 64 MiB and pressure frames at 128 MiB,
-        // allowing a single oversized entry only when not over budget and nothing is in flight.
+        // CompactBudget scales down with VRAM headroom (never doubles to 128 MiB under
+        // pressure), counts newly allocated `c.size` bytes, enforces cross-frame in-flight
+        // caps (128 MiB normal / 64 MiB over budget), and skips oversized candidates under
+        // tight headroom or over budget while allowing one oversized entry only when healthy
+        // and idle.
+        let figs = |budget_mb: u64, used_mb: u64| {
+            Some(crate::cardmem::Figures {
+                budget: budget_mb << 20,
+                system: budget_mb << 20,
+                used: used_mb << 20,
+            })
+        };
+        assert_eq!(compact_byte_limit(None), 64 << 20);
+        assert_eq!(compact_byte_limit(figs(8192, 6000)), 64 << 20);
+        // 128 MiB headroom -> 32 MiB/frame cap, count cap 32.
+        assert_eq!(compact_byte_limit(figs(8192, 8064)), 32 << 20);
+        assert_eq!(compact_most_for(None, figs(8192, 8064)), 32);
+        // 40 MiB headroom -> 10 MiB/frame cap, count cap 16.
+        assert_eq!(compact_byte_limit(figs(8192, 8152)), 10 << 20);
+        assert_eq!(compact_most_for(None, figs(8192, 8152)), 16);
+        // Zero headroom -> 8 MiB floor, explicit override still wins.
+        assert_eq!(compact_byte_limit(figs(8192, 8192)), 8 << 20);
+        assert_eq!(compact_byte_limit(figs(8192, 8500)), 8 << 20);
+        assert_eq!(compact_most_for(Some(7), figs(8192, 8500)), 7);
+
         let mut budget = CompactBudget::default();
-        let make = |name, old_len| CompactCandidate { name, build_gen: 1, old_len, size: old_len / 2 };
-        let mut batch = vec![make(1, 50 << 20), make(2, 40 << 20)];
-        budget.reserve(10, false, false, 0, &mut batch);
-        assert_eq!(batch.len(), 1);
-        let mut pressure_batch = vec![make(1, 80 << 20), make(2, 40 << 20), make(3, 40 << 20)];
-        budget.reserve(11, true, false, 0, &mut pressure_batch);
-        assert_eq!(pressure_batch.len(), 2);
+        let make = |name, size| CompactCandidate { name, build_gen: 1, old_len: size * 2, size };
+        // Healthy headroom: 50 + 40 > 64 -> keeps only first (50 MiB).
+        let mut healthy = vec![make(1, 50 << 20), make(2, 40 << 20)];
+        budget.reserve(10, figs(8192, 6000), 0, &mut healthy);
+        assert_eq!(healthy.iter().map(|c| c.name).collect::<Vec<_>>(), vec![1]);
+        // Moderate pressure (128 MiB headroom -> 32 MiB cap): 20 + 20 > 32 -> keeps 1 + 10 MiB = 30 MiB.
+        let mut moderate = vec![make(1, 20 << 20), make(2, 20 << 20), make(3, 10 << 20)];
+        budget.reserve(11, figs(8192, 8064), 0, &mut moderate);
+        assert_eq!(moderate.iter().map(|c| c.name).collect::<Vec<_>>(), vec![1, 3]);
+        // Tight headroom (40 MiB -> 10 MiB cap): oversized first (20 MiB) is skipped so 6 MiB fits.
+        let mut tight = vec![make(1, 20 << 20), make(2, 6 << 20), make(3, 6 << 20)];
+        budget.reserve(12, figs(8192, 8152), 0, &mut tight);
+        assert_eq!(tight.iter().map(|c| c.name).collect::<Vec<_>>(), vec![2]);
+        // Healthy headroom admits one oversized BLAS on a fresh frame when nothing is in flight.
         let mut huge = vec![make(1, 200 << 20), make(2, 1024)];
-        budget.reserve(12, false, false, 0, &mut huge);
-        assert_eq!(huge.len(), 1);
-        // Over-budget caps frame work to 32 MiB, refuses oversized entries, and respects the 64 MiB in-flight cap.
-        let mut over = vec![make(1, 20 << 20), make(2, 20 << 20)];
-        budget.reserve(13, true, true, 0, &mut over);
-        assert_eq!(over.len(), 1);
-        let mut over_huge = vec![make(1, 40 << 20)];
-        budget.reserve(14, true, true, 0, &mut over_huge);
-        assert!(over_huge.is_empty());
-        let mut over_flight = vec![make(1, 20 << 20), make(2, 20 << 20)];
-        budget.reserve(15, true, true, 40 << 20, &mut over_flight);
-        assert_eq!(over_flight.len(), 1);
-        let mut stalled = vec![make(1, 1 << 20)];
-        budget.reserve(16, true, true, COMPACT_IN_FLIGHT_CAP_OVER_BUDGET, &mut stalled);
-        assert!(stalled.is_empty());
-        let mut normal_stalled = vec![make(1, 1 << 20)];
-        budget.reserve(17, false, false, COMPACT_IN_FLIGHT_CAP_NORMAL, &mut normal_stalled);
-        assert!(normal_stalled.is_empty());
+        budget.reserve(13, figs(8192, 6000), 0, &mut huge);
+        assert_eq!(huge.iter().map(|c| c.name).collect::<Vec<_>>(), vec![1]);
         // Cross-frame huge entry is blocked while another compaction copy is still in flight.
         let mut huge_busy = vec![make(1, 200 << 20)];
-        budget.reserve(18, false, false, 1 << 20, &mut huge_busy);
+        budget.reserve(14, figs(8192, 6000), 1 << 20, &mut huge_busy);
         assert!(huge_busy.is_empty());
+        // Over-budget caps frame work at 8 MiB floor, refuses oversized entries, and enforces 64 MiB in-flight cap.
+        let mut over = vec![make(1, 6 << 20), make(2, 6 << 20)];
+        budget.reserve(15, figs(8192, 8500), 0, &mut over);
+        assert_eq!(over.iter().map(|c| c.name).collect::<Vec<_>>(), vec![1]);
+        let mut over_huge = vec![make(1, 10 << 20)];
+        budget.reserve(16, figs(8192, 8500), 0, &mut over_huge);
+        assert!(over_huge.is_empty());
+        let mut over_flight = vec![make(1, 4 << 20), make(2, 4 << 20)];
+        budget.reserve(17, figs(8192, 8500), 60 << 20, &mut over_flight);
+        assert_eq!(over_flight.iter().map(|c| c.name).collect::<Vec<_>>(), vec![1]);
+        let mut stalled = vec![make(1, 1 << 20)];
+        budget.reserve(18, figs(8192, 8500), COMPACT_IN_FLIGHT_CAP_OVER_BUDGET, &mut stalled);
+        assert!(stalled.is_empty());
+        let mut normal_stalled = vec![make(1, 1 << 20)];
+        budget.reserve(19, figs(8192, 6000), COMPACT_IN_FLIGHT_CAP_NORMAL, &mut normal_stalled);
+        assert!(normal_stalled.is_empty());
+
+        // Tight headroom (16 MiB -> 8 MiB limit, most = 16): filtering before truncating
+        // prevents 20 oversized BLASes from starving 4 smaller fitting BLASes.
+        let tight_figs = figs(8192, 8176);
+        assert_eq!(compact_byte_limit(tight_figs), 8 << 20);
+        assert_eq!(compact_most_for(None, tight_figs), 16);
+        let max_size = compact_tight_max_size(tight_figs);
+        assert_eq!(max_size, Some(8 << 20));
+        let mut pool: Vec<CompactCandidate> = (0..20u64)
+            .map(|i| CompactCandidate { name: i + 1, build_gen: 1, old_len: 24 << 20, size: 10 << 20 })
+            .chain((0..4u64).map(|i| CompactCandidate { name: 100 + i, build_gen: 1, old_len: 4 << 20, size: 2 << 20 }))
+            .collect();
+        let mut selected = select_prebuilt_candidates(
+            std::mem::take(&mut pool),
+            compact_most_for(None, tight_figs),
+            true,
+            4 << 20,
+            max_size,
+        );
+        budget.reserve(20, tight_figs, 0, &mut selected);
+        assert_eq!(selected.iter().map(|c| c.name).collect::<Vec<_>>(), vec![103, 102, 101, 100]);
     }
 
     #[test]
@@ -9332,6 +9599,53 @@ mod triangles_shader_tests {
         assert!(got.is_none());
         assert!(called);
         assert!(Lease::take_existing(4096, true).is_none());
+    }
+
+    #[test]
+    fn rdna2_rt_safety_guards_defaults_batch_limit_and_zero_chunks() {
+        assert!(!order_position_copies_for(None, false, false));
+        assert!(order_position_copies_for(None, true, false));
+        assert!(order_position_copies_for(None, false, true));
+        assert!(!order_position_copies_for(Some(false), true, true));
+        assert!(order_position_copies_for(Some(true), false, false));
+
+        assert_eq!(rt_max_batch_for(None, false), 0);
+        assert_eq!(rt_max_batch_for(None, true), 4);
+        assert_eq!(rt_max_batch_for(Some(0), true), 0);
+        assert_eq!(rt_max_batch_for(Some(8), false), 8);
+
+        assert!(!rt_stage_post_build_for(None, false));
+        assert!(rt_stage_post_build_for(None, true));
+        assert!(!rt_stage_post_build_for(Some(false), true));
+        assert!(rt_stage_post_build_for(Some(true), false));
+
+        // BuildBatch::with_limit(4) forces a barrier on the 5th non-overlapping build and resets count.
+        let mut limited = BuildBatch::with_limit(4);
+        let barriers: Vec<bool> = (0..10u64)
+            .map(|i| limited.push(false, 0x1000 + i * 0x100, 0x80, 0x10_000 + i * 0x100, 0x80))
+            .collect();
+        assert_eq!(barriers, vec![false, false, false, false, true, false, false, false, true, false]);
+
+        // A hazard/level barrier resets the batch count.
+        let mut reset = BuildBatch::with_limit(4);
+        assert!(!reset.push(false, 0x1000, 0x80, 0x10_000, 0x80));
+        assert!(!reset.push(false, 0x1100, 0x80, 0x10_100, 0x80));
+        assert!(reset.push(true, 0x2000, 0x80, 0x20_000, 0x80)); // level change resets count to 1
+        assert!(!reset.push(true, 0x2100, 0x80, 0x20_100, 0x80));
+        assert!(!reset.push(true, 0x2200, 0x80, 0x20_200, 0x80));
+        assert!(!reset.push(true, 0x2300, 0x80, 0x20_300, 0x80));
+        assert!(reset.push(true, 0x2400, 0x80, 0x20_400, 0x80));
+
+        // Unlimited batch does not insert count barriers.
+        let mut unlimited = BuildBatch::with_limit(0);
+        assert!((0..20u64).all(|i| !unlimited.push(false, 0x1000 + i * 0x100, 0x80, 0x10_000 + i * 0x100, 0x80)));
+
+        // Zero-chunk splitting covers the exact byte range.
+        let most = crate::shadow::ZEROS_LEN;
+        assert_eq!(zero_chunks(0, most).count(), 0);
+        assert_eq!(zero_chunks(8, most).collect::<Vec<_>>(), vec![(0, 8)]);
+        assert_eq!(zero_chunks(most, most).collect::<Vec<_>>(), vec![(0, most)]);
+        assert_eq!(zero_chunks(most + 16, most).collect::<Vec<_>>(), vec![(0, most), (most, 16)]);
     }
 
     #[test]

@@ -2379,8 +2379,14 @@ fn create() -> windows::core::Result<Host> {
                 .and_then(|a| a.GetDesc1().ok())
                 .is_some_and(|d| larp_shader::emit::rdna2_device(d.DeviceId));
         larp_shader::emit::set_host_rdna2(rdna2);
-        // An RX 7000 card (RDNA 3) by its device id (Navi 31/32/33): tracked in
-        // `larp-gpu` only so shader-cache keys stay untouched (`xSavunBeyHD/redline` 1a3624bf).
+        // Track RDNA 2 APUs and RDNA 3/3.5 discrete + APUs in `larp-gpu` only
+        // so `larp-shader` cache keys stay untouched (`xSavunBeyHD/redline` 1a3624bf, GPL-3.0-or-later).
+        let rdna2_gpu = amd
+            && adapter
+                .as_ref()
+                .and_then(|a| a.GetDesc1().ok())
+                .is_some_and(|d| rdna2_or_apu_device(d.DeviceId));
+        set_host_rdna2_gpu(rdna2_gpu);
         let rdna3 = amd
             && adapter
                 .as_ref()
@@ -2404,6 +2410,7 @@ fn create() -> windows::core::Result<Host> {
         if amd {
             tracing::info!(
                 rdna2,
+                rdna2_gpu,
                 rdna3,
                 rdna4,
                 wine,
@@ -15227,14 +15234,37 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+static HOST_RDNA2_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 3 card
-/// (RX 7000 discrete): Navi 31 (`0x7440`..=`0x745F`), Navi 32 (`0x7460`..=`0x747F`),
-/// and Navi 33 (`0x7480`..=`0x749F`, plus RX 7600M XT `0x73F0`).
-/// Ported from `xSavunBeyHD/redline` `1a3624bf` (GPL-3.0-or-later).
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 2
+/// discrete GPU or RDNA 2 APU (Granite Ridge `0x13C0`, Steam Deck OLED /
+/// Sephiroth `0x1435`, Mendocino `0x1506`, Van Gogh / Steam Deck `0x163F`,
+/// Rembrandt `0x164D`/`0x1681`, Raphael `0x164E`), tracked in `larp-gpu` only
+/// so `larp-shader` cache keys stay untouched.
+pub(crate) fn rdna2_or_apu_device(device: u32) -> bool {
+    larp_shader::emit::rdna2_device(device)
+        || matches!(device, 0x13C0 | 0x1435 | 0x1506 | 0x163F | 0x164D | 0x164E | 0x1681)
+}
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 3
+/// discrete card (Navi 31/32/33 + W7000/mobile, incl. RX 7600M XT `0x73F0`) or an
+/// RDNA 3/3.5 APU (Phoenix, Phoenix2, Krackan, Strix Point, Strix Halo).
+/// Adapted from `xSavunBeyHD/redline` `1a3624bf` (GPL-3.0-or-later).
 pub(crate) fn rdna3_device(device: u32) -> bool {
-    device == 0x73F0 || matches!(device, 0x7440..=0x749F)
+    device == 0x73F0
+        || matches!(
+            device,
+            0x7440..=0x749F | 0x1114 | 0x150E | 0x1586 | 0x15BF | 0x15C8 | 0x1900 | 0x1901
+        )
+}
+
+pub(crate) fn set_host_rdna2_gpu(on: bool) {
+    HOST_RDNA2_GPU.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn host_is_rdna2_gpu() -> bool {
+    HOST_RDNA2_GPU.load(Ordering::Relaxed)
 }
 
 pub(crate) fn set_host_rdna3(on: bool) {
@@ -15245,10 +15275,10 @@ pub(crate) fn host_is_rdna3() -> bool {
     HOST_RDNA3.load(Ordering::Relaxed)
 }
 
-/// Whether the host GPU is RDNA 2 (RX 6000) or RDNA 3 (RX 7000) for VRAM/pool
-/// heuristics that do not affect `larp-shader` cache keys.
+/// Whether the host GPU is RDNA 2 (discrete or APU) or RDNA 3/3.5 (discrete or APU)
+/// for VRAM/pool heuristics that do not affect `larp-shader` cache keys.
 pub(crate) fn host_is_rdna2_or_3() -> bool {
-    larp_shader::emit::host_is_rdna2() || host_is_rdna3()
+    host_is_rdna2_gpu() || host_is_rdna3()
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
@@ -19675,14 +19705,30 @@ mod late_most_tests {
     }
 
     #[test]
-    fn rdna3_cards_are_told_by_device_id() {
-        // RX 7900 XTX/XT (Navi 31), RX 7800/7700 XT (Navi 32), RX 7600/7600 XT/7600M XT (Navi 33).
-        for rdna3 in [0x73F0, 0x744C, 0x7448, 0x747E, 0x7470, 0x7480, 0x7483, 0x7440, 0x749F] {
-            assert!(rdna3_device(rdna3), "{rdna3:#06x}");
+    fn rdna2_and_rdna3_discrete_and_apu_device_ids() {
+        // RDNA 2 discrete (RX 6600/6800/6950 + Navi 23 edges around 0x73F0) and APUs
+        // (Granite Ridge, Sephiroth, Mendocino, Van Gogh, Raphael, Rembrandt).
+        for rdna2 in [
+            0x73BF, 0x73DF, 0x73EF, 0x73F1, 0x7422, 0x13C0, 0x1435, 0x1506, 0x163F, 0x164D,
+            0x164E, 0x1681,
+        ] {
+            assert!(rdna2_or_apu_device(rdna2), "rdna2 {rdna2:#06x}");
+            assert!(!rdna3_device(rdna2), "not rdna3 {rdna2:#06x}");
         }
-        // RDNA 2 (RX 6600/6800/6950), RDNA 4 (RX 9070/9060), and range edges.
-        for other in [0x73BF, 0x73EF, 0x73F1, 0x73FF, 0x743F, 0x74A0, 0x7550, 0x7590, 0x164E] {
-            assert!(!rdna3_device(other), "{other:#06x}");
+        // RDNA 3 discrete (Navi 31/32/33 + W7000/mobile) and RDNA 3/3.5 APUs
+        // (Strix Halo, Strix Point, Phoenix, Phoenix2, Krackan/Strix).
+        for rdna3 in [
+            0x73F0, 0x744C, 0x7448, 0x747E, 0x7470, 0x7480, 0x7483, 0x7440, 0x749F,
+            0x1114, 0x150E, 0x1586, 0x15BF, 0x15C8, 0x1900, 0x1901,
+        ] {
+            assert!(rdna3_device(rdna3), "rdna3 {rdna3:#06x}");
+            assert!(!rdna2_or_apu_device(rdna3), "not rdna2 {rdna3:#06x}");
+        }
+        // CDNA 3 Instinct MI300/MI325 (0x74A0..=0x74FF), RDNA 4 (RX 9070/9060),
+        // RDNA 1 (RX 5700), GCN (Polaris), and range edges.
+        for other in [0x74A0, 0x74FF, 0x7550, 0x7590, 0x731F, 0x67DF, 0x7500, 0x0000] {
+            assert!(!rdna2_or_apu_device(other), "not rdna2 {other:#06x}");
+            assert!(!rdna3_device(other), "not rdna3 {other:#06x}");
         }
     }
 }

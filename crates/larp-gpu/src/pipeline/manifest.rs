@@ -206,6 +206,9 @@ const VRAM_RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_COMPACT_MOST",
     "LARP_RT_CARD_HEAP_MB",
     "LARP_RT_TRIM_LIVE",
+    "LARP_RT_ORDER_POSITION_COPIES",
+    "LARP_RT_MAX_BATCH",
+    "LARP_RT_STAGE_POST_BUILD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
