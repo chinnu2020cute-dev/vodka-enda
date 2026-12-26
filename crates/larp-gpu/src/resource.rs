@@ -469,7 +469,9 @@ impl Twin {
     /// Submission-order UAV layout entry for `sub`.
     pub(crate) fn submit_enter_pages(&self, sub: [u32; 6]) {
         if let Some(p) = &self.colour_pages {
-            p.submit_enter(sub);
+            p.submit_enter(sub).unwrap_or_else(|()| {
+                crate::host::fail(format_args!("depth twin lost its pinned colour tiles at submission"))
+            });
         }
         if let Some(d) = self.plane_desc {
             let mask = twin_pages::subresource_mask(sub, u32::from(d.mip_levels), u32::from(d.depth_or_array_size), 0);
@@ -478,10 +480,12 @@ impl Twin {
                     .plane_pages
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                slot.open_mask |= mask;
                 if let Some(p) = &slot.pages {
-                    p.submit_enter_mask(mask);
+                    p.submit_enter_mask(mask).unwrap_or_else(|()| {
+                        crate::host::fail(format_args!("depth twin lost its pinned plane tiles at submission"))
+                    });
                 }
+                slot.open_mask |= mask;
             }
         }
     }
@@ -523,15 +527,16 @@ impl Twin {
                     // SAFETY: `ResourceDesc` matches the prefix layout of `D3D12_RESOURCE_DESC`.
                     unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
                 let state = D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32);
-                let texture = if let Some((res, pages)) = twin_pages::TwinPages::try_make(&d3d_desc, state, 0, false) {
-                    let mut slot = self
-                        .plane_pages
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if slot.open_mask != 0 {
-                        pages.submit_enter_mask(slot.open_mask);
-                    }
-                    slot.pages = Some(pages);
+                // No view has escaped yet. If the plane is already open and
+                // cannot be backed, fall through to a committed texture.
+                let sparse = twin_pages::TwinPages::try_make(&d3d_desc, state, 0, false)
+                    .and_then(|(res, pages)| {
+                        let mut slot = self.plane_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        pages.submit_enter_mask(slot.open_mask).ok()?;
+                        slot.pages = Some(pages);
+                        Some(res)
+                    });
+                let texture = if let Some(res) = sparse {
                     res
                 } else {
                     let heap = D3D12_HEAP_PROPERTIES {
@@ -613,17 +618,18 @@ pub(crate) fn twin_resource<'a>(
 
 /// Ensures the sparse pages of `this`'s colour twin are mapped and marks it
 /// used for diagnostics.
-pub(crate) fn touch_twin_colour(this: This) {
+pub(crate) fn touch_twin_colour(this: This) -> Option<()> {
     if this.is_null() {
-        return;
+        return None;
     }
-    if let Some((_, Some(t))) = hosted(this, true) {
-        if let Some(pages) = &t.colour_pages {
-            pages.touch();
-        }
-        #[cfg(feature = "diagnostics")]
-        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    let (_, twin) = hosted(this, true)?;
+    let t = twin?;
+    if let Some(pages) = &t.colour_pages {
+        pages.touch()?;
     }
+    #[cfg(feature = "diagnostics")]
+    t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    Some(())
 }
 
 /// The colour twin's texture paired with a list-held sparse span when backed
@@ -636,7 +642,11 @@ pub(crate) fn pin_twin_colour<'a>(
     }
     let (_, twin) = hosted(this, true)?;
     let t = twin?;
-    let span = t.colour_pages.as_ref().and_then(|p| p.pin_whole().ok());
+    let span = t.colour_pages.as_ref().map(|p| {
+        p.pin_whole().unwrap_or_else(|()| {
+            crate::host::fail(format_args!("no backing for a depth twin's legacy UAV barrier"))
+        })
+    });
     #[cfg(feature = "diagnostics")]
     t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: as in `twin_resource`.
@@ -662,17 +672,18 @@ pub(crate) fn twin_plane_resource<'a>(
 
 /// Ensures the sparse pages of `this`'s depth-plane twin are mapped and marks
 /// it used for diagnostics.
-pub(crate) fn touch_twin_plane(this: This) {
+pub(crate) fn touch_twin_plane(this: This) -> Option<()> {
     if this.is_null() {
-        return;
+        return None;
     }
-    if let Some((_, Some(twin))) = hosted(this, true) {
-        if let Some(pages) = twin.plane_pages_clone() {
-            pages.touch();
-        }
-        #[cfg(feature = "diagnostics")]
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    let (_, twin) = hosted(this, true)?;
+    let twin = twin?;
+    if let Some(pages) = twin.plane_pages_clone() {
+        pages.touch()?;
     }
+    #[cfg(feature = "diagnostics")]
+    twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    Some(())
 }
 
 /// The depth plane twin's format for a depth format with a stencil plane:
@@ -867,6 +878,33 @@ mod twin_tests {
             assert!(!split_depth_unordered(&srv_only));
             assert!(r.host.made.get().is_none());
         }
+    }
+
+    #[test]
+    #[ignore = "requires a tiled D3D12 adapter and LARP_TWIN_PAGES=1 in a fresh process"]
+    fn sparse_twin_rejects_unbacked_views_and_preserving_entries_then_recovers() {
+        let desc = ResourceDesc { width: 512, height: 512, ..depth(40) };
+        let (texture, _) = host_texture(&desc, 0, std::ptr::null(), Some(&[]), 0, None).unwrap();
+        let twin = twin_texture(&desc, &texture, false).unwrap();
+        let pages = twin.colour_pages.as_ref().expect("sparse colour twin");
+        let all = [u32::MAX, 0, 0, 0, 0, 0];
+
+        // A descriptor and a non-discarding barrier both require real tiles.
+        // Neither failure may manufacture a usable view or an open mapping.
+        pages.fail_backing.store(true, Ordering::Relaxed);
+        assert!(pages.touch().is_none());
+        assert!(twin.pin_pages(all).is_err());
+        assert!(pages.submit_enter(all).is_err());
+        assert!(twin.hold_mapped_pages(all).is_empty());
+
+        pages.fail_backing.store(false, Ordering::Relaxed);
+        let list_holds = twin.pin_pages(all).unwrap();
+        assert_eq!(list_holds.len(), 1);
+        twin.submit_enter_pages(all);
+        assert!(pages.touch().is_some());
+        assert_eq!(twin.hold_mapped_pages(all).len(), 1);
+        twin.submit_leave_pages(all);
+        drop(list_holds);
     }
 
     #[test]

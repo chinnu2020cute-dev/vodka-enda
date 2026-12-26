@@ -3639,26 +3639,22 @@ fn make_inner(
             let mut desc = desc.as_ref().map(uav_desc);
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
-            let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| {
-                    let view = twin_uav(twin, desc.as_ref())?;
-                    crate::resource::touch_twin_colour(resource);
-                    Some((twin, view))
-                })
-                // A view of the depth plane of a texture with a stencil
-                // plane: of that plane's own twin.
-                .or_else(|| {
-                    let twin = crate::resource::twin_plane_resource(resource)?;
-                    let view = twin_uav(twin, desc.as_ref())?;
-                    crate::resource::touch_twin_plane(resource);
-                    Some((twin, view))
-                });
-            let texture = match twin {
-                Some((twin, view)) => {
-                    desc = Some(view);
-                    twin
-                }
-                None => texture,
+            // After a view matches, a failed pin must reject the descriptor.
+            // Falling through would publish a different plane or the depth resource.
+            let texture = if let Some(twin) = crate::resource::twin_resource(resource)
+                && let Some(view) = twin_uav(twin, desc.as_ref())
+            {
+                crate::resource::touch_twin_colour(resource)?;
+                desc = Some(view);
+                twin
+            } else if let Some(twin) = crate::resource::twin_plane_resource(resource)
+                && let Some(view) = twin_uav(twin, desc.as_ref())
+            {
+                crate::resource::touch_twin_plane(resource)?;
+                desc = Some(view);
+                twin
+            } else {
+                texture
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;

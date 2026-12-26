@@ -828,6 +828,17 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     grow_sized(device, kind, len, size, Purpose::Normal)
 }
 
+/// A published reserved texture cannot switch to a committed resource.
+/// Retry only a genuine OOM, and only if the required tiles fit a smaller
+/// heap. The exact-size retry cannot recurse again because size == len.
+fn smaller_tile_heap(kind: Kind, len: u64, size: u64, error: Option<HRESULT>) -> Option<u64> {
+    (kind == Kind::CardTextureTiles
+        && len != 0
+        && len < size
+        && error == Some(HRESULT(crate::object::E_OUTOFMEMORY)))
+        .then_some(len)
+}
+
 fn grow_sized(
     device: &ID3D12Device, kind: Kind, len: u64, size: u64, purpose: Purpose,
 ) -> Option<(ID3D12Heap, usize, u64)> {
@@ -858,6 +869,11 @@ fn grow_sized(
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let error = made.as_ref().err().map(|e| e.code());
     let Some(heap) = made.ok().and(heap) else {
+        // Stay under the caller's growth guard and account the actual heap
+        // size. A failed pooled attempt alone must not start the cooldown.
+        if let Some(exact) = smaller_tile_heap(kind, len, size, error) {
+            return grow_sized(device, kind, len, exact, purpose);
+        }
         if len == 0 {
             if purpose == Purpose::Refill {
                 pools()[kind as usize].flow.denied(crate::host::now_ms());
@@ -871,7 +887,7 @@ fn grow_sized(
         let state = pool.growth;
         drop(pools);
         if previous == Growth::Ready || (previous != state && state == Growth::Unsupported) {
-            tracing::warn!(kind = kind as usize, ?error, ?state, "heap growth failed, falling back to committed buffers");
+            tracing::warn!(kind = kind as usize, ?error, ?state, size, "heap growth failed");
         }
         return None;
     };
@@ -1259,6 +1275,20 @@ mod tests {
         // size, as a test that made the host first gives a card of 10 GiB or more those.
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, LARGE_FIXED_TILE_HEAP + STEP), Kind::Card);
         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
+    }
+
+    #[test]
+    fn depth_tile_allocation_retries_only_the_required_span() {
+        let len = 3 * STEP;
+        let kind = Kind::CardTextureTiles;
+        let block = TEXTURE_TILE_HEAP_BYTES;
+        let oom = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+        assert_eq!(smaller_tile_heap(kind, len, block, oom), Some(len));
+        assert_eq!(smaller_tile_heap(kind, len, len, oom), None);
+        assert_eq!(smaller_tile_heap(kind, 0, block, oom), None);
+        assert_eq!(smaller_tile_heap(kind, len, block, None), None);
+        assert_eq!(smaller_tile_heap(kind, len, block, Some(HRESULT(-1))), None);
+        assert_eq!(smaller_tile_heap(Kind::CardGeometryTiles, len, block, oom), None);
     }
 
     #[test]

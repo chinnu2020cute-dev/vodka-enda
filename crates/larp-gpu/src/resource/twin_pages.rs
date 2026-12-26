@@ -114,6 +114,18 @@ struct TwinState {
 }
 
 impl TwinState {
+    /// Publish an open range only after it has backing. In particular, a failed
+    /// first use must not cancel idle expiry or leave a phantom open plane.
+    fn try_enter(&mut self, mask: u64, ensure: impl FnOnce(&mut Self) -> bool) -> Result<(), ()> {
+        if mask != 0 {
+            if !ensure(self) {
+                return Err(());
+            }
+            self.apply_enter(mask);
+        }
+        Ok(())
+    }
+
     fn apply_enter(&mut self, mask: u64) {
         self.open_mask |= mask;
         self.left_at_ms = None;
@@ -144,6 +156,10 @@ pub(crate) struct TwinPages {
     slices: u32,
     plane: u32,
     state: Mutex<TwinState>,
+    // Inject exhaustion on one real reserved resource without consuming VRAM
+    // or changing the behaviour of concurrent tests or other planes.
+    #[cfg(test)]
+    pub(super) fail_backing: std::sync::atomic::AtomicBool,
 }
 
 static IDLE_TWINS: Mutex<VecDeque<(u64, Weak<TwinPages>)>> = Mutex::new(VecDeque::new());
@@ -207,6 +223,8 @@ impl TwinPages {
             slices,
             plane,
             state: Mutex::new(initial),
+            #[cfg(test)]
+            fail_backing: Default::default(),
         });
         Some((resource, pages))
     }
@@ -214,6 +232,10 @@ impl TwinPages {
     fn ensure_held_locked(&self, st: &mut TwinState) -> bool {
         if st.held_span.is_some() {
             return true;
+        }
+        #[cfg(test)]
+        if self.fail_backing.load(Relaxed) {
+            return false;
         }
         let Some(held) = self.sparse.whole() else {
             return false;
@@ -230,18 +252,19 @@ impl TwinPages {
 
     /// Ensures the twin's tiles are mapped when a descriptor view is bound,
     /// scheduling idle expiry if no UAV barrier currently holds it open.
-    pub(crate) fn touch(self: &Arc<Self>) {
+    pub(crate) fn touch(self: &Arc<Self>) -> Option<()> {
         let now = crate::host::now_ms();
         let enqueue = {
             let mut st = lock(&self.state);
-            if st.held_span.is_none() {
-                let _ = self.ensure_held_locked(&mut st);
+            if !self.ensure_held_locked(&mut st) {
+                return None;
             }
             st.try_arm_idle(now)
         };
         if enqueue {
             enqueue_idle(now, self);
         }
+        Some(())
     }
 
     /// Ensures this twin's tiles are mapped for a command list recording work
@@ -284,27 +307,22 @@ impl TwinPages {
             return None;
         }
         let st = lock(&self.state);
-        if st.held_span.is_some() {
-            self.sparse.whole()
-        } else {
-            None
-        }
+        st.held_span.as_ref().map(|_| {
+            self.sparse.whole().unwrap_or_else(|| {
+                crate::host::fail(format_args!("failed to retain an already mapped depth twin"))
+            })
+        })
     }
 
     /// Submission-order entry for an already computed subresource `mask`.
-    pub(crate) fn submit_enter_mask(&self, mask: u64) {
-        if mask == 0 {
-            return;
-        }
-        let mut st = lock(&self.state);
-        st.apply_enter(mask);
-        let _ = self.ensure_held_locked(&mut st);
+    pub(crate) fn submit_enter_mask(&self, mask: u64) -> Result<(), ()> {
+        lock(&self.state).try_enter(mask, |st| self.ensure_held_locked(st))
     }
 
     /// Submission-order entry for barrier range `sub`.
-    pub(crate) fn submit_enter(&self, sub: [u32; 6]) {
+    pub(crate) fn submit_enter(&self, sub: [u32; 6]) -> Result<(), ()> {
         let mask = subresource_mask(sub, self.mips, self.slices, self.plane);
-        self.submit_enter_mask(mask);
+        self.submit_enter_mask(mask)
     }
 
     /// Submission-order leave for an already computed subresource `mask`.
@@ -397,6 +415,19 @@ pub(crate) fn summary() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_first_pin_cannot_open_a_plane_or_cancel_expiry() {
+        let mut state = TwinState { left_at_ms: Some(12), ..Default::default() };
+        assert_eq!(state.try_enter(0, |_| panic!("unrelated plane")), Ok(()));
+        assert_eq!(state.try_enter(2, |_| false), Err(()));
+        assert!(state.can_expire(12));
+        assert_eq!(state.try_enter(2, |_| true), Ok(()));
+        assert_eq!(state.open_mask, 2);
+        assert_eq!(state.left_at_ms, None);
+        assert_eq!(state.try_enter(4, |_| false), Err(()));
+        assert_eq!(state.open_mask, 2);
+    }
 
     #[test]
     fn parse_enabled_respects_explicit_values_and_auto_default() {

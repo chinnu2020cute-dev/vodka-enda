@@ -1883,6 +1883,22 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        // Acquire backing before publishing any state, copies or deferred
+        // transitions. Every twin_in is also an entry, including partial ranges.
+        // A discard needs pages on entry but no copy. A preserving exit needs
+        // its own list pin even if a different list recorded the entry.
+        let entering = read.twin_pages.iter().filter(|t| t.0).map(|(_, twin, sub)| (twin, sub));
+        let copying_out = read.twins.iter().filter(|t| !t.0).map(|(_, _, twin, sub)| (twin, sub));
+        for (twin, sub) in entering.chain(copying_out) {
+            let spans = twin.pin_pages(*sub).unwrap_or_else(|()| {
+                // Published descriptors cannot switch resources. Continuing
+                // would silently lose the depth copy on this command list.
+                crate::host::fail(format_args!("failed to back depth twin for barrier range {sub:?}"))
+            });
+            if !spans.is_empty() {
+                list.hold(Box::new(spans));
+            }
+        }
         let mut invalidates_twin = false;
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
@@ -1892,12 +1908,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.invalidate_twin_contents();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            if let Ok(spans) = twin.pin_pages(*sub) {
-                if !spans.is_empty() {
-                    list.hold(Box::new(spans));
-                }
-                list.twin_out(&read.copies[*at], twin, *sub);
-            }
+            list.twin_out(&read.copies[*at], twin, *sub);
         }
         for (_, twin, sub) in read.twin_pages.iter().filter(|t| !t.0) {
             let spans = twin.hold_mapped_pages(*sub);
@@ -1925,22 +1936,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.invalidate_twin_contents();
         }
         for (_, twin, sub) in read.twin_pages.iter().filter(|t| t.0) {
-            if let Ok(spans) = twin.pin_pages(*sub)
-                && !spans.is_empty()
-            {
-                list.hold(Box::new(spans));
-            }
             let twin_sub = twin.clone();
             let sub_val = *sub;
             list.defer_host(move || twin_sub.submit_enter_pages(sub_val));
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            if let Ok(spans) = twin.pin_pages(*sub) {
-                if !spans.is_empty() {
-                    list.hold(Box::new(spans));
-                }
-                list.twin_in(&read.copies[*at], twin, *sub);
-            }
+            list.twin_in(&read.copies[*at], twin, *sub);
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
