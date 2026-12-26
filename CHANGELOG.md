@@ -2,9 +2,11 @@
 
 ## 1.5.0-pre.4.9 — shadow shader and AMD alias-pool safeguards
 
-- Support matching narrow and wide shadow-tile shaders and warn about incompatible shader packs.
-- Enable AMD tiled alias pools when supported, falling back to placed resources when mappings cannot be verified safe.
-- Check custom shader packs without deleting unrecognized files.
+- **[Upstream PR #32](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/32)** (`e4c91e3eb4a9a320982900d1395c419258c5293d`): support matching narrow and wide shadow-tile shaders.
+- **[Upstream PR #33](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/33)** (`511494d201a3867ab3ae959ed21a06feb444d494`): detect mixed shader-pack ABIs and check custom packs without deleting unrecognized files. This port does not include the upstream version ceiling; the Zen build retains its local-only shader-import policy.
+- **[Upstream PR #35](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/35)** (`2c6b6fd83b167137bfb60a519830b4b98acee889`): enable AMD tiled alias pools when supported, with additional checks that fall back to placed resources when mappings cannot be verified safe. Later upstream changes, including `47d85e7ffb66f21b8b8647b8fb0fc416258e55e6`, are not included.
+
+These ports were integrated into personal main in [PR #6](https://git.gtahub.st/Paladin173/vodka-rdna/pulls/6). A Zen-based build was played on an RX 9070 XT at 5120×1440 output; its shader pack was detected as narrow, and its alias pool fell back to placed resources. This did not verify the wide shader path or measure a tiled-alias performance benefit.
 
 ## Unreleased
 
