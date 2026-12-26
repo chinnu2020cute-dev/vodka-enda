@@ -205,9 +205,11 @@ struct Ready {
 
 impl Ready {
     fn ptlas_pass(&self) -> Option<(&Pass, u64)> {
-        let pass = self.copies.instances_ptlas.as_ref()?;
-        let gpu = self.ptlas_inert_blas.as_ref().map(|(_, gpu)| *gpu);
-        ptlas::can_activate(ptlas::enabled(), gpu).then_some((pass, gpu.expect("checked")))
+        ptlas::select_pass(
+            ptlas::enabled(),
+            self.copies.instances_ptlas.as_ref(),
+            self.ptlas_inert_blas.as_ref().map(|(_, gpu)| *gpu),
+        )
     }
 }
 
@@ -1146,6 +1148,12 @@ impl Recorded {
 
     fn submitted(&self) -> bool {
         self.submitted.load(Ordering::Acquire)
+    }
+
+    /// A refit reads the previous build in place. A foreign recording may
+    /// be submitted later, or discarded. Without a list, require a full build.
+    fn ptlas_source_visible(&self, list: Option<u64>) -> bool {
+        list.is_some_and(|id| self.visible_to(id))
     }
 
     /// Whether a command recorded on `list` now may see the version.
@@ -5002,8 +5010,9 @@ fn prepare_record(
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
             // buffer and address, its range of a slab, the flags + geometry signature it was
-            // built with, and whether it is recorded): drop the guard only before `Lease::take`.
-            let mapped = map_guard.get_or_insert_with(map).as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
+            // built with, and build visibility). Keep the guard until `Lease::take`.
+            let current = map_guard.get_or_insert_with(map).as_ref().and_then(|m| m.get(&job.dest));
+            let mapped = current.map(|s| {
                 (
                     s.top,
                     s.updatable,
@@ -5013,7 +5022,6 @@ fn prepare_record(
                     s.lease.clone(),
                     s.build_flags,
                     s.geom_sig,
-                    s.recorded.is_recorded(),
                 )
             });
             let mut flags = job.flags;
@@ -5021,11 +5029,11 @@ fn prepare_record(
             let mut ptlas_decision: Option<(ptlas::Decision, u64)> = None;
             if job.top && ready.ptlas_pass().is_some() {
                 let ptlas_prev = ptlas::get(job.dest);
-                let resident = mapped.as_ref().map(|s| ptlas::Resident {
-                    top: s.0,
-                    updatable: s.1,
-                    gpu: s.4,
-                    ready: s.8,
+                let resident = current.map(|s| ptlas::Resident {
+                    top: s.top,
+                    updatable: s.updatable,
+                    gpu: s.gpu,
+                    ready: s.recorded.ptlas_source_visible(sync_list.map(|l| l.id())),
                 });
                 let allow_info = match job.ptlas_info {
                     Some(cached) => cached,

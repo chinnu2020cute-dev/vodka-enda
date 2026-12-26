@@ -11,7 +11,7 @@
 //! - Periodically forces a clean SAH full rebuild every
 //!   `LARP_PTLAS_REBUILD_EVERY` frames (default `30`).
 //! - Substitutes a layer-owned inert stand-in BLAS (one finite degenerate
-//!   zero-area triangle, `InstanceMask = 0`) for missing/null BLASes so no
+//!   zero-area triangle, `InstanceMask = 0xFF`) for missing/null BLASes so no
 //!   instance ever toggles between inactive (`0`) and active across
 //!   `PERFORM_UPDATE` without placing `NaN` bounds into BVH refits.
 //! - Strictly fails closed to a normal non-`ALLOW_UPDATE` full build if
@@ -105,11 +105,14 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ";
 
-/// Whether persistent TLAS promotion is allowed to activate: requires `LARP_PTLAS=1`
-/// AND a valid non-null layer-owned inert stand-in BLAS GPU VA.
+/// The pass and the inert BLAS are created independently. If either failed,
+/// use ordinary TLAS builds, even if the other one is available.
 #[inline]
-pub(super) fn can_activate(is_enabled: bool, inert_blas_gpu: Option<u64>) -> bool {
-    is_enabled && inert_blas_gpu.is_some_and(|gpu| gpu != 0)
+pub(super) fn select_pass<T>(enabled: bool, pass: Option<&T>, gpu: Option<u64>) -> Option<(&T, u64)> {
+    if !enabled {
+        return None;
+    }
+    Some((pass?, gpu.filter(|&address| address != 0)?))
 }
 
 /// Finite degenerate zero-area triangle for the inert stand-in BLAS so BVH
@@ -579,6 +582,32 @@ mod tests {
     }
 
     #[test]
+    fn ptlas_never_refits_an_unsubmitted_foreign_build() {
+        let previous = super::super::Recorded::pending();
+        let slot = Slot {
+            num_descs: 4,
+            base_flags: ALLOW_UPDATE,
+            gpu: 0x10000,
+            updates_since_rebuild: 0,
+            record_id: 1,
+        };
+        let choose = |list| {
+            let mut source = resident(slot.gpu);
+            source.ready = previous.ptlas_source_visible(list);
+            decide(Some(slot), Some(source), 4, 0, generous_sizes(), 30)
+        };
+        let full = Decision::FullAllowUpdate(FullReason::Initial);
+        let update = Decision::PerformUpdate { next_updates: 1 };
+        assert_eq!(choose(Some(77)), full);
+        previous.list.store(77, Ordering::Release);
+        assert_eq!(choose(Some(78)), full); // 78 can be submitted first, or 77 abandoned.
+        assert_eq!(choose(Some(77)), update);
+        previous.submitted.store(true, Ordering::Release);
+        assert_eq!(choose(Some(78)), update);
+        assert_eq!(choose(None), full);
+    }
+
+    #[test]
     fn initial_then_perform_update_then_cadence_refresh() {
         let sizes = generous_sizes();
         let gpu = 0x1_0000_0000;
@@ -758,6 +787,17 @@ mod tests {
     }
 
     #[test]
+    fn ptlas_pass_requires_both_compiled_pass_and_live_stand_in() {
+        let pass = Some(&42);
+        let address = Some(0xDEAD_0000);
+        assert_eq!(select_pass(false, pass, address), None);
+        assert_eq!(select_pass::<i32>(true, None, address), None);
+        assert_eq!(select_pass(true, pass, None), None);
+        assert_eq!(select_pass(true, pass, Some(0)), None);
+        assert_eq!(select_pass(true, pass, address), Some((&42, 0xDEAD_0000)));
+    }
+
+    #[test]
     fn ptlas_stand_in_keeps_all_instances_non_null_across_flips() {
         let code = crate::host::compile(INSTANCES_PTLAS, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("INSTANCES_PTLAS compute shader must compile cleanly");
@@ -773,10 +813,6 @@ mod tests {
         assert_eq!(strip_update_compaction(false, true, true, ALLOW_UPDATE | ALLOW_COMPACTION), ALLOW_UPDATE);
         assert_eq!(strip_update_compaction(true, false, false, ALLOW_UPDATE | ALLOW_COMPACTION), ALLOW_UPDATE);
         assert_eq!(strip_update_compaction(true, false, true, ALLOW_UPDATE | ALLOW_COMPACTION), ALLOW_UPDATE);
-        assert!(!can_activate(false, Some(0xDEAD_0000)));
-        assert!(!can_activate(true, None));
-        assert!(!can_activate(true, Some(0)));
-        assert!(can_activate(true, Some(0xDEAD_0000)));
 
         let inert_gpu: u64 = 0x0000_0001_2345_0000;
         let real_gpu: u64 = 0x0000_0002_ABCD_0000;
