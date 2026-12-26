@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.0-pre.4.9 — shadow shader and AMD alias-pool safeguards
+
+- Support matching narrow and wide shadow-tile shaders and warn about incompatible shader packs.
+- Enable AMD tiled alias pools when supported, falling back to placed resources when mappings cannot be verified safe.
+- Check custom shader packs without deleting unrecognized files.
+
 ## Unreleased
 
 - **Benchmark capture correctness:** explicit custom frame-time paths (including an empty value to disable capture) take precedence over inherited values. Displayed-picture counts accumulate at each present, so frame-generation pauses cannot retroactively rescale earlier pictures.

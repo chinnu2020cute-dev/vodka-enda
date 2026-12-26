@@ -45,6 +45,30 @@ pub(super) fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Ou
     let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) else {
         return;
     };
+    if let Some((prod_wide, cons_wide)) = crate::pcsetup::shaders::check_dir_tile_abi_mismatch(&dir) {
+        output.note(format!(
+            "Warning: mixed 8-bit and 9-bit shadow tile-list shaders in {} ({}: wide={prod_wide}, {}: wide={cons_wide}). This causes horizontal black stripes; reinstall a single matching shader pack.",
+            dir.display(),
+            crate::runtimes::SHADOW_TILE_PRODUCER_FILE,
+            crate::runtimes::SHADOW_TILE_CASCADES_FILE,
+        ));
+    }
+    if crate::pcsetup::shaders::is_custom_shader_replace(config, root) {
+        let has_marker = fs::read_dir(&dir).ok().into_iter().flatten().flatten().any(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(".shader-pack-version"))
+        });
+        if has_marker {
+            output.note(format!(
+                "Warning: found foreign shader pack marker (.shader-pack-version) in {}. Select a compatible shader pack instead.",
+                dir.display(),
+            ));
+        }
+        return;
+    }
     let audit = crate::pcsetup::audit_shader_replace(&dir);
     if audit.foreign_files.is_empty() {
         return;

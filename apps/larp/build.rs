@@ -104,10 +104,14 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defines: &[&str]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+    let mut cmd = Command::new(dxc);
+    cmd.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    for def in defines {
+        cmd.arg(format!("-D{def}"));
+    }
+    let run = cmd
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -187,7 +191,7 @@ fn guarded() {
                         continue;
                     }
                     let target = profile(&format!("{hash}.{stage}")).expect("known built-in shader stage");
-                    if let Err(e) = compile(&dxc, &from, &to, target) {
+                    if let Err(e) = compile(&dxc, &from, &to, target, &[]) {
                         failed.lock().unwrap().push(e);
                     }
                 }
@@ -196,13 +200,22 @@ fn guarded() {
     });
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "built-in replacement shaders:\n{}", failed.join("\n"));
+    let wide_from = sources.join("a1b20bc47e3c9597.compute.hlsl");
+    let wide_to = out.join("a1b20bc47e3c9597.wide.compute.dxil");
+    if !modified(&wide_to).is_some_and(|made| Some(made) >= modified(&wide_from) && Some(made) >= include) {
+        compile(&dxc, &wide_from, &wide_to, "cs_6_6", &["WIDE_SHADOW_TILES=1"])
+            .unwrap_or_else(|e| panic!("built-in replacement shaders:\n{e}"));
+    }
     let mut table = String::from("const GUARDED: &[(&str, &[u8], &str)] = &[\n");
     for hash in GUARDED {
         let dxil = out.join(format!("{hash}.compute.dxil"));
         let views = sources.join(format!("{hash}.compute.views"));
         table += &format!("    (\"{hash}.compute\", include_bytes!({dxil:?}), include_str!({views:?})),\n");
     }
-    table += "];\nconst STRAND_SIM: &[(&str, &[u8], &str)] = &[\n";
+    let wide_views = sources.join("a1b20bc47e3c9597.compute.views");
+    table += &format!(
+        "];\nconst A1B20BC4_WIDE: (&str, &[u8], &str) = (\"a1b20bc47e3c9597.compute\", include_bytes!({wide_to:?}), include_str!({wide_views:?}));\nconst STRAND_SIM: &[(&str, &[u8], &str)] = &[\n"
+    );
     for hash in STRAND_SIM {
         let dxil = out.join(format!("{hash}.compute.dxil"));
         table += &format!("    (\"{hash}.compute\", include_bytes!({dxil:?}), \"\"),\n");
@@ -277,7 +290,7 @@ fn replacements() {
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
+        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, &[]) {
             failed.push(e);
         }
     }

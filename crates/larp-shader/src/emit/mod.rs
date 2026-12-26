@@ -107,7 +107,7 @@ mod partial_wave_tests;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{classifier_uint, code_key, rules_for};
+pub use by_hash::{classifier_uint, code_key, rules_for, set_wide_shadow_tiles, wide_shadow_tiles_on};
 pub use by_hash::rr_raw::{RR_RAW, rr_raw_on, set_rr_raw};
 pub mod sites;
 mod container;

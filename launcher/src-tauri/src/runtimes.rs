@@ -27,6 +27,8 @@ const OG_VODKA_LATEST: &str =
 const OG_VODKA_ZIP_ASSET: &str = "vodka-win64.zip";
 const OG_VODKA_SUMS_ASSET: &str = "SHA256SUMS.txt";
 pub const SHADER_MANIFEST_NAME: &str = "shader-pack-manifest.json";
+pub(crate) const SHADOW_TILE_PRODUCER_FILE: &str = "b8f3f7979d6bbc50.compute.dxil";
+pub(crate) const SHADOW_TILE_CASCADES_FILE: &str = "191ecaed66eea3b1.compute.dxil";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1237,6 +1239,285 @@ fn fetch_og_release(client: &reqwest::blocking::Client) -> Result<OgRelease> {
     Ok(release)
 }
 
+/// Returns whether a DXBC/DXIL container defines `target` as a
+/// `CST_CODE_INTEGER` constant in any LLVM 3.7 `CONSTANTS_BLOCK`, or `None` if
+/// the container/bitcode cannot be parsed.
+pub(crate) fn dxil_has_i32_const(bytes: &[u8], target: i32) -> Option<bool> {
+    let bitcode = extract_dxil_bitcode(bytes)?;
+    bitcode_has_i32_const(bitcode, target)
+}
+
+/// Returns `Some((producer_wide, cascades_wide))` when the shadow tile-list
+/// producer (`b8f3f7979d6bbc50`) and cascade consumer (`191ecaed66eea3b1`)
+/// disagree on 9-bit wide vs 8-bit tile coordinates.
+pub(crate) fn shader_pack_tile_abi_mismatch(
+    producer_dxil: &[u8],
+    cascades_dxil: &[u8],
+) -> Option<(bool, bool)> {
+    let producer_wide = dxil_has_i32_const(producer_dxil, -131_072)?;
+    // `-O3` emits `and(x, 8176)` (0x1FF0); `-Od` emits `and(x, 511)` (0x1FF).
+    let cascades_wide = dxil_has_i32_const(cascades_dxil, 8176)?
+        || dxil_has_i32_const(cascades_dxil, 511)?;
+    (producer_wide != cascades_wide).then_some((producer_wide, cascades_wide))
+}
+
+fn extract_dxil_bitcode(data: &[u8]) -> Option<&[u8]> {
+    if data.get(0..4) != Some(b"DXBC") {
+        return None;
+    }
+    let u32_at = |buf: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(buf.get(at..at + 4)?.try_into().ok()?))
+    };
+    let count = u32_at(data, 28)? as usize;
+    for i in 0..count {
+        let off = u32_at(data, 32usize.checked_add(i.checked_mul(4)?)?)? as usize;
+        let fourcc = data.get(off..off + 4)?;
+        let size = u32_at(data, off + 4)? as usize;
+        if fourcc == b"DXIL" {
+            let part = data.get(off + 8..off.checked_add(8)?.checked_add(size)?)?;
+            if part.get(8..12) != Some(b"DXIL") {
+                return None;
+            }
+            let bc_off = u32_at(part, 16)? as usize;
+            let bc_size = u32_at(part, 20)? as usize;
+            let start = 8usize.checked_add(bc_off)?;
+            let bc = part.get(start..start.checked_add(bc_size)?)?;
+            return (bc.get(0..4) == Some(b"BC\xC0\xDE")).then_some(bc);
+        }
+    }
+    None
+}
+
+fn bitcode_has_i32_const(bitcode: &[u8], target: i32) -> Option<bool> {
+    struct R<'a> {
+        data: &'a [u8],
+        bitpos: usize,
+    }
+    impl<'a> R<'a> {
+        fn read(&mut self, mut rem: u32) -> Option<u64> {
+            if rem > 64 {
+                return None;
+            }
+            let (mut val, mut shift) = (0u64, 0u32);
+            while rem > 0 {
+                let byte = *self.data.get(self.bitpos >> 3)?;
+                let bit_off = (self.bitpos & 7) as u32;
+                let take = rem.min(8 - bit_off);
+                let mask = (1u32 << take) - 1;
+                val |= u64::from((u32::from(byte) >> bit_off) & mask) << shift;
+                self.bitpos = self.bitpos.checked_add(take as usize)?;
+                shift += take;
+                rem -= take;
+            }
+            Some(val)
+        }
+        fn vbr(&mut self, width: u32) -> Option<u64> {
+            if !(2..=32).contains(&width) {
+                return None;
+            }
+            let (mut val, mut shift) = (0u64, 0u32);
+            let cont = 1u64 << (width - 1);
+            let mask = cont - 1;
+            loop {
+                let piece = self.read(width)?;
+                if shift < 64 {
+                    val |= (piece & mask) << shift;
+                }
+                if piece & cont == 0 {
+                    return Some(val);
+                }
+                shift = shift.checked_add(width - 1)?;
+                if shift > 64 {
+                    return None;
+                }
+            }
+        }
+        fn align32(&mut self) {
+            let rem = self.bitpos & 31;
+            if rem != 0 {
+                self.bitpos = self.bitpos.saturating_add(32 - rem);
+            }
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum Op {
+        Lit(u64),
+        Fixed(u32),
+        Vbr(u32),
+        Array,
+        Char6,
+        Blob,
+    }
+    fn decode_signed(v: u64) -> i64 {
+        if v & 1 != 0 {
+            let mag = v >> 1;
+            if mag == 0 {
+                i64::MIN
+            } else {
+                (mag as i64).wrapping_neg()
+            }
+        } else {
+            (v >> 1) as i64
+        }
+    }
+    fn parse_abbrev(r: &mut R<'_>) -> Option<Vec<Op>> {
+        let count = r.vbr(5)? as usize;
+        let mut ops = Vec::with_capacity(count.min(64));
+        for _ in 0..count {
+            if r.read(1)? != 0 {
+                ops.push(Op::Lit(r.vbr(8)?));
+            } else {
+                ops.push(match r.read(3)? {
+                    1 => Op::Fixed(r.vbr(5)? as u32),
+                    2 => Op::Vbr(r.vbr(5)? as u32),
+                    3 => Op::Array,
+                    4 => Op::Char6,
+                    5 => Op::Blob,
+                    _ => return None,
+                });
+            }
+        }
+        Some(ops)
+    }
+    fn read_op(r: &mut R<'_>, op: Op) -> Option<u64> {
+        match op {
+            Op::Lit(v) => Some(v),
+            Op::Fixed(w) => r.read(w),
+            Op::Vbr(w) => r.vbr(w),
+            Op::Char6 => r.read(6),
+            Op::Array | Op::Blob => None,
+        }
+    }
+    fn read_rec(r: &mut R<'_>, ab: &[Op], limit: usize) -> Option<(u64, Option<u64>)> {
+        let (mut code, mut op1, mut idx, mut out_idx) = (0u64, None, 0usize, 0usize);
+        while idx < ab.len() {
+            match ab[idx] {
+                Op::Array => {
+                    let elem = *ab.get(idx + 1)?;
+                    let count = r.vbr(6)? as usize;
+                    for _ in 0..count {
+                        if r.bitpos > limit {
+                            return None;
+                        }
+                        let v = read_op(r, elem)?;
+                        if out_idx == 0 {
+                            code = v;
+                        } else if out_idx == 1 {
+                            op1 = Some(v);
+                        }
+                        out_idx += 1;
+                    }
+                    idx += 2;
+                }
+                Op::Blob => {
+                    let count = r.vbr(6)? as usize;
+                    r.align32();
+                    r.bitpos = r.bitpos.checked_add(count.checked_mul(8)?)?;
+                    if r.bitpos > limit {
+                        return None;
+                    }
+                    r.align32();
+                    idx += 1;
+                }
+                op => {
+                    let v = read_op(r, op)?;
+                    if out_idx == 0 {
+                        code = v;
+                    } else if out_idx == 1 {
+                        op1 = Some(v);
+                    }
+                    out_idx += 1;
+                    idx += 1;
+                }
+            }
+        }
+        Some((code, op1))
+    }
+    fn scan(
+        r: &mut R<'_>,
+        limit: usize,
+        ab_w: u32,
+        block_id: u32,
+        bi: &mut BTreeMap<u32, Vec<Vec<Op>>>,
+        target: i64,
+    ) -> Option<bool> {
+        if !(1..=32).contains(&ab_w) {
+            return None;
+        }
+        let mut abbrevs = bi.get(&block_id).cloned().unwrap_or_default();
+        let mut cur_bi = u32::MAX;
+        while r.bitpos < limit {
+            match r.read(ab_w)? {
+                0 => {
+                    r.align32();
+                    return Some(false);
+                }
+                1 => {
+                    let sub_id = r.vbr(8)? as u32;
+                    let sub_w = r.vbr(4)? as u32;
+                    r.align32();
+                    let words = r.read(32)? as usize;
+                    let end = r.bitpos.checked_add(words.checked_mul(32)?)?;
+                    if end > limit {
+                        return None;
+                    }
+                    if matches!(sub_id, 0 | 8 | 11 | 12) && scan(r, end, sub_w, sub_id, bi, target)? {
+                        return Some(true);
+                    }
+                    r.bitpos = end;
+                }
+                2 => {
+                    let ab = parse_abbrev(r)?;
+                    if block_id == 0 && cur_bi != u32::MAX {
+                        bi.entry(cur_bi).or_default().push(ab);
+                    } else {
+                        abbrevs.push(ab);
+                    }
+                }
+                3 => {
+                    let code = r.vbr(6)?;
+                    let nops = r.vbr(6)? as usize;
+                    let mut op0 = None;
+                    for i in 0..nops {
+                        let v = r.vbr(6)?;
+                        if i == 0 {
+                            op0 = Some(v);
+                        }
+                    }
+                    if block_id == 0 && code == 1 {
+                        if let Some(id) = op0 {
+                            cur_bi = id as u32;
+                        }
+                    } else if block_id == 11
+                        && code == 4
+                        && op0.is_some_and(|raw| decode_signed(raw) == target)
+                    {
+                        return Some(true);
+                    }
+                }
+                id => {
+                    let ab = abbrevs.get((id as usize).checked_sub(4)?)?;
+                    let (code, op1) = read_rec(r, ab, limit)?;
+                    if block_id == 11
+                        && code == 4
+                        && op1.is_some_and(|raw| decode_signed(raw) == target)
+                    {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        Some(false)
+    }
+    let body = bitcode.get(4..)?;
+    let mut r = R {
+        data: body,
+        bitpos: 0,
+    };
+    let mut bi = BTreeMap::new();
+    scan(&mut r, body.len().checked_mul(8)?, 2, u32::MAX, &mut bi, i64::from(target))
+}
+
 fn extract_og_shaders(
     mut archive: impl Read + Seek,
     dir: &Path,
@@ -1250,6 +1531,8 @@ fn extract_og_shaders(
     let mut zip = ZipArchive::new(archive).context("Opening OG VODKA release archive")?;
     let mut staged = Vec::new();
     let mut seen = HashSet::new();
+    let mut producer_bytes: Option<Vec<u8>> = None;
+    let mut cascades_bytes: Option<Vec<u8>> = None;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
         if entry.is_dir() {
@@ -1258,12 +1541,24 @@ fn extract_og_shaders(
         let Some(name) = valid_shader_entry_name(entry.name()) else {
             continue;
         };
-        if !seen.insert(name.to_ascii_lowercase()) {
+        let lower = name.to_ascii_lowercase();
+        if !seen.insert(lower.clone()) {
             continue;
         }
         let mut output = NamedTempFile::new_in(dir)?;
         let bytes = std::io::copy(&mut entry.by_ref().take(MAX_MEMBER + 1), &mut output)?;
         ensure!(bytes <= MAX_MEMBER, "{name} exceeds the file size limit");
+        if lower == SHADOW_TILE_PRODUCER_FILE {
+            output.seek(SeekFrom::Start(0))?;
+            let mut buf = Vec::new();
+            output.read_to_end(&mut buf)?;
+            producer_bytes = Some(buf);
+        } else if lower == SHADOW_TILE_CASCADES_FILE {
+            output.seek(SeekFrom::Start(0))?;
+            let mut buf = Vec::new();
+            output.read_to_end(&mut buf)?;
+            cascades_bytes = Some(buf);
+        }
         output.seek(SeekFrom::Start(0))?;
         let file_sha = hash(&mut output, MAX_MEMBER)?;
         output.as_file().sync_all()?;
@@ -1275,6 +1570,13 @@ fn extract_og_shaders(
             .any(|(name, _, _)| name.to_ascii_lowercase().ends_with(".dxil")),
         "OG VODKA release archive contained no shader-replace/*.dxil files"
     );
+    if let (Some(producer), Some(cascades)) = (producer_bytes.as_deref(), cascades_bytes.as_deref())
+        && let Some((prod_wide, cons_wide)) = shader_pack_tile_abi_mismatch(producer, cascades)
+    {
+        bail!(
+            "OG VODKA shader archive mixes incompatible 8-bit and 9-bit shadow tile-list shaders ({SHADOW_TILE_PRODUCER_FILE}: wide={prod_wide}, {SHADOW_TILE_CASCADES_FILE}: wide={cons_wide})"
+        );
+    }
     Ok((actual_archive_sha, staged))
 }
 
@@ -2016,5 +2318,152 @@ mod tests {
         assert!(extract_nr(Cursor::new(&evil), root.path(), None).is_err());
         let empty = make_zip(&[("nr/readme.txt", b"x")]);
         assert!(extract_nr(Cursor::new(&empty), root.path(), None).is_err());
+    }
+
+    fn container_with_i32_const(val: i32) -> Vec<u8> {
+        struct W {
+            b: Vec<u8>,
+            cur: u8,
+            used: u32,
+        }
+        impl W {
+            fn bits(&mut self, v: u64, n: u32) {
+                for i in 0..n {
+                    self.cur |= (((v >> i) & 1) as u8) << self.used;
+                    self.used += 1;
+                    if self.used == 8 {
+                        self.b.push(self.cur);
+                        self.cur = 0;
+                        self.used = 0;
+                    }
+                }
+            }
+            fn vbr(&mut self, mut v: u64, w: u32) {
+                let cont = 1u64 << (w - 1);
+                let mask = cont - 1;
+                loop {
+                    let p = v & mask;
+                    v >>= w - 1;
+                    if v == 0 {
+                        self.bits(p, w);
+                        break;
+                    }
+                    self.bits(p | cont, w);
+                }
+            }
+            fn align(&mut self) {
+                if self.used != 0 {
+                    self.b.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+                while !self.b.len().is_multiple_of(4) {
+                    self.b.push(0);
+                }
+            }
+            fn enter(&mut self, id: u32) -> usize {
+                self.bits(1, 2);
+                self.vbr(u64::from(id), 8);
+                self.vbr(2, 4);
+                self.align();
+                let pos = self.b.len();
+                self.b.extend_from_slice(&0u32.to_le_bytes());
+                pos
+            }
+            fn end(&mut self, pos: usize) {
+                self.bits(0, 2);
+                self.align();
+                let words = ((self.b.len() - (pos + 4)) / 4) as u32;
+                self.b[pos..pos + 4].copy_from_slice(&words.to_le_bytes());
+            }
+        }
+        let mut w = W {
+            b: b"BC\xC0\xDE".to_vec(),
+            cur: 0,
+            used: 0,
+        };
+        let m = w.enter(8);
+        let c = w.enter(11);
+        w.bits(3, 2);
+        w.vbr(4, 6);
+        w.vbr(1, 6);
+        let enc = if val < 0 {
+            ((-i64::from(val) as u64) << 1) | 1
+        } else {
+            (i64::from(val) as u64) << 1
+        };
+        w.vbr(enc, 6);
+        w.end(c);
+        w.end(m);
+        let bc = w.b;
+
+        let mut dxil = Vec::new();
+        dxil.extend_from_slice(&((5u32 << 16) | 0x66).to_le_bytes());
+        let part_size = 24 + bc.len();
+        dxil.extend_from_slice(&((part_size / 4) as u32).to_le_bytes());
+        dxil.extend_from_slice(b"DXIL");
+        dxil.extend_from_slice(&0x16u32.to_le_bytes());
+        dxil.extend_from_slice(&16u32.to_le_bytes());
+        dxil.extend_from_slice(&(bc.len() as u32).to_le_bytes());
+        dxil.extend_from_slice(&bc);
+
+        let total = 36 + 8 + dxil.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&36u32.to_le_bytes());
+        out.extend_from_slice(b"DXIL");
+        out.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+        out.extend_from_slice(&dxil);
+        out
+    }
+
+    #[test]
+    fn extract_og_shaders_rejects_mixed_shadow_tile_abi() {
+        use std::io::Cursor;
+        use zip::write::SimpleFileOptions;
+
+        let make_zip = |producer: &[u8], cascades: &[u8]| -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            zw.start_file(format!("shader-replace/{SHADOW_TILE_PRODUCER_FILE}"), opts)
+                .unwrap();
+            zw.write_all(producer).unwrap();
+            zw.start_file(format!("shader-replace/{SHADOW_TILE_CASCADES_FILE}"), opts)
+                .unwrap();
+            zw.write_all(cascades).unwrap();
+            zw.finish().unwrap();
+            buf.into_inner()
+        };
+
+        let p_narrow = container_with_i32_const(255);
+        let c_narrow = container_with_i32_const(4080);
+        let p_wide = container_with_i32_const(-131_072);
+        let c_wide = container_with_i32_const(8176);
+
+        assert_eq!(dxil_has_i32_const(&p_wide, -131_072), Some(true));
+        assert_eq!(dxil_has_i32_const(&p_narrow, -131_072), Some(false));
+        assert_eq!(shader_pack_tile_abi_mismatch(&p_narrow, &c_narrow), None);
+        assert_eq!(shader_pack_tile_abi_mismatch(&p_wide, &c_wide), None);
+        assert_eq!(
+            shader_pack_tile_abi_mismatch(&p_narrow, &c_wide),
+            Some((false, true))
+        );
+        assert_eq!(
+            shader_pack_tile_abi_mismatch(&p_wide, &c_narrow),
+            Some((true, false))
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shader-replace");
+        fs::create_dir_all(&dir).unwrap();
+        let mixed = make_zip(&p_wide, &c_narrow);
+        assert!(extract_og_shaders(Cursor::new(&mixed), &dir, None).is_err());
+        let ok_wide = make_zip(&p_wide, &c_wide);
+        assert!(extract_og_shaders(Cursor::new(&ok_wide), &dir, None).is_ok());
     }
 }

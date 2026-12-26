@@ -462,3 +462,14 @@ test('manual install all shares one manual deadline across IPC calls', async () 
   assert.ok(batches[0] > 0)
   assert.equal(batches[0], batches[1])
 })
+
+test('custom shader packs are not automatically installed over', () => {
+  const s = fixture()
+  s.packages.push({ id: 'shaders', title: 'shaders', status: 'Missing' })
+  s.config.paths.shaderReplace = ''
+  assert.ok(s.ids('play').includes('shaders'))
+  assert.ok(s.ids('startup').includes('shaders'))
+  s.config.paths.shaderReplace = 'C:\\VODKA\\081'
+  assert.ok(!s.ids('play').includes('shaders'))
+  assert.ok(!s.ids('startup').includes('shaders'))
+})

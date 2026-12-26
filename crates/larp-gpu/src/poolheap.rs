@@ -74,7 +74,7 @@
 //! is reserved by asking: a copy made and let go unused (another thread's
 //! was stored first) leaves nothing behind.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -495,11 +495,11 @@ impl AliasPolicy {
     /// also goes by the pages directly, so a member kept apart there loses
     /// its pages too (`pages` cleared) or the matrix alone would not keep it
     /// apart.
-    fn sharing(
+    fn sharing<P: Copy + Eq + std::hash::Hash>(
         &self,
         formats: &[i32],
-        pages: &mut [Vec<[usize; 2]>],
-        by_page: &HashMap<[usize; 2], Vec<usize>>,
+        pages: &mut [Vec<P>],
+        by_page: &HashMap<P, Vec<usize>>,
         tiled: bool,
     ) -> Vec<Vec<bool>> {
         let n = pages.len();
@@ -580,7 +580,7 @@ impl AliasPolicy {
 /// apart, or, where the default rule finds no room or heap, without.
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
     let policy = AliasPolicy::current();
-    match try_layout(members, range, placement, policy) {
+    match try_layout(members, range, placement, policy, true) {
         Err(Why::NoHeap)
             if policy.automatic
                 && members.range(range.0..range.1).any(|(_, m)| policy.own.contains(&m.desc.Format.0)) =>
@@ -589,10 +589,53 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // memory of its own on a small card for the sake of the rule.
             tracing::warn!("alias pool: retrying without automatic R11G11B10 isolation");
             let fallback = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
-            try_layout(members, range, placement, &fallback)
+            try_layout(members, range, placement, &fallback, true)
         }
         result => result,
     }
+}
+
+/// Page key for alias-pool sharing and tile packing. In tiled layouts,
+/// linear buffers (`Dimension == BUFFER`) and opaque-swizzled textures
+/// (`64KB_UNDEFINED_SWIZZLE`) live in separate page namespaces so a buffer
+/// and a texture never share 64 KiB host tiles: D3D12 texture tile swizzle
+/// order and AMD DCC/compression metadata do not match Xbox physical page
+/// layout, so partial buffer/texture overlap corrupts retained GI and
+/// reflection data on RDNA 4, while buffer-buffer and texture-texture
+/// sharing remain 1:1 with console pages. Placed layouts keep the unified
+/// namespace because `LARP_ALIAS_OVERLAP_LIMIT` already bounds partial
+/// host overlaps.
+fn pool_page_key(tiled: bool, is_buffer: bool, page: [usize; 2]) -> (bool, [usize; 2]) {
+    (tiled && is_buffer, page)
+}
+
+fn tiled_guest_mapping_contiguous(from: usize, pages: &[(usize, [usize; 2])]) -> bool {
+    let mut next = from & !(PAGE - 1);
+    let mut seen = HashSet::new();
+    for &(address, page) in pages {
+        if address != next || !seen.insert(page) {
+            return false;
+        }
+        next = next.saturating_add(PAGE);
+    }
+    true
+}
+
+fn tiled_guest_spans_match(
+    spans_of: &[&[([usize; 2], usize, usize)]],
+    pages_of: &[Vec<(bool, [usize; 2])>],
+) -> bool {
+    let mut shared = HashMap::new();
+    for (spans, pages) in spans_of.iter().zip(pages_of) {
+        let spans: HashMap<_, _> = spans.iter().map(|&(page, lo, hi)| (page, (lo, hi))).collect();
+        for &key @ (_, page) in pages {
+            let Some(&span) = spans.get(&page) else { return false };
+            if shared.insert(key, span).is_some_and(|previous| previous != span) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn try_layout(
@@ -600,14 +643,10 @@ fn try_layout(
     range: (usize, usize),
     placement: u64,
     policy: &AliasPolicy,
+    allow_tiled: bool,
 ) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
-    // (The pages come in address order.)
-    let under = |from: usize, to: usize| {
-        let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
-    };
     struct One {
         address: usize,
         desc: D3D12_RESOURCE_DESC,
@@ -617,6 +656,7 @@ fn try_layout(
         /// Console byte span and per-page sub-ranges (`larpcity/larp#1816`).
         bytes: u64,
         spans: Vec<([usize; 2], usize, usize)>,
+        tiled_mapping_contiguous: bool,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -632,25 +672,46 @@ fn try_layout(
     // Tiles (module comment, "Tiled"): one heap of any resource, every tile
     // of a reserved texture mapped (3D textures need the third tier).
     let tier = options.TiledResourcesTier.0;
-    // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
-    // until they are tried, CONTRIBUTING.md Rule 2.)
-    let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
+    // Measured on Windows NVIDIA, RX 6600 (RDNA 2), RX 7800 XT (RDNA 3,
+    // Redline v0.2.1), and RX 9070 XT (RDNA 4): native Windows AMD defaults
+    // to tiled layout with disjoint buffer/texture tile namespaces
+    // (`pool_page_key`); `LARP_ALIAS_TILED_AMD=0` forces placed. Wine always
+    // keeps placed layout.
+    let tiled = allow_tiled && alias_tiled_allowed(
+        alias_tiled(),
+        host.is_amd() && alias_tiled_amd(),
+        one_heap,
+        tier,
+        host.is_amd(),
+        crate::host::on_wine(),
+    );
+    if host.is_amd() && tiled {
+        static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        LOGGED.get_or_init(|| {
+            tracing::info!(tier, "alias pool: using tiled layout on AMD (LARP_ALIAS_TILED_AMD)");
+        });
+    }
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
-    // Each member's pages, in address order, each once.
-    let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
+    let mut by_page: HashMap<(bool, [usize; 2]), Vec<usize>> = HashMap::new();
+    // Each member's page keys, in address order, each once.
+    let mut pages_of: Vec<Vec<(bool, [usize; 2])>> = Vec::new();
     for (&address, m) in members.range(range.0..range.1) {
+        let is_buffer = m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
+        let last = pages.partition_point(|p| p.0 < m.end).max(first);
+        let mapped = &pages[first..last];
         // One the title gave no pages has no memory of the pool's.
-        let mut its: Vec<[usize; 2]> = Vec::new();
-        for page in under(address, m.end) {
-            if !its.contains(&page) {
-                its.push(page);
+        let mut its: Vec<(bool, [usize; 2])> = Vec::new();
+        for &(_, page) in mapped {
+            let key = pool_page_key(tiled, is_buffer, page);
+            if !its.contains(&key) {
+                its.push(key);
             }
         }
         if its.is_empty() {
             continue;
         }
-        let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        let (size, alignment) = if is_buffer {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
         } else {
             // SAFETY: a plain query on a live device.
@@ -671,10 +732,8 @@ fn try_layout(
             by_page.entry(page).or_default().push(ones.len());
         }
         pages_of.push(its);
-        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
-        let spans = pages[first..]
+        let spans = mapped
             .iter()
-            .take_while(|p| p.0 < m.end)
             .map(|p| (p.1, address.max(p.0) - p.0, m.end.min(p.0 + PAGE) - p.0))
             .collect();
         ones.push(One {
@@ -685,6 +744,9 @@ fn try_layout(
             heap: if one_heap { 0 } else { kind(&m.desc) },
             bytes: (m.end - address) as u64,
             spans,
+            tiled_mapping_contiguous: !tiled
+                || !host.is_amd()
+                || tiled_guest_mapping_contiguous(address, mapped),
         });
     }
     let formats: Vec<_> = ones.iter().map(|o| o.desc.Format.0).collect();
@@ -776,6 +838,17 @@ fn try_layout(
             .collect();
         let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.alignment)).collect();
         let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+        if host.is_amd()
+            && (!ones.iter().all(|one| one.tiled_mapping_contiguous)
+                || !tiled_guest_spans_match(
+                    &ones.iter().map(|one| one.spans.as_slice()).collect::<Vec<_>>(),
+                    &pages_of,
+                )
+                || !tiled_pages_match(&sizes, &whole, &pages_of, &shares, &offsets, &maps))
+        {
+            tracing::warn!("alias pool: tiled layout conflicts with guest page mapping; retrying with placed resources");
+            return try_layout(members, range, placement, policy, false);
+        }
         let mut placed: Vec<(u64, u64, usize)> =
             (0..ones.len()).filter(|&i| whole[i]).map(|i| (offsets[i], offsets[i] + ones[i].size, i)).collect();
         for (i, map) in maps.into_iter().enumerate() {
@@ -874,9 +947,15 @@ fn try_layout(
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
+    let distinct_title_pages = by_page
+        .keys()
+        .map(|&(_, page)| page)
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     // Once a layout (a few a run): at info, as the card memory summary.
     tracing::info!(
         own_formats = ?policy.own, whole_formats = ?policy.whole, minimum = policy.min, protected_bytes,
+        split_mb = (by_page.len().saturating_sub(distinct_title_pages) * PAGE) >> 20,
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
          own each, {} MB in {} heap(s) of {} (the title's pages: {} MB), members overlapping only where the title has \
          them share a page",
@@ -888,7 +967,7 @@ fn try_layout(
         held >> 20,
         heaps.len(),
         if tiled { "tiles" } else { "placed resources" },
-        (by_page.len() * PAGE) >> 20,
+        (distinct_title_pages * PAGE) >> 20,
     );
     let places = ones
         .iter()
@@ -916,10 +995,10 @@ fn try_layout(
 /// where every tile takes it; then the tiles a member has past its pages
 /// (the host's copy larger than the title's), each at the first tile that
 /// takes it, new tiles past the end where none does.
-fn tile_layout(
+fn tile_layout<P: Copy + Eq + Ord + std::hash::Hash>(
     sizes: &[(u64, u64)],
     whole: &[bool],
-    pages_of: &[Vec<[usize; 2]>],
+    pages_of: &[Vec<P>],
     shares: &[Vec<bool>],
 ) -> (Vec<u64>, Vec<Option<Vec<u32>>>, u64) {
     let tile = PAGE as u64;
@@ -927,13 +1006,13 @@ fn tile_layout(
     let tiles_of = |i: usize| sizes[i].0.div_ceil(tile) as usize;
     // The members in tiles over each page (a member's pages past its tiles
     // are not its).
-    let mut over: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    let mut over: HashMap<P, Vec<usize>> = HashMap::new();
     for i in (0..n).filter(|&i| !whole[i]) {
         for &page in pages_of[i].iter().take(tiles_of(i)) {
             over.entry(page).or_default().push(i);
         }
     }
-    let mut index: HashMap<[usize; 2], u32> = HashMap::new();
+    let mut index: HashMap<P, u32> = HashMap::new();
     let mut on: Vec<Vec<usize>> = Vec::new();
     let fits = |there: &[usize], i: usize| there.iter().all(|&j| j == i || shares[i][j]);
     // The whole members first, largest first, each at the lowest offset on
@@ -978,7 +1057,7 @@ fn tile_layout(
     // Every other page, in the order of their names, on the first tile
     // whose members all share a page with every member over it (a whole
     // one's past its own pages, mostly), else on a new tile.
-    let mut rest: Vec<[usize; 2]> = over.keys().filter(|p| !index.contains_key(*p)).copied().collect();
+    let mut rest: Vec<P> = over.keys().filter(|p| !index.contains_key(*p)).copied().collect();
     rest.sort_unstable();
     let whole_tiles = on.len();
     for page in rest {
@@ -1014,6 +1093,44 @@ fn tile_layout(
         }
     }
     (offsets, maps, on.len() as u64)
+}
+
+fn tiled_pages_match<P: Copy + Eq + std::hash::Hash>(
+    sizes: &[(u64, u64)],
+    whole: &[bool],
+    pages_of: &[Vec<P>],
+    shares: &[Vec<bool>],
+    offsets: &[u64],
+    maps: &[Option<Vec<u32>>],
+) -> bool {
+    let mut tiles: HashMap<u64, (Option<P>, Vec<usize>)> = HashMap::new();
+    let mut pages: HashMap<P, u64> = HashMap::new();
+    for i in 0..sizes.len() {
+        let count = sizes[i].0.div_ceil(PAGE as u64) as usize;
+        for k in 0..count {
+            let tile = if whole[i] {
+                offsets[i] / PAGE as u64 + k as u64
+            } else {
+                let Some(tile) = maps[i].as_ref().and_then(|map| map.get(k)) else { return false };
+                u64::from(*tile)
+            };
+            let page = pages_of[i].get(k).copied();
+            if let Some((other_page, owners)) = tiles.get_mut(&tile) {
+                if page.is_none() || *other_page != page || owners.iter().any(|&j| i == j || !shares[i][j]) {
+                    return false;
+                }
+                owners.push(i);
+            } else {
+                tiles.insert(tile, (page, vec![i]));
+            }
+            if let Some(page) = page
+                && pages.insert(page, tile).is_some_and(|previous| previous != tile)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Default upper bound for each placed alias-pool heap (512 MiB). Prevents
@@ -1273,6 +1390,50 @@ fn alias_tiled() -> bool {
         }
         on
     })
+}
+
+// Ported from `xSavunBeyHD/redline` commits 73fa0a39, 925d2631, and 1a3624bf (GPL-3.0-or-later).
+fn parse_alias_tiled_amd(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn alias_tiled_amd_for(asked: Option<bool>) -> bool {
+    asked.unwrap_or(true)
+}
+
+fn alias_tiled_allowed(
+    tiled_env: bool,
+    amd_enabled: bool,
+    one_heap: bool,
+    tier: i32,
+    is_amd: bool,
+    on_wine: bool,
+) -> bool {
+    tiled_env && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && (!is_amd || amd_enabled) && !on_wine
+}
+
+/// Whether 64 KiB reserved/tiled alias-pool layout is allowed on native Windows
+/// AMD GPUs (`LARP_ALIAS_TILED_AMD`: default ON on RDNA 2/3/4 with disjoint
+/// buffer/texture tile namespaces; `0` forces placed; `1` forces on).
+fn alias_tiled_amd() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let asked = *ENV.get_or_init(|| {
+        parse_alias_tiled_amd(std::env::var("LARP_ALIAS_TILED_AMD").ok().as_deref())
+    });
+    let on = alias_tiled_amd_for(asked);
+    LOGGED.get_or_init(|| {
+        tracing::info!(
+            on,
+            auto = asked.is_none(),
+            "alias pool: AMD tiled layout setting (LARP_ALIAS_TILED_AMD)"
+        );
+    });
+    on
 }
 
 /// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`
@@ -1564,6 +1725,65 @@ mod tiled_layout_tests {
     }
 
     #[test]
+    fn tiled_distinct_guest_pages_do_not_alias_whole_resource_tiles() {
+        const T: u64 = PAGE as u64;
+        let sizes = [(2 * T, T), (2 * T, T)];
+        let whole = [true, false];
+        let pages = vec![vec![[1, 1], [1, 2]], vec![[1, 1], [1, 3]]];
+        let shares = vec![vec![false, true], vec![true, false]];
+        let (offsets, maps, _) = tile_layout(&sizes, &whole, &pages, &shares);
+        assert!(!tiled_pages_match(&sizes, &whole, &pages, &shares, &offsets, &maps));
+
+        let matching = vec![vec![[1, 1], [1, 2]], vec![[1, 1], [1, 2]]];
+        let (offsets, maps, _) = tile_layout(&sizes, &whole, &matching, &shares);
+        assert!(tiled_pages_match(&sizes, &whole, &matching, &shares, &offsets, &maps));
+    }
+
+    #[test]
+    fn tiled_overflow_does_not_alias_a_different_guest_page() {
+        const T: u64 = PAGE as u64;
+        let sizes = [(2 * T, T), (2 * T, T)];
+        let whole = [true, false];
+        let pages = vec![vec![[1, 1], [1, 2]], vec![[1, 1]]];
+        let shares = vec![vec![false, true], vec![true, false]];
+        let (offsets, maps, _) = tile_layout(&sizes, &whole, &pages, &shares);
+        assert!(!tiled_pages_match(&sizes, &whole, &pages, &shares, &offsets, &maps));
+    }
+
+    #[test]
+    fn tiled_rejects_disjoint_byte_ranges_in_the_same_guest_page() {
+        let a = [([1, 1], 0, 4096)];
+        let disjoint = [([1, 1], 4096, 8192)];
+        let partial = [([1, 1], 2048, 6144)];
+        let same = [([1, 1], 0, 4096)];
+        let pages = vec![vec![(false, [1, 1])], vec![(false, [1, 1])]];
+        assert!(!tiled_guest_spans_match(&[&a, &disjoint], &pages));
+        assert!(!tiled_guest_spans_match(&[&a, &partial], &pages));
+        assert!(tiled_guest_spans_match(&[&a, &same], &pages));
+        let separate_namespaces = vec![vec![(false, [1, 1])], vec![(true, [1, 1])]];
+        assert!(tiled_guest_spans_match(&[&a, &disjoint], &separate_namespaces));
+    }
+
+    #[test]
+    fn tiled_rejects_deduplicated_guest_pages() {
+        let pages = [(0, [1, 1]), (PAGE, [1, 1]), (2 * PAGE, [1, 2])];
+        assert!(!tiled_guest_mapping_contiguous(0, &pages));
+        let unique = [(0, [1, 1]), (PAGE, [1, 2]), (2 * PAGE, [1, 3])];
+        assert!(tiled_guest_mapping_contiguous(0, &unique));
+    }
+
+    #[test]
+    fn tiled_rejects_gaps_before_or_between_mapped_guest_pages() {
+        let leading = [(PAGE, [1, 1]), (2 * PAGE, [1, 2])];
+        let middle = [(0, [1, 1]), (2 * PAGE, [1, 2])];
+        let trailing = [(0, [1, 1]), (PAGE, [1, 2])];
+        assert!(!tiled_guest_mapping_contiguous(0, &leading));
+        assert!(!tiled_guest_mapping_contiguous(0, &middle));
+        assert!(tiled_guest_mapping_contiguous(0, &trailing));
+        assert!(tiled_guest_mapping_contiguous(4096, &trailing));
+    }
+
+    #[test]
     fn random_pools_never_put_members_that_share_nothing_on_one_tile() {
         const T: u64 = PAGE as u64;
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -1642,6 +1862,110 @@ mod tiled_layout_tests {
         assert_eq!(reserved_desc(&texture).Alignment, 0);
         let buffer = buffer_desc(1 << 16);
         assert_eq!(reserved_desc(&buffer).Layout, buffer.Layout);
+    }
+
+    #[test]
+    fn tiled_buffers_never_share_tiles_with_textures_even_on_same_console_page() {
+        const T: u64 = PAGE as u64;
+        let p = |n: usize| [0, n];
+        // Members: 0=buf0 (2 pages, 3 tiles w/ overflow), 1=buf1 (2 pages),
+        // 2=tex0 (2 pages, 3 tiles w/ overflow), 3=tex1 (whole, 2T-aligned, 2 pages).
+        let is_buf = [true, true, false, false];
+        let raw_pages = [vec![p(1), p(2)], vec![p(2), p(3)], vec![p(1), p(2)], vec![p(1), p(2)]];
+        let mut pages_of: Vec<Vec<(bool, [usize; 2])>> = is_buf
+            .iter()
+            .zip(raw_pages.iter())
+            .map(|(&b, ps)| ps.iter().map(|&pg| pool_page_key(true, b, pg)).collect())
+            .collect();
+        let mut by_page: HashMap<(bool, [usize; 2]), Vec<usize>> = HashMap::new();
+        for (i, its) in pages_of.iter().enumerate() {
+            for &key in its {
+                by_page.entry(key).or_default().push(i);
+            }
+        }
+        let policy = AliasPolicy::new(Some(""), None, None);
+        let shares = policy.sharing(&[0, 0, 28, 53], &mut pages_of, &by_page, true);
+        assert!(shares[0][1] && shares[1][0], "buffers still share with buffers");
+        assert!(shares[2][3] && shares[3][2], "textures still share with textures");
+        for b in [0usize, 1] {
+            for tx in [2usize, 3] {
+                assert!(!shares[b][tx] && !shares[tx][b], "buffer {b} must not share with texture {tx}");
+            }
+        }
+        let sizes = [(3 * T, T), (2 * T, T), (3 * T, T), (2 * T, 2 * T)];
+        let whole = [false, false, false, true];
+        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+        assert_eq!(top, 6);
+        let tiles = |i: usize| -> Vec<u32> {
+            maps[i].clone().unwrap_or_else(|| {
+                let from = (offsets[i] / T) as u32;
+                (from..from + (sizes[i].0 / T) as u32).collect()
+            })
+        };
+        assert!(tiles(0).iter().any(|t| tiles(1).contains(t)), "buffers must reuse shared tiles");
+        assert!(tiles(2).iter().any(|t| tiles(3).contains(t)), "textures must reuse shared tiles");
+        for b in [0usize, 1] {
+            let bt = tiles(b);
+            for tx in [2usize, 3] {
+                let tt = tiles(tx);
+                assert!(bt.iter().all(|t| !tt.contains(t)), "buffer {b} tiles {bt:?} collided with texture {tx} tiles {tt:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_buffer_texture_namespace_isolates_slow_path_policy_detachment() {
+        let p = |n: usize| [0, n];
+        // 0=buf0, 1=buf1 share [p(1), p(2)]; 2=tex0 (fmt 28) and 3=tex1 (fmt 28) share [p(1), p(3)];
+        // 4=tex2 (fmt 10) partially overlaps tex0/tex1 on p(3).
+        let is_buf = [true, true, false, false, false];
+        let raw_pages = [
+            vec![p(1), p(2)],
+            vec![p(1), p(2)],
+            vec![p(1), p(3)],
+            vec![p(1), p(3)],
+            vec![p(3), p(4)],
+        ];
+        let mut pages_of: Vec<Vec<(bool, [usize; 2])>> = is_buf
+            .iter()
+            .zip(raw_pages.iter())
+            .map(|(&b, ps)| ps.iter().map(|&pg| pool_page_key(true, b, pg)).collect())
+            .collect();
+        let mut by_page: HashMap<(bool, [usize; 2]), Vec<usize>> = HashMap::new();
+        for (i, its) in pages_of.iter().enumerate() {
+            for &key in its {
+                by_page.entry(key).or_default().push(i);
+            }
+        }
+        let policy = AliasPolicy::new(Some(""), Some("28"), Some("0.5"));
+        let shares = policy.sharing(&[0, 0, 28, 28, 10], &mut pages_of, &by_page, true);
+        assert!(shares[0][1] && shares[1][0], "buffers still share with buffers");
+        assert!(
+            !pages_of[0].is_empty() && !pages_of[1].is_empty(),
+            "partial console-page overlap with a texture must not detach buffers"
+        );
+        assert!(shares[2][3] && shares[3][2], "same-format textures still share");
+        assert!(
+            !shares[2][4] && !shares[4][2],
+            "whole=[28] must reject partial same-kind texture overlap"
+        );
+        assert!(
+            pages_of[2].is_empty() || pages_of[4].is_empty(),
+            "rejected same-kind partial overlap must still detach a member in tiled mode"
+        );
+        for b in [0usize, 1] {
+            for tx in [2usize, 3, 4] {
+                assert!(!shares[b][tx] && !shares[tx][b], "buffer {b} must not share with texture {tx}");
+            }
+        }
+    }
+
+    #[test]
+    fn placed_mode_keeps_buffer_texture_page_namespace_unified() {
+        let p = [7, 42];
+        assert_eq!(pool_page_key(false, true, p), pool_page_key(false, false, p));
+        assert_eq!(pool_page_key(false, true, p), (false, p));
+        assert_ne!(pool_page_key(true, true, p), pool_page_key(true, false, p));
     }
 }
 
@@ -1839,5 +2163,41 @@ mod split_heap_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn alias_tiled_amd_defaults_on_for_amd_windows_with_env_override() {
+        let t1 = windows::Win32::Graphics::Direct3D12::D3D12_TILED_RESOURCES_TIER_1.0;
+        let t2 = windows::Win32::Graphics::Direct3D12::D3D12_TILED_RESOURCES_TIER_2.0;
+        let t4 = windows::Win32::Graphics::Direct3D12::D3D12_TILED_RESOURCES_TIER_4.0;
+
+        for unset in [None, Some(""), Some("auto")] {
+            assert_eq!(parse_alias_tiled_amd(unset), None, "{unset:?}");
+        }
+        for on in [Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
+            assert_eq!(parse_alias_tiled_amd(on), Some(true), "{on:?}");
+        }
+        for off in [Some("0"), Some("off"), Some("False"), Some("no")] {
+            assert_eq!(parse_alias_tiled_amd(off), Some(false), "{off:?}");
+        }
+
+        // Default: ON for all native Windows AMD GPUs (RDNA 2/3/4); =0 forces placed.
+        assert!(alias_tiled_amd_for(None));
+        assert!(!alias_tiled_amd_for(Some(false)));
+        assert!(alias_tiled_amd_for(Some(true)));
+
+        // Native Windows AMD defaults to tiled when Tier 2+ and one_heap; =0 reverts.
+        assert!(alias_tiled_allowed(true, alias_tiled_amd_for(None), true, t2, true, false));
+        assert!(alias_tiled_allowed(true, alias_tiled_amd_for(None), true, t4, true, false));
+        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(Some(false)), true, t4, true, false));
+        assert!(alias_tiled_allowed(true, alias_tiled_amd_for(Some(true)), true, t4, true, false));
+        // Existing guards still apply.
+        assert!(!alias_tiled_allowed(false, alias_tiled_amd_for(None), true, t4, true, false));
+        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(None), false, t4, true, false));
+        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(None), true, t1, true, false));
+        assert!(!alias_tiled_allowed(true, alias_tiled_amd_for(None), true, t4, true, true));
+        // Non-AMD unchanged.
+        assert!(alias_tiled_allowed(true, false, true, t2, false, false));
+        assert!(!alias_tiled_allowed(true, false, true, t2, false, true));
     }
 }

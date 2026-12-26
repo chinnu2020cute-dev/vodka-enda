@@ -202,6 +202,15 @@ const VRAM_RUNTIME_ONLY: &[&str] = &[
     "LARP_GEOMETRY_FULLEST_FIRST",
     "LARP_ALIAS_HEAP_MAX_MB",
     "LARP_LARGE_TILE_HEAPS",
+    "LARP_ALIAS_TILED_AMD",
+    "LARP_ALIAS_OVERLAP_LIMIT",
+    "LARP_ALIAS_OWN",
+    "LARP_ALIAS_WHOLE",
+    "LARP_ALIAS_SHARE_MIN",
+    "LARP_RESIDENCY_ALIAS_POOL",
+    "LARP_ALIAS_SHARE",
+    "LARP_ALIAS_POOL_DUMP",
+    "LARP_ALIAS_DIRECT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -596,6 +605,7 @@ fn translation_settings() -> [u8; 32] {
         crate::shader_cache::postfx_asked(),
         larp_shader::emit::join_edges(),
         larp_shader::emit::rr_raw_on(),
+        larp_shader::emit::wide_shadow_tiles_on(),
     )
 }
 
@@ -604,6 +614,7 @@ fn translation_settings_for(
     postfx: larp_shader::emit::Strips,
     join_edges: bool,
     rr_raw: bool,
+    wide_shadow_tiles: bool,
 ) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
@@ -621,6 +632,7 @@ fn translation_settings_for(
         u8::from(postfx.heat_haze),
         u8::from(join_edges),
         u8::from(rr_raw),
+        u8::from(wide_shadow_tiles),
     ]);
     crate::shader_cache::hash_amd_settings(&mut hash);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
@@ -748,17 +760,19 @@ mod tests {
 
     #[test]
     fn a_host_float_mode_changes_the_translation_identity() {
-        let settings = |bits| translation_settings_for(bits, Default::default(), true, false);
+        let settings = |bits| translation_settings_for(bits, Default::default(), true, false, false);
         assert_ne!(settings(0), settings(1));
         assert_ne!(settings(1), settings(0b111));
         assert_eq!(settings(0b101), settings(0b101));
         // Raw reflections change what five programs are translated to.
-        assert_ne!(settings(0), translation_settings_for(0, Default::default(), true, true));
+        assert_ne!(settings(0), translation_settings_for(0, Default::default(), true, true, false));
+        // Wide shadow tiles change what the 34 tiled shadow programs (2 writers + 32 readers) are translated to.
+        assert_ne!(settings(0), translation_settings_for(0, Default::default(), true, false, true));
     }
 
     fn identity_for_settings(postfx: larp_shader::emit::Strips, join_edges: bool) -> [u8; 32] {
         let mut p = parts();
-        p.translation = translation_settings_for(0, postfx, join_edges, false);
+        p.translation = translation_settings_for(0, postfx, join_edges, false, false);
         p.identity()
     }
 
@@ -848,6 +862,7 @@ mod tests {
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
             "LARP_FG_PACING", "LARP_WINDOW_STATS", "LARP_WINDOW_STATS_METRICS", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_TEARING", "larp_log", "PATH", "LARPX",
+            "LARP_ALIAS_TILED_AMD", "LARP_ALIAS_OVERLAP_LIMIT", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN", "LARP_RESIDENCY_ALIAS_POOL", "LARP_ALIAS_SHARE", "LARP_ALIAS_POOL_DUMP", "LARP_ALIAS_DIRECT",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
