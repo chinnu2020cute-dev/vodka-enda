@@ -15,8 +15,13 @@ function eligible(snapshot: typeof state, packages: Package[]) {
   const { config, boot } = snapshot
   if (snapshot.coreMismatch || !config.launch.autoRuntimes || !config.paths.larpExe) return []
   if (config.linux && (!boot.platform.runtimeDir || boot.platform.core !== config.paths.larpExe)) return []
+  const normalize = (path: string) => (config.linux ? path : path.replace(/\\/g, '/').toLowerCase()).replace(/\/+$/, '')
+  const exe = normalize(config.paths.larpExe)
+  const parent = exe.lastIndexOf('/')
+  const defaultShaders = parent >= 0 ? `${exe.slice(0, parent)}/shader-replace` : ''
+  const customShaders = !!config.paths.shaderReplace && normalize(config.paths.shaderReplace) !== defaultShaders
   // The runner uses the custom FSR or shader-replace directory instead of the bundled copy.
-  return packages.filter(pkg => !(pkg.id === 'fsr' && config.linux?.fsr) && !(pkg.id === 'shaders' && config.paths.shaderReplace))
+  return packages.filter(pkg => !(pkg.id === 'fsr' && config.linux?.fsr) && !(pkg.id === 'shaders' && customShaders))
 }
 
 // Only fill in missing packages. An installed but unverified package may hold a

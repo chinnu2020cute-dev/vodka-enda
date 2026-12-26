@@ -466,10 +466,21 @@ test('manual install all shares one manual deadline across IPC calls', async () 
 test('custom shader packs are not automatically installed over', () => {
   const s = fixture()
   s.packages.push({ id: 'shaders', title: 'shaders', status: 'Missing' })
+  s.config.paths.larpExe = 'C:\\VODKA\\vodka.exe'
   s.config.paths.shaderReplace = ''
+  assert.ok(s.ids('play').includes('shaders'))
+  assert.ok(s.ids('startup').includes('shaders'))
+  s.config.paths.shaderReplace = 'c:/vodka/shader-replace/'
   assert.ok(s.ids('play').includes('shaders'))
   assert.ok(s.ids('startup').includes('shaders'))
   s.config.paths.shaderReplace = 'C:\\VODKA\\081'
   assert.ok(!s.ids('play').includes('shaders'))
   assert.ok(!s.ids('startup').includes('shaders'))
+  s.config.linux = { pins: {} }
+  s.config.paths.larpExe = '/opt/vodka/vodka.exe'
+  s.boot.platform.core = s.config.paths.larpExe
+  s.config.paths.shaderReplace = '/opt/vodka/Shader-Replace'
+  assert.ok(!s.ids('play').includes('shaders'))
+  s.config.paths.shaderReplace = '/opt/vodka/shader-replace/'
+  assert.ok(s.ids('play').includes('shaders'))
 })
