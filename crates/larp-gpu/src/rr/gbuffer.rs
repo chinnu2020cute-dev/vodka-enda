@@ -25,10 +25,12 @@ struct Slot {
 pub(crate) struct Bound {
     pub frame: u64,
     pub slots: Vec<usize>,
+    pub depth: usize,
     pub size: [u32; 2],
 }
 
 const MAX_CACHED_SIZES: usize = 8;
+const FRESH_FRAMES: u64 = 4;
 
 #[derive(Default)]
 struct SizeCache {
@@ -56,12 +58,26 @@ impl SizeCache {
     fn latest(&self) -> Option<Bound> {
         self.entries.iter().max_by_key(|b| b.frame).cloned()
     }
+
+    /// Picks the largest fresh G-buffer entry (breaking area ties by newest frame)
+    /// so smaller auxiliary passes sharing the G-buffer signature never replace render size.
+    fn latest_largest(&self, now: u64) -> Option<Bound> {
+        self.entries
+            .iter()
+            .filter(|b| now.saturating_sub(b.frame) <= FRESH_FRAMES)
+            .max_by_key(|b| (u64::from(b.size[0]) * u64::from(b.size[1]), b.frame))
+            .cloned()
+    }
 }
 
 static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
 
 pub(crate) fn latest() -> Option<Bound> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest()
+}
+
+pub(crate) fn latest_largest(now: u64) -> Option<Bound> {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest_largest(now)
 }
 
 pub(crate) fn latest_for(render: [u32; 2]) -> Option<Bound> {
@@ -81,7 +97,7 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
 }
 
 pub(crate) fn active() -> bool {
-    super::ready() || probe_frames().is_some()
+    super::ready() || crate::rayregen::active() || probe_frames().is_some()
 }
 
 fn probe_frames() -> Option<u64> {
@@ -213,7 +229,7 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
 pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32) {
-    let map = if super::ready() && depth_resource != 0 {
+    let map = if (super::ready() || crate::rayregen::active()) && depth_resource != 0 {
         super::map().and_then(Result::ok).filter(|map| {
             slots.len() == map.pass.len() && slots.iter().zip(&map.pass).all(|(&(resource, format), &expected)| {
                 if resource == 0 { expected == 0 } else { expected != 0 && (format == 0 || format == expected) }
@@ -267,6 +283,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
         LATEST.lock().unwrap_or_else(|e| e.into_inner()).record(Bound {
             frame,
             slots: resolved.iter().map(|s| s.resource).collect(),
+            depth: depth_resource,
             size,
         });
     }
@@ -285,32 +302,44 @@ mod tests {
     #[test]
     fn auxiliary_pass_does_not_overwrite_main_render_size() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: vec![1, 2, 3], size: [2560, 1440] });
-        cache.record(Bound { frame: 100, slots: vec![9, 8, 7], size: [1024, 1024] });
+        cache.record(Bound { frame: 100, slots: vec![1, 2, 3], depth: 10, size: [2560, 1440] });
+        cache.record(Bound { frame: 100, slots: vec![9, 8, 7], depth: 11, size: [1024, 1024] });
         let main = cache.latest_for([2560, 1440]).expect("main render size must stay cached");
         assert_eq!(main.slots, vec![1, 2, 3]);
         assert_eq!(main.frame, 100);
+        assert_eq!(main.depth, 10);
     }
 
     #[test]
     fn latest_for_returns_none_when_only_other_size_exists() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: vec![9, 8, 7], size: [1024, 1024] });
+        cache.record(Bound { frame: 100, slots: vec![9, 8, 7], depth: 11, size: [1024, 1024] });
         assert!(cache.latest_for([2560, 1440]).is_none());
-        assert_eq!(cache.latest().map(|b| b.size), Some([1024, 1024]));
+        assert_eq!(cache.latest_largest(100).map(|b| b.size), Some([1024, 1024]));
+    }
+
+    #[test]
+    fn latest_largest_prefers_render_area_and_ignores_stale_entries() {
+        let mut cache = SizeCache::default();
+        cache.record(Bound { frame: 90, slots: vec![1], depth: 10, size: [3840, 2160] });
+        cache.record(Bound { frame: 100, slots: vec![2], depth: 11, size: [2560, 1440] });
+        cache.record(Bound { frame: 101, slots: vec![3], depth: 12, size: [1024, 1024] });
+        assert_eq!(cache.latest_largest(101).map(|b| b.size), Some([2560, 1440]));
+        assert!(cache.latest_largest(106).is_none());
     }
 
     #[test]
     fn same_size_new_frame_overwrites_old_frame_and_evicts_oldest_over_cap() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 10, slots: vec![1], size: [2560, 1440] });
-        cache.record(Bound { frame: 11, slots: vec![2], size: [2560, 1440] });
+        cache.record(Bound { frame: 10, slots: vec![1], depth: 10, size: [2560, 1440] });
+        cache.record(Bound { frame: 11, slots: vec![2], depth: 12, size: [2560, 1440] });
         let updated = cache.latest_for([2560, 1440]).unwrap();
         assert_eq!(updated.frame, 11);
         assert_eq!(updated.slots, vec![2]);
+        assert_eq!(updated.depth, 12);
 
         for i in 1..=MAX_CACHED_SIZES {
-            cache.record(Bound { frame: 20 + i as u64, slots: vec![i], size: [640 + i as u32, 480] });
+            cache.record(Bound { frame: 20 + i as u64, slots: vec![i], depth: i, size: [640 + i as u32, 480] });
         }
         assert!(cache.latest_for([2560, 1440]).is_none(), "oldest size must be evicted when cap is exceeded");
     }

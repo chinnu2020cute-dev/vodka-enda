@@ -271,7 +271,8 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_PROMPTS` |  | apps/larp/src/run.rs:159 | On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox): LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini` (`auto` selects PC keyboard key caps whenever `bindings.ini` is active). |
 | `LARP_QUAD_PREWARM` |  | crates/larp-gpu/src/pipeline/manifest.rs:80 |  |
 | `LARP_QUAD_VARIANT_WAIT` |  | crates/larp-gpu/src/pipeline/make.rs:820 | `LARP_QUAD_VARIANT_WAIT=1` restores synchronous waiting on non-lasting quad mask PSO variants (#1640). Off by default so draws fall back to the base PSO while background workers compile unseen variants. |
-| `LARP_RAYREGEN` |  | crates/larp-gpu/src/rayregen.rs:97 | Whether Ray Regeneration is asked for (`LARP_RAYREGEN=1`). |
+| `LARP_RAYREGEN` |  | crates/larp-gpu/src/rayregen.rs | Enables AMD FSR Ray Regeneration (RDNA 4+, `SIGNAL_INDIRECT_SPECULAR`) over raw opaque reflections when `amd_fidelityfx_denoiser_dx12.dll` is beside the FidelityFX loader in `LARP_FSR_PATH`. |
+| `LARP_RAYREGEN_SCALE` |  | crates/larp-gpu/src/rayregen.rs | Internal denoising resolution for FSR Ray Regeneration (`half` or `full`, default `half` with depth-aware bilateral downsample and joint-bilateral upsample). |
 | `LARP_RDNA_OPT` |  | crates/larp-gpu/src/shader_replace.rs:265 | Whether the 11 built-in RDNA-optimized replacement shaders are used on AMD cards (default on; `0`/`off`/`false`/`no` disables them). |
 | `LARP_RECORD` |  | crates/larp-gpu/src/passrec.rs:109 | programs (`LARP_RECORD`), everything an execution reads and writes, on |
 | `LARP_RECORD_BACKLOG_MB` |  | crates/larp-gpu/src/passrec.rs:150 |  |
@@ -302,6 +303,7 @@ its own settings, and a custom variable of the same name overrides that setting.
 | `LARP_RR_PREWARM_SR` |  | crates/larp-gpu/src/dlss.rs:1395 | README: `LARP_RR_PREWARM_SR=0` / Skip early creation of the fallback upscaler on high-memory GPUs. / A first frame rendered with RR can leave the SR slot empty until a cutscene. Create that fallback once alongside the first RR feature when the adapter has room. Never extend G-buffer lifetimes across scene cuts. |
 | `LARP_RR_PROBE` |  | crates/larp-gpu/src/rr/gbuffer.rs:90 | Whether a binding's pass key is wanted: by the first match's log line (until `logged`) or by an active probe. A matched G-buffer pass is bound each frame, and its key otherwise goes nowhere. |
 | `LARP_RR_PROBE_DIR` |  | crates/larp-gpu/src/rr/gbuffer.rs:100 |  |
+| `LARP_RR_RAW` |  | crates/larp-gpu/src/rr/raw.rs | Raw ray-traced reflections for Ray Reconstruction or FSR Ray Regeneration (`0` disables both; auto-enabled when `LARP_RAYREGEN=1` probes ready unless explicitly `0` or `raw_reflections = off`). |
 | `LARP_RR_TRANSLATION` |  | crates/larp-gpu/src/rr.rs:357 | Whether `LARP_RR_<name>` (or `DARNER_RR_<name>`) turns a part of the guides off: read once, as the environment is the launch's. |
 | `LARP_RT` | launcher setting | crates/larp-gpu/src/rt.rs:204 | `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS. |
 | `LARP_RT_DEFER_COALESCE` |  | crates/larp-gpu/src/rt.rs:4209 | Opt-in: defer BLAS-only RT builds and copies onto thin command lists and coalesce consecutive BLAS waves (default off; `1`/`on`/`true`/`yes` enables it). While on, a top level recorded on another list can miss a brand-new BLAS whose list is not translated yet. |

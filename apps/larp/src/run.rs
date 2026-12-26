@@ -290,6 +290,19 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
+    // FSR Ray Regeneration (RDNA 4+): probe even when upscaling is off.
+    if larp_hle::rayregen::asked() {
+        match larp_hle::rayregen::prepare() {
+            Ok(line) => {
+                println!("dlss           FSR Ray Regeneration: {line}");
+                crate::hooks::camera_source(&hash, image.base());
+                if !larp_hle::dlss::wanted() {
+                    println!("dlss           FSR Ray Regeneration: LARP_UPSCALER=off; jitter stays [0,0], inverted depth is assumed, and frame resets are not hooked");
+                }
+            }
+            Err(why) => println!("dlss           FSR Ray Regeneration not there: {why}"),
+        }
+    }
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
     // Before the title runs, so before its first shader: some are translated differently for it.
     raw_reflections(&hash, &image, rr_at_start);
@@ -431,14 +444,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
             }
         }
     }
-    // FSR Ray Regeneration: whether this device runs AMD's denoiser
-    // (RDNA 4 and later). Asked for only.
-    if larp_hle::rayregen::asked() {
-        match larp_hle::rayregen::prepare() {
-            Ok(line) => println!("dlss           FSR Ray Regeneration: {line}"),
-            Err(why) => println!("dlss           FSR Ray Regeneration not there: {why}"),
-        }
-    }
     // Neural rendering on FSR's or XeSS's output. Asked for only; it can also be
     // turned on later, in the menu.
     if larp_hle::nr::asked() {
@@ -505,28 +510,48 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     }
 }
 
-/// Raw reflections for Ray Reconstruction (`larp_gpu::rr::raw`), if asked for: on for the run
-/// once the title's code is changed for them, else off and why. The title starts either way.
+/// Raw reflections for Ray Reconstruction or FSR Ray Regeneration (`larp_gpu::rr::raw`),
+/// if asked for (or automatically when FSR Ray Regeneration is ready unless `LARP_RR_RAW=0`):
+/// on for the run once the title's code is changed for them, else off and why.
 fn raw_reflections(hash: &str, image: &larp_loader::LoadedImage, rr_at_start: bool) {
     use larp_hle::rr::raw;
-    if !raw::asked() {
+    let rayregen_ready = larp_hle::rayregen::ready();
+    if rayregen_ready && raw::explicitly_off() {
+        let why = "raw reflections are turned off (LARP_RR_RAW=0 or raw_reflections = off)";
+        println!("dlss           FSR Ray Regeneration: disabled because {why}");
+        larp_hle::rayregen::refuse(why.to_owned());
+        return;
+    }
+    if !raw::asked() && !rayregen_ready {
         return;
     }
     // The build first: on another one no upscaler is readied, and `unavailable` would blame
     // the card.
-    let changed = larp_hle::rr_raw::known_build(hash).and_then(|()| match raw::unavailable() {
-        Some(why) => Err(why.to_owned()),
-        None if !rr_at_start => Err("the game's upscaler could not be hooked".to_owned()),
-        // SAFETY: the mapped title image; no title thread runs yet.
-        None => unsafe { larp_hle::rr_raw::install(hash, image.base(), image.info().size_of_image as usize) },
+    let changed = larp_hle::rr_raw::known_build(hash).and_then(|()| {
+        if rayregen_ready {
+            // SAFETY: the mapped title image; no title thread runs yet.
+            unsafe { larp_hle::rr_raw::install(hash, image.base(), image.info().size_of_image as usize) }
+        } else {
+            match raw::unavailable() {
+                Some(why) => Err(why.to_owned()),
+                None if !rr_at_start => Err("the game's upscaler could not be hooked".to_owned()),
+                // SAFETY: the mapped title image; no title thread runs yet.
+                None => unsafe { larp_hle::rr_raw::install(hash, image.base(), image.info().size_of_image as usize) },
+            }
+        }
     });
     match changed {
         Ok(()) => {
             raw::arm();
-            println!("dlss           raw reflections for Ray Reconstruction: on (experimental)");
+            if rayregen_ready {
+                larp_hle::rayregen::arm();
+                println!("dlss           raw reflections for FSR Ray Regeneration: on (SIGNAL_INDIRECT_SPECULAR)");
+            } else {
+                println!("dlss           raw reflections for Ray Reconstruction: on (experimental)");
+            }
         }
         Err(why) => {
-            println!("dlss           raw reflections for Ray Reconstruction: not used: {why}");
+            println!("dlss           raw reflections: not used: {why}");
             raw::refuse(why);
         }
     }

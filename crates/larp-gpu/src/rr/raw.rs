@@ -94,27 +94,58 @@ pub fn ask(on: Option<bool>) {
     ASKED.store(on.map_or(0, |on| 1 + u8::from(on)), Relaxed);
 }
 
+fn env_asked() -> Option<bool> {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    *ENV.get_or_init(|| super::env_flag("LARP_RR_RAW"))
+}
+
 pub fn asked() -> bool {
     match ASKED.load(Relaxed) {
-        0 => {
-            static ENV: OnceLock<bool> = OnceLock::new();
-            *ENV.get_or_init(|| super::env_flag("LARP_RR_RAW").unwrap_or(false))
-        }
+        0 => env_asked().unwrap_or(false),
         asked => asked == 2,
     }
 }
 
-/// Why Ray Reconstruction would not take raw reflections if the title started now.
-pub fn unavailable() -> Option<&'static str> {
-    if !crate::dlss::rr_available() {
+fn explicitly_off_for(asked: u8, env: Option<bool>) -> bool {
+    match asked {
+        1 => true,
+        2 => false,
+        _ => env == Some(false),
+    }
+}
+
+/// Whether `LARP_RR_RAW` or settings explicitly turned raw reflections off.
+pub fn explicitly_off() -> bool {
+    explicitly_off_for(ASKED.load(Relaxed), env_asked())
+}
+
+fn unavailable_for(
+    dlss_rr: bool,
+    dlss_at_start: bool,
+    rr_asked: bool,
+    rayregen_ready: bool,
+) -> Option<&'static str> {
+    if rayregen_ready {
+        None
+    } else if !dlss_rr {
         Some("needs an NVIDIA RTX card with DLSS Ray Reconstruction")
-    } else if !crate::dlss::rr_at_start() {
+    } else if !dlss_at_start {
         Some("needs DLSS as the upscaler when the game starts")
-    } else if !super::asked() {
+    } else if !rr_asked {
         Some("needs Ray Reconstruction on when the game starts")
     } else {
         None
     }
+}
+
+/// Why Ray Reconstruction / Ray Regeneration would not take raw reflections if the title started now.
+pub fn unavailable() -> Option<&'static str> {
+    unavailable_for(
+        crate::dlss::rr_available(),
+        crate::dlss::rr_at_start(),
+        super::asked(),
+        crate::rayregen::ready(),
+    )
 }
 
 /// On for the run: the title's code is changed. Before its first shader is translated.
@@ -140,11 +171,14 @@ pub fn armed() -> bool {
 pub fn status() -> String {
     if armed() {
         let state = match RECORDED.load(Relaxed) {
+            _ if crate::rayregen::armed() => {
+                format!("On with FSR Ray Regeneration ({})", crate::rayregen::status().trim_end_matches('.'))
+            }
             _ if !super::ready() => "On, but Ray Reconstruction is not running: reflections are noisy".to_owned(),
             0 => "On (waiting for ray-traced reflections)".to_owned(),
             n => format!("Active ({n} passes; Reflections held at Ultra)"),
         };
-        return if asked() { format!("{state}.") } else { format!("{state}. Turns off when the game restarts.") };
+        return if asked() || crate::rayregen::armed() { format!("{state}.") } else { format!("{state}. Turns off when the game restarts.") };
     }
     match (asked(), REFUSED.get()) {
         (true, Some(why)) => format!("Off: {why}."),
@@ -383,7 +417,9 @@ fn outputs(
 }
 
 fn energy(list: &HostList, gate: Option<u64>, bound: &mut dyn Bound) -> Result<(), &'static str> {
-    let size = crate::dlss::last_render().ok_or("the upscaler has not run yet")?;
+    let size = crate::dlss::last_render()
+        .or_else(|| super::gbuffer::latest_largest(crate::queue::presented() + 1).map(|b| b.size))
+        .ok_or("the upscaler and G-buffer have not run yet")?;
     let samples = read(bound, SAMPLES, size, "its samples are not there")?;
     let material = read(bound, MATERIAL, size, "its material is not there")?;
     let exposure = read(bound, EXPOSURE, [1, 1], "its exposure is not there")?;
@@ -413,11 +449,18 @@ fn energy(list: &HostList, gate: Option<u64>, bound: &mut dyn Bound) -> Result<(
     list.keep(&rays);
     // (A gate that is not used is not read, but a root view has to be of something.)
     let buffers = [scales, frame, gate.unwrap_or(frame)];
-    record(list, Kind::Energy, &constants, &buffers, &reads, [&first.texture, &second.texture], size, None)
+    record(list, Kind::Energy, &constants, &buffers, &reads, [&first.texture, &second.texture], size, None)?;
+    if crate::rayregen::active() {
+        let second_tex = (!Arc::ptr_eq(&first, &second)).then_some(&second.texture);
+        let _ = crate::rayregen::denoise_opaque_specular(list, size, gate, &rays, frame, &first.texture, second_tex);
+    }
+    Ok(())
 }
 
 fn layer(list: &HostList, role: Role, gate: Option<u64>, bound: &mut dyn Bound) -> Result<(), &'static str> {
-    let size = crate::dlss::last_render().ok_or("the upscaler has not run yet")?;
+    let size = crate::dlss::last_render()
+        .or_else(|| super::gbuffer::latest_largest(crate::queue::presented() + 1).map(|b| b.size))
+        .ok_or("the upscaler and G-buffer have not run yet")?;
     let samples = read(bound, LAYER_SAMPLES, size, "its samples are not there")?;
     let owners = read(bound, LAYER_OWNERS, size, "its ray words are not there")?;
     if !matches!(samples.format, DXGI_FORMAT_R11G11B10_FLOAT | DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT) {
@@ -472,6 +515,14 @@ impl Kind {
         match self {
             Kind::Energy => 16,
             Kind::Rays | Kind::Layers => 8,
+        }
+    }
+
+    fn zone(self) -> &'static str {
+        match self {
+            Kind::Rays => "layer: rr raw rays copy",
+            Kind::Energy => "layer: rr raw energy",
+            Kind::Layers => "layer: rr raw layers",
         }
     }
 }
@@ -603,6 +654,7 @@ fn record(
     let table = make_views(&host.device, &heap, slot_offset(slot, 1), reads, writes);
     list.keep(&heap);
     list.note_gpu_work();
+    crate::cardzones::own(list, kind.zone());
     // The title's dispatch wrote what ours reads or writes, and may have read a count.
     barriers::sync_wait(list);
     let (there, back) = ours.map(|[there, back]| (there, back)).unzip();

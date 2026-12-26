@@ -307,6 +307,7 @@ pub(crate) fn last_render() -> Option<[u32; 2]> {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::rayregen::note_reset();
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
@@ -1059,6 +1060,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    crate::rayregen::note_depth_inverted(ctx.flags & FFX_DEPTH_INVERTED != 0);
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
     code
@@ -1109,7 +1111,15 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
         if let Some(fsr) = &ctx.fsr
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
-            let i = match header_type(desc) {
+            let kind = header_type(desc);
+            if kind == QUERY_JITTER_OFFSET && code == FFX_OK {
+                let (x, y): (*const f32, *const f32) = (read(desc.cast_const(), 0x18), read(desc.cast_const(), 0x20));
+                if !x.is_null() && !y.is_null() {
+                    // SAFETY: `fsr::query` returned `FFX_OK` and populated both non-null out pointers.
+                    crate::rayregen::note_jitter(unsafe { [x.read_unaligned(), y.read_unaligned()] });
+                }
+            }
+            let i = match kind {
                 QUERY_PHASE_COUNT => 0,
                 QUERY_JITTER_OFFSET => 1,
                 _ => 2,
@@ -1143,11 +1153,13 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
                 return FFX_PARAMETER;
             }
             let i = index.rem_euclid(count) + 1;
+            let (jx, jy) = (halton(i, 2) - 0.5, halton(i, 3) - 0.5);
             // SAFETY: the title's out pointers.
             unsafe {
-                x.write(halton(i, 2) - 0.5);
-                y.write(halton(i, 3) - 0.5);
+                x.write(jx);
+                y.write(jy);
             }
+            crate::rayregen::note_jitter([jx, jy]);
             FFX_OK
         }
         QUERY_GPU_MEMORY => {

@@ -399,4 +399,16 @@ fn off_until_asked_and_the_reason_is_told() {
     assert!(!armed());
     // No NGX in a test: the card cannot.
     assert_eq!(unavailable(), Some("needs an NVIDIA RTX card with DLSS Ray Reconstruction"));
+    assert_eq!(unavailable_for(false, false, false, true), None);
+}
+
+#[test]
+fn explicitly_off_respects_settings_override_over_env() {
+    assert!(explicitly_off_for(0, Some(false)));
+    assert!(!explicitly_off_for(0, Some(true)));
+    assert!(!explicitly_off_for(0, None));
+    assert!(explicitly_off_for(1, Some(true)));
+    assert!(explicitly_off_for(1, None));
+    assert!(!explicitly_off_for(2, Some(false)));
+    assert!(!explicitly_off_for(2, None));
 }

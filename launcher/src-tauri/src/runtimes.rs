@@ -309,6 +309,11 @@ const PACKAGES: &[Package] = &[
                 "",
                 "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
             ),
+            Member::new(
+                "amd_fidelityfx_denoiser_dx12.dll",
+                "",
+                "4ca5182d5c8a855441e0c82673716e4776f9afcfadfdb4225d2fc6113b0f853c",
+            ),
         ],
     },
     Package {

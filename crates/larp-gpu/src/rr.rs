@@ -6,7 +6,7 @@
 //! roughness (`RGBA16F`, decoded from 24-bit octahedral normals and `1 - gloss`). Falls back to
 //! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
 
-mod convert;
+pub(crate) mod convert;
 pub mod raw;
 pub(crate) mod gbuffer;
 
@@ -257,7 +257,7 @@ impl Map {
             || self.pass.get(self.albedo).is_some_and(|&f| srgb(f))
     }
 
-    fn plain_normals_refused(&self, format: u32) -> Option<String> {
+    pub(crate) fn plain_normals_refused(&self, format: u32) -> Option<String> {
         (self.normals_kind == Normals::Plain && !matches!(format, 2 | 6 | 10))
             .then(|| format!("format {format} is not RGB16F, RGBA16F or RGBA32F"))
     }
@@ -367,6 +367,14 @@ pub(crate) fn note_hit_distance(resource: usize) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
 }
 
+pub(crate) fn latest_hit_distance(now: u64) -> Option<usize> {
+    if hit_off() {
+        return None;
+    }
+    let (res, frame) = (*HIT.lock().unwrap_or_else(|e| e.into_inner()))?;
+    (now.saturating_sub(frame) <= FRESH_FRAMES).then_some(res)
+}
+
 /// Whether `LARP_RR_<name>` (or `DARNER_RR_<name>`) turns a part of the
 /// guides off: read once, as the environment is the launch's.
 fn turned_off(cell: &OnceLock<bool>, larp: &str, darner: Option<&str>) -> bool {
@@ -432,7 +440,9 @@ pub(crate) fn creation_failed() {
 
 pub(crate) fn release_guides() {
     convert::release_targets();
-    raw::release();
+    if !crate::rayregen::armed() {
+        raw::release();
+    }
 }
 
 pub(crate) fn eval_failed(code: u32) {

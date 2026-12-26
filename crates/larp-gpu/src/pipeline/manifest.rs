@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 118] = [
+const RUNTIME_ONLY: [&str; 119] = [
     // Which mips are streamed, the title's own order of work, which generator there is and the
     // pages of the title's memory.
     "LARP_MIP_REPAIR",
@@ -179,6 +179,7 @@ const RUNTIME_ONLY: [&str; 118] = [
     "LARP_RT_PARALLEL_SIZING",
     "LARP_RT_SPAN_CACHE",
     "LARP_RT_DEFER_COALESCE",
+    "LARP_RAYREGEN_SCALE",
 ];
 /// Startup allocation and retention policies never change shader input.
 const UPLOAD_RUNTIME_ONLY: &[&str] = &[
@@ -875,6 +876,7 @@ mod tests {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
             assert!(!larp_shader::SWITCHES.contains(knob), "{knob} is a description input");
         }
+        assert!(!affects_blobs(OsStr::new("LARP_RAYREGEN_SCALE")), "LARP_RAYREGEN_SCALE should be runtime-only");
     }
 
     fn name(n: u8) -> [u8; 16] {
