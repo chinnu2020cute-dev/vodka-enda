@@ -241,6 +241,10 @@ pub(crate) fn dispatched(list: &HostList, role: Role, gate: Option<u64>, bound: 
             true
         }
         Err(why) => {
+            // A failed raw resolve never reaches the denoiser's own skip path.
+            if matches!(role, Role::Resolve) && crate::rayregen::active() {
+                crate::rayregen::note_reset();
+            }
             left(role, why);
             false
         }

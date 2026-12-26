@@ -540,6 +540,18 @@ impl CameraView {
     }
 }
 
+/// Consume an explicit reset even when a resize already removed the old view.
+/// Motion vectors, camera delta and the SDK reset flag must agree on history.
+fn previous_for_dispatch(
+    previous: Option<CameraView>,
+    current: &CameraView,
+) -> Option<CameraView> {
+    if RESET_PENDING.swap(false, Relaxed) {
+        return None;
+    }
+    previous.filter(|prev| !camera_cut(current, prev))
+}
+
 fn camera_cut(curr: &CameraView, prev: &CameraView) -> bool {
     let angle = (curr.fov.min(prev.fov) * 0.35).clamp(0.15, 0.45);
     let min_dot = angle.cos();
@@ -789,7 +801,6 @@ struct State {
     targets: Option<Arc<Targets>>,
     prev_view: Option<CameraView>,
     frame_index: u32,
-    gap: bool,
     failed_in_a_row: u64,
 }
 
@@ -798,7 +809,6 @@ static STATE: Mutex<State> = Mutex::new(State {
     targets: None,
     prev_view: None,
     frame_index: 0,
-    gap: true,
     failed_in_a_row: 0,
 });
 
@@ -807,7 +817,6 @@ pub(crate) fn release() {
     let (runtime, targets) = {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
         s.prev_view = None;
-        s.gap = true;
         s.failed_in_a_row = 0;
         (s.runtime.take(), s.targets.take())
     };
@@ -817,7 +826,10 @@ pub(crate) fn release() {
     drop(ring);
 }
 
-fn skip_once(why: &str) {
+/// A missed opaque resolve breaks temporal continuity even if the camera
+/// has barely moved. Leave the request pending until a dispatch can run.
+fn skip_gap(why: &str) {
+    note_reset();
     SKIPPED.fetch_add(1, Relaxed);
     static LAST: Mutex<String> = Mutex::new(String::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -827,16 +839,11 @@ fn skip_once(why: &str) {
     }
 }
 
-fn skip_gap(why: &str) {
-    STATE.lock().unwrap_or_else(|e| e.into_inner()).gap = true;
-    skip_once(why);
-}
-
 fn record_failure(why: &str) {
     FAILED.fetch_add(1, Relaxed);
     let (streak, give_up) = {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        s.gap = true;
+        s.prev_view = None;
         s.failed_in_a_row += 1;
         let streak = s.failed_in_a_row;
         let give_up = streak >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed);
@@ -1009,40 +1016,44 @@ pub(crate) fn denoise_opaque_specular(
     first: &ID3D12Resource,
     second: Option<&ID3D12Resource>,
 ) -> bool {
-    if !active() || ffx::device_removed() || list.compute || size[0] == 0 || size[1] == 0 {
+    if !active() {
+        return false;
+    }
+    if ffx::device_removed() || list.compute || size[0] == 0 || size[1] == 0 {
+        skip_gap("no usable graphics dispatch");
         return false;
     }
     let (Some(host), Some(api)) = (crate::host::host(), ffx::api()) else {
-        skip_once("host device or FidelityFX runtime unavailable");
+        skip_gap("host device or FidelityFX runtime unavailable");
         return false;
     };
     let map = match crate::rr::map() {
         Some(Ok(map)) => map,
         Some(Err(why)) => {
-            skip_once(&format!("invalid LARP_RR_GBUFFER: {why}"));
+            skip_gap(&format!("invalid LARP_RR_GBUFFER: {why}"));
             return false;
         }
         None => {
-            skip_once("LARP_RR_GBUFFER=none");
+            skip_gap("LARP_RR_GBUFFER=none");
             return false;
         }
     };
     let now = crate::queue::presented() + 1;
     let Some(bound) = crate::rr::gbuffer::latest_for(size) else {
-        skip_once("G-buffer pass not seen at render size");
+        skip_gap("G-buffer pass not seen at render size");
         return false;
     };
     if now.saturating_sub(bound.frame) > FRESH_FRAMES {
-        skip_once("G-buffer pass stale");
+        skip_gap("G-buffer pass stale");
         return false;
     }
     if bound.depth == 0 {
-        skip_once("G-buffer depth target missing");
+        skip_gap("G-buffer depth target missing");
         return false;
     }
     let inverted = depth_inverted();
     let Some(curr_view) = crate::dlssfg::camera().and_then(|c| CameraView::from_camera(&c, inverted)) else {
-        skip_once("camera viewport unavailable");
+        skip_gap("camera viewport unavailable");
         return false;
     };
 
@@ -1050,7 +1061,7 @@ pub(crate) fn denoise_opaque_specular(
     let gate_gpu = match gate.or_else(crate::shadow::zeros) {
         Some(addr) => addr,
         None => {
-            skip_once("no zero buffer for repack gate");
+            skip_gap("no zero buffer for repack gate");
             return false;
         }
     };
@@ -1068,7 +1079,7 @@ pub(crate) fn denoise_opaque_specular(
     ) {
         (Ok(n), Ok(r), Ok(s)) => (n, r, s),
         (Err(why), _, _) | (_, Err(why), _) | (_, _, Err(why)) => {
-            skip_once(&why);
+            skip_gap(&why);
             return false;
         }
     };
@@ -1076,14 +1087,14 @@ pub(crate) fn denoise_opaque_specular(
     let prep = match prep_pass(&host.device, kinds) {
         Ok(p) => p,
         Err(why) => {
-            skip_once(&why);
+            skip_gap(&why);
             return false;
         }
     };
     let repack = match repack_pass(&host.device) {
         Ok(p) => p,
         Err(why) => {
-            skip_once(&why);
+            skip_gap(&why);
             return false;
         }
     };
@@ -1098,7 +1109,7 @@ pub(crate) fn denoise_opaque_specular(
             match Runtime::create(denoise_size, scale) {
                 Ok(rt) => {
                     s.runtime = Some(rt);
-                    s.gap = true;
+                    s.prev_view = None;
                 }
                 Err(why) => {
                     drop(s);
@@ -1200,18 +1211,17 @@ pub(crate) fn denoise_opaque_specular(
         .and_then(|addr| held_tex(list, addr, "specular hit distance", [1, 1], &mut held).ok())
         .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0 as u32, 41 | 54));
 
-    let (prev_view, frame_index, force_reset) = {
+    let (prev_view, frame_index) = {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let reset = s.gap
-            || RESET_PENDING.swap(false, Relaxed)
-            || s.prev_view.is_none_or(|prev| camera_cut(&curr_view, &prev));
+        let previous = previous_for_dispatch(s.prev_view, &curr_view);
         let idx = s.frame_index;
         s.frame_index = s.frame_index.wrapping_add(1);
-        (s.prev_view, idx, reset)
+        (previous, idx)
     };
+    let force_reset = prev_view.is_none();
 
     let (near_bound, far_bound, sky_depth) = depth_bounds(curr_view.near, curr_view.far);
-    let (prev_sx, prev_sy, c2p, has_prev) = match prev_view.filter(|_| !force_reset) {
+    let (prev_sx, prev_sy, c2p, has_prev) = match prev_view {
         Some(prev) => (prev.sx, prev.sy, curr_to_prev_view(&curr_view, &prev), true),
         None => (curr_view.sx, curr_view.sy, [[0.0; 4]; 4], false),
     };
@@ -1326,7 +1336,7 @@ pub(crate) fn denoise_opaque_specular(
         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     );
-    let delta = prev_view.filter(|_| !force_reset).map_or([0.0; 3], |prev| {
+    let delta = prev_view.map_or([0.0; 3], |prev| {
         [0, 1, 2].map(|i| (prev.position[i] - curr_view.position[i]) as f32)
     });
     let mut signal_desc = DispatchIndirectSpecular {
@@ -1408,7 +1418,6 @@ pub(crate) fn denoise_opaque_specular(
     {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
         s.prev_view = Some(curr_view);
-        s.gap = false;
         s.failed_in_a_row = 0;
     }
     let count = DISPATCHED.fetch_add(1, Relaxed) + 1;
@@ -1511,6 +1520,34 @@ mod tests {
             src[start..end].replace("\r\n", "\n")
         };
         assert_eq!(extract(REPACK_SOURCE), extract(raw_energy));
+    }
+
+    #[test]
+    fn missed_camera_or_resize_discards_exactly_one_history() {
+        let camera = crate::dlssfg::Camera {
+            matrix: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            near: 0.1,
+            far: 1000.0,
+            fov_degrees: 60.0,
+            aspect: 16.0 / 9.0,
+        };
+        let view = CameraView::from_camera(&camera, true).unwrap();
+        let previous = |old| previous_for_dispatch(old, &view);
+        assert!(previous(None).is_none());
+        assert!(previous(Some(view)).is_some());
+        // A missed camera must invalidate even an otherwise perfect match.
+        skip_gap("camera viewport unavailable");
+        assert!(previous(Some(view)).is_none());
+        assert!(previous(Some(view)).is_some());
+        // Simultaneous resize and reset used to consume two successive frames.
+        note_reset();
+        assert!(previous(None).is_none());
+        assert!(previous(Some(view)).is_some());
     }
 
     #[test]
