@@ -212,7 +212,7 @@ test('run diffs list changed values as from and to, with signed deltas and null-
   assert.equal(diff.previous.id, '1000')
   assert.ok(Math.abs(diff.avg - 10) < 1e-9)
   assert.ok(Math.abs(diff.low1 - 10) < 1e-9)
-  assert.ok(Math.abs(diff.low01 + 100) < 1e-9)
+  assert.equal(diff.low01, null)
   assert.deepEqual(diff.rows.map(row => [row.group, row.key, row.from, row.to]), [
     ['setting', 'upscaler', 'fsr', 'dlss'],
     ['build', 'launcher', null, '1.5.1'],
@@ -310,6 +310,14 @@ test('unset frame generation counts as off, and a stored zero percentile low cou
   const old = normalizeSession({ id: 'p', stats: stats(50, { low1PercentileFps: 0, low01PercentileFps: 0 }) })
   assert.equal(old.stats.low1PercentileFps, null)
   assert.equal(old.stats.low01PercentileFps, null)
+})
+
+test('short runs preserve unavailable F9 lows as missing in summaries and comparison data', () => {
+  const short = session(1, { stats: stats(50, { low1Fps: null, low01Fps: null }) })
+  assert.equal(short.stats.low1Fps, null)
+  assert.equal(short.stats.low01Fps, null)
+  assert.match(summaryText(short, 'en'), /1% low — \| 0\.1% low —/)
+  assert.deepEqual(compareMetrics([short, session(2)])[1].values, [null, 61.18])
 })
 
 test('comparison picks stay between none and four', () => {

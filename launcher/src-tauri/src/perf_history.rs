@@ -118,8 +118,8 @@ pub(crate) struct Stats {
     peak_fps: f64,
     min_fps: f64,
     /// Mean of the slowest 1% / 0.1% of the frames (the F9 overlay's definition).
-    low1_fps: f64,
-    low01_fps: f64,
+    low1_fps: Option<f64>,
+    low01_fps: Option<f64>,
     /// FPS of the 99th / 99.9th percentile frame time (CapFrameX, scripts/test-route.ps1).
     #[serde(default)]
     low1_percentile_fps: f64,
@@ -684,11 +684,11 @@ fn summarize_counted(counted: Vec<u64>, paused_us: u64) -> Summary {
     sorted.sort_unstable();
     let low = |share: usize| {
         if frames < share {
-            return 0.0;
+            return None;
         }
         let n = frames.div_ceil(share).max(1);
         let slowest: u64 = sorted[frames - n..].iter().sum();
-        1e6 / (slowest as f64 / n as f64)
+        Some(1e6 / (slowest as f64 / n as f64))
     };
     let percentile_us = |per_mille: usize| sorted[(frames * per_mille).div_ceil(1000) - 1];
     let median_us = if frames % 2 == 1 {
@@ -716,8 +716,8 @@ fn summarize_counted(counted: Vec<u64>, paused_us: u64) -> Summary {
             avg_fps: round(avg, 1),
             peak_fps: round(peak, 1),
             min_fps: round(min, 1),
-            low1_fps: round(low(100), 1),
-            low01_fps: round(low(1000), 1),
+            low1_fps: low(100).map(|fps| round(fps, 1)),
+            low01_fps: low(1000).map(|fps| round(fps, 1)),
             low1_percentile_fps: round(1e6 / p99_us as f64, 1),
             low01_percentile_fps: round(1e6 / p999_us as f64, 1),
             displayed_fps: None,
@@ -2145,8 +2145,8 @@ fn csv_cells(session: &Session) -> Vec<String> {
         number(stats.map(|s| s.avg_fps)),
         number(stats.map(|s| s.peak_fps)),
         number(stats.map(|s| s.min_fps)),
-        number(stats.map(|s| s.low1_fps)),
-        number(stats.map(|s| s.low01_fps)),
+        number(stats.and_then(|s| s.low1_fps)),
+        number(stats.and_then(|s| s.low01_fps)),
         number(stats.map(|s| s.low1_percentile_fps)),
         number(stats.map(|s| s.low01_percentile_fps)),
         number(stats.and_then(|s| s.displayed_fps)),
@@ -2296,8 +2296,8 @@ const FIELD_DOCS: &[(&str, &str)] = &[
     ("stats.avgFps", "Average Game FPS: counted frames divided by their time."),
     ("stats.peakFps", "Highest Game FPS of any full second."),
     ("stats.minFps", "Lowest Game FPS of any full second."),
-    ("stats.low1Fps", "1% low as the mean of the slowest 1% of frames, as FPS. This is the F9 overlay's definition. It is never higher than low1PercentileFps, and lower when the worst frames are much slower than the 99th percentile."),
-    ("stats.low01Fps", "0.1% low as the mean of the slowest 0.1% of frames, as FPS."),
+    ("stats.low1Fps", "1% low as the mean of the slowest 1% of frames, as FPS, or null until the segment has 100 frames. This is the F9 overlay's definition."),
+    ("stats.low01Fps", "0.1% low as the mean of the slowest 0.1% of frames, as FPS, or null until the segment has 1000 frames."),
     ("stats.low1PercentileFps", "FPS of the 99th percentile frame time: 99% of frames were at least this fast. This is how CapFrameX and scripts/test-route.ps1 report 1% lows."),
     ("stats.low01PercentileFps", "FPS of the 99.9th percentile frame time."),
     ("stats.displayedFps", "Pictures shown per second, frame generation included, from the game's present count; null when the game did not report it."),
@@ -2338,8 +2338,8 @@ const CSV_DOCS: &[(&str, &str)] = &[
     ("avgFps", "stats.avgFps (Game FPS, before frame generation)."),
     ("peakFps", "stats.peakFps"),
     ("minFps", "stats.minFps"),
-    ("low1Fps", "stats.low1Fps: mean of the slowest 1% of frames, as FPS."),
-    ("low01Fps", "stats.low01Fps: mean of the slowest 0.1% of frames, as FPS."),
+    ("low1Fps", "stats.low1Fps: mean of the slowest 1% of frames, as FPS; empty until 100 frames."),
+    ("low01Fps", "stats.low01Fps: mean of the slowest 0.1% of frames, as FPS; empty until 1000 frames."),
     ("low1PercentileFps", "stats.low1PercentileFps: FPS of the 99th percentile frame time."),
     ("low01PercentileFps", "stats.low01PercentileFps: FPS of the 99.9th percentile frame time."),
     ("displayedFps", "stats.displayedFps, empty when unknown."),
@@ -2381,7 +2381,7 @@ fn readme() -> serde_json::Value {
         "about": "Benchmark history exported from the VODKA launcher. Every entry in 'sessions' is one ordinary play session (not a fixed test scene), recorded from the game's own frame times. Results are only comparable between sessions of similar play: the same place, activity and settings.",
         "gameFps": "All FPS figures are Game FPS: how many times the game itself produced a new frame each second, measured at the game's frame loop (the same number as the title-bar FPS counter). Frame generation (DLSS, FSR, XeSS or MVFG) inserts extra pictures between those frames, so the pictures shown on screen per second are the Game FPS times the frame generation multiplier. 'fg' says what was on at launch; 'stats.displayedFps' is the shown rate when the game reported it.",
         "lows": {
-            "low1Fps and low01Fps": "Mean of the slowest 1% (0.1%) of frames, converted to FPS: sort all frame times, average the slowest 1% (0.1%), take 1000 / that many ms. Same as the F9 overlay.",
+            "low1Fps and low01Fps": "Mean of the slowest 1% (0.1%) of frames, converted to FPS: sort all frame times, average the slowest 1% (0.1%), take 1000 / that many ms. Same as the F9 overlay. Null until there are at least 100 (1%) or 1000 (0.1%) frames.",
             "low1PercentileFps and low01PercentileFps": "FPS of the frame time at the 99th (99.9th) percentile: the frame time 99% (99.9%) of frames were at or below. Same as CapFrameX and scripts/test-route.ps1. It is never lower than the mean-of-slowest figure; the two differ when a few frames are much slower than the percentile.",
             "avgFps": "Counted frames divided by their total time (not the mean of the per-second rates).",
             "peakFps and minFps": "Highest and lowest FPS over any full second of counted time.",
@@ -2459,7 +2459,7 @@ mod tests {
         assert_eq!(s.frames, 3600);
         assert_eq!(s.avg_fps, 60.0);
         assert_eq!((s.peak_fps, s.min_fps), (60.0, 60.0));
-        assert_eq!((s.low1_fps, s.low01_fps), (60.0, 60.0));
+        assert_eq!((s.low1_fps, s.low01_fps), (Some(60.0), Some(60.0)));
         assert_eq!(s.frame_time_median_ms, 16.67);
         assert_eq!(s.frame_time_p99_ms, 16.67);
         assert_eq!(s.stutters, 0);
@@ -2480,9 +2480,9 @@ mod tests {
         // The slowest 1% (20 frames) are 10 hitches and 10 normal frames.
         assert_eq!(
             s.low1_fps,
-            round(1e6 / ((10.0 * 100_000.0 + 10.0 * 10_000.0) / 20.0), 1)
+            Some(round(1e6 / ((10.0 * 100_000.0 + 10.0 * 10_000.0) / 20.0), 1))
         );
-        assert_eq!(s.low01_fps, 10.0);
+        assert_eq!(s.low01_fps, Some(10.0));
         assert!(s.avg_fps > 90.0 && s.avg_fps < 100.0);
         assert!(s.min_fps < s.peak_fps);
         assert_eq!(
@@ -2527,8 +2527,11 @@ mod tests {
         );
         assert_eq!(summarize(&[8_000; 60]).series, vec![125.0]);
         let eighty_four = summarize(&[20_000; 84]).stats.unwrap();
-        assert_eq!(eighty_four.low1_fps, 0.0);
-        assert_eq!(eighty_four.low01_fps, 0.0);
+        assert_eq!(eighty_four.low1_fps, None);
+        assert_eq!(eighty_four.low01_fps, None);
+        assert!(summarize(&[20_000; 100]).stats.unwrap().low1_fps.is_some());
+        assert!(summarize(&[20_000; 999]).stats.unwrap().low01_fps.is_none());
+        assert!(summarize(&[20_000; 1000]).stats.unwrap().low01_fps.is_some());
     }
 
     #[test]
@@ -2722,8 +2725,8 @@ mod tests {
         let stats = edited.stats.unwrap();
         assert_eq!(stats.frames, 200);
         assert_eq!(stats.avg_fps, 100.0);
-        assert_eq!(stats.low1_fps, 100.0);
-        assert_eq!(stats.low01_fps, 0.0);
+        assert_eq!(stats.low1_fps, Some(100.0));
+        assert_eq!(stats.low01_fps, None);
         assert_eq!(stats.stutters, 0);
         assert_eq!(stats.excluded_seconds, 0.5);
         assert_eq!(
@@ -3176,12 +3179,12 @@ mod tests {
         text.push_str(&frames(10, 100_000));
         let s = parsed_stats(&text);
         // Mean of the slowest 20 frames (10 hitches, 10 normal): 55 ms.
-        assert_eq!(s.low1_fps, 18.2);
+        assert_eq!(s.low1_fps, Some(18.2));
         // The 99th percentile frame time is still a normal frame.
         assert_eq!(s.low1_percentile_fps, 100.0);
-        assert_eq!(s.low01_fps, 10.0);
+        assert_eq!(s.low01_fps, Some(10.0));
         assert_eq!(s.low01_percentile_fps, 10.0);
-        assert!(s.low1_fps <= s.low1_percentile_fps);
+        assert!(s.low1_fps.unwrap() <= s.low1_percentile_fps);
         let flat = summarize(&[16_667; 600]).stats.unwrap();
         assert_eq!(
             (flat.low1_percentile_fps, flat.low01_percentile_fps),
@@ -3904,6 +3907,17 @@ mod tests {
             "launch.vsync"
         );
         assert!(value["sessions"][0].get("settings").is_none());
+    }
+
+    #[test]
+    fn json_uses_null_for_f9_lows_before_their_minimum_frame_counts() {
+        let mut short = session(1, Outcome::Exited);
+        short.stats = summarize(&[20_000; 84]).stats;
+        let value: serde_json::Value =
+            serde_json::from_slice(&to_json(&[short]).unwrap()).unwrap();
+        assert!(value["sessions"][0]["stats"]["low1Fps"].is_null());
+        assert!(value["sessions"][0]["stats"]["low01Fps"].is_null());
+        assert_eq!(value["sessions"][0]["stats"]["low1PercentileFps"], 50.0);
     }
 
     #[test]

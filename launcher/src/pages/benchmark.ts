@@ -101,6 +101,10 @@ function localeDate(seconds: number): string {
   return new Date(seconds * 1000).toLocaleString(getLanguage(), { dateStyle: 'medium', timeStyle: 'short' })
 }
 
+function optionalFps(value: number | null, language: string): string {
+  return value == null ? '—' : formatFps(value, language)
+}
+
 function settingLabel(key: string): string {
   if (key.startsWith('launch.')) {
     const name = key.slice(7)
@@ -227,7 +231,7 @@ function markerTip(session: BenchSession, marker: SparkMarker): string {
     const stats = segment.stats
     const number = positionOf(session, segment.index)
     return stats
-      ? t('Segment {0}: average {1}, 1% low {2}, 0.1% low {3}', number, formatFps(stats.avgFps, lang), formatFps(stats.low1Fps, lang), formatFps(stats.low01Fps, lang))
+      ? t('Segment {0}: average {1}, 1% low {2}, 0.1% low {3}', number, formatFps(stats.avgFps, lang), optionalFps(stats.low1Fps, lang), optionalFps(stats.low01Fps, lang))
       : t('Segment {0}: not enough frames to measure', number)
   }
   const lines = marker.changes.map((change: BenchChange) =>
@@ -326,8 +330,8 @@ function statRow(session: BenchSession): string {
   return `${basis}<div class="bench-main">
     <div class="bench-avg"><span class="bench-avg-value">${esc(formatFps(stats.avgFps, lang))}</span><span class="bench-avg-label">${tx('Average game FPS')}</span></div>
     <dl class="bench-stats">
-      ${stat(t('1% low'), formatFps(stats.low1Fps, lang), t('FPS of the mean frame time of the slowest 1% of frames, as the F9 overlay shows it.'))}
-      ${stat(t('0.1% low'), formatFps(stats.low01Fps, lang), t('FPS of the mean frame time of the slowest 0.1% of frames, as the F9 overlay shows it.'))}
+      ${stat(t('1% low'), optionalFps(stats.low1Fps, lang), t('FPS of the mean frame time of the slowest 1% of frames, as the F9 overlay shows it.'))}
+      ${stat(t('0.1% low'), optionalFps(stats.low01Fps, lang), t('FPS of the mean frame time of the slowest 0.1% of frames, as the F9 overlay shows it.'))}
       ${stat(t('Peak'), formatFps(stats.peakFps, lang, 0))}
       ${stat(t('Min'), formatFps(stats.minFps, lang, 0))}
       ${displayed}

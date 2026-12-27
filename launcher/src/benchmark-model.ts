@@ -46,7 +46,8 @@ function normalizeStats(value: unknown): BenchStats | null {
   const n = (key: string) => finite(value[key]) ?? 0
   return {
     frames: n('frames'), measuredSeconds: n('measuredSeconds'), pausedSeconds: n('pausedSeconds'), excludedSeconds: n('excludedSeconds'),
-    avgFps: n('avgFps'), peakFps: n('peakFps'), minFps: n('minFps'), low1Fps: n('low1Fps'), low01Fps: n('low01Fps'),
+    avgFps: n('avgFps'), peakFps: n('peakFps'), minFps: n('minFps'),
+    low1Fps: positive(value.low1Fps), low01Fps: positive(value.low01Fps),
     low1PercentileFps: positive(value.low1PercentileFps), low01PercentileFps: positive(value.low01PercentileFps),
     frameTimeMedianMs: n('frameTimeMedianMs'), frameTimeP99Ms: n('frameTimeP99Ms'), longestFrameMs: n('longestFrameMs'),
     stutters: n('stutters'), segmentIndex: n('segmentIndex'), displayedFps: finite(value.displayedFps),
@@ -329,8 +330,8 @@ export function summaryText(session: BenchSession, language: string): string {
   const stats = session.stats
   const figures = stats ? [
     `Game FPS avg ${formatFps(stats.avgFps, language)}`,
-    `1% low ${formatFps(stats.low1Fps, language)}`,
-    `0.1% low ${formatFps(stats.low01Fps, language)}`,
+    `1% low ${stats.low1Fps == null ? '—' : formatFps(stats.low1Fps, language)}`,
+    `0.1% low ${stats.low01Fps == null ? '—' : formatFps(stats.low01Fps, language)}`,
     `peak ${formatFps(stats.peakFps, language, 0)}`,
     `min ${formatFps(stats.minFps, language, 0)}`,
   ] : ['No frame data']

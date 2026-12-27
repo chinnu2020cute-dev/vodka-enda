@@ -26,8 +26,8 @@ export interface BenchStats {
   peakFps: number
   minFps: number
   /** FPS of the mean frame time of the slowest 1% / 0.1% of frames, as the F9 overlay reports it. */
-  low1Fps: number
-  low01Fps: number
+  low1Fps: number | null
+  low01Fps: number | null
   /** FPS of the 99th / 99.9th percentile frame time, as CapFrameX and test-route.ps1 report it. Null in old records. */
   low1PercentileFps: number | null
   low01PercentileFps: number | null
