@@ -553,11 +553,8 @@ static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 /// 16 MiB per tick, or one block if that block alone exceeds 16 MiB.
 pub(crate) fn trim_read_pool() {
     trim_read_pool_in(&POOL, |at, cap| {
-        let layout =
-            std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
-        // SAFETY: for_read allocated this class with exactly this layout.
-        // Only the last Memory owner returns it, and it is out of POOL now.
-        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+        // SAFETY: only the last Memory owner returns it. It is out of POOL now.
+        unsafe { release_read_block(at as *mut u8, cap, true) };
     });
 }
 
@@ -590,6 +587,62 @@ fn read_pool() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_MIPS_READ_POOL", "pooled mip read buffers")
 }
 
+/// LARP_MIPS_DEMAND_ZERO=1 opts in to demand-zero pages on misses for
+/// classes of 256 KiB or larger. Keep small blocks on the heap to avoid
+/// a virtual memory system call per small miss.
+///
+/// Free lists keep only addresses. The allocator for a pooled class must
+/// therefore be fixed for the whole process, including pressure trims.
+/// A failed reservation falls back to an unpooled block, never into POOL.
+fn demand_zero(cap: usize) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    cap >= 256 * 1024
+        && *ENABLED.get_or_init(|| {
+            std::env::var_os("LARP_MIPS_DEMAND_ZERO").is_some_and(|v| v == "1")
+        })
+}
+
+/// Allocate the full class. The storage decoder forms a byte slice before
+/// writing, so new blocks still need initialized bytes. Windows committed
+/// pages read as zero without an eager memset on the thread issuing reads.
+fn fresh_read_block(cap: usize) -> *mut u8 {
+    if demand_zero(cap) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        // SAFETY: new private range, nonzero size, aligned at least to a page.
+        return unsafe {
+            VirtualAlloc(std::ptr::null(), cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast()
+        };
+    }
+    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+    // SAFETY: nonzero size class, correctly aligned.
+    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+    if at.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    at
+}
+
+/// # Safety
+/// The last owner releases a live block with its original capacity and
+/// pooled flag. No request or free list may still hold it.
+unsafe fn release_read_block(at: *mut u8, cap: usize, pooled: bool) {
+    if pooled && demand_zero(cap) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: the reservation base from fresh_read_block, released as a whole.
+        let ok = unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+        if ok == 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::error!(%error, cap, "mips: failed to release a pooled read buffer");
+        }
+        return;
+    }
+    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a buffer's layout");
+    // SAFETY: both heap paths allocated with this exact layout.
+    unsafe { std::alloc::dealloc(at, layout) };
+}
+
 impl Memory {
     /// `len` bytes (not 0) for a read: a pooled block ([`read_pool`]) or
     /// zeroed bytes of their own. Call with no lock of this module's held.
@@ -605,11 +658,9 @@ impl Memory {
                 }
                 None => {
                     POOL_MISSES.fetch_add(1, Relaxed);
-                    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
-                    // SAFETY: a layout of non-zero size.
-                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    let at = fresh_read_block(cap);
                     if at.is_null() {
-                        std::alloc::handle_alloc_error(layout);
+                        return Memory::zeroed(len);
                     }
                     at
                 }
@@ -659,10 +710,8 @@ impl Drop for Memory {
         {
             return;
         }
-        let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a buffer's layout");
-        // SAFETY: the block `for_read` or `zeroed` allocated with this layout,
-        // freed only here.
-        unsafe { std::alloc::dealloc(self.at, layout) };
+        // SAFETY: last reference, no block was retained in the pool.
+        unsafe { release_read_block(self.at, self.cap, self.pooled) };
     }
 }
 
@@ -4103,6 +4152,42 @@ mod kept_limit_tests {
 #[cfg(test)]
 mod read_pool_tests {
     use super::{POOL_BYTES, POOL_CLASSES, Pool, class_of};
+
+    #[test]
+    fn read_blocks_keep_their_capacity_and_allocator_through_reuse_and_trim() {
+        for requested in [128 * 1024, 128 * 1024 + 1, 1024 * 1024] {
+            let (class, cap) = class_of(requested).unwrap();
+            let at = super::fresh_read_block(cap);
+            assert!(!at.is_null());
+            assert_eq!(at as usize % super::MEMORY_ALIGN, 0);
+            // SAFETY: a new, uniquely held, initialized class allocation.
+            unsafe { assert!(std::slice::from_raw_parts(at, cap).iter().all(|b| *b == 0)) };
+            let mut pool = Pool::new();
+            assert!(pool.give(class, cap, at as usize));
+            let larger = pool.take(class, cap).unwrap() as *mut u8;
+            assert_eq!(larger, at);
+            // SAFETY: reusing the same block at full class capacity.
+            unsafe { larger.add(cap - 1).write(42) };
+            assert!(pool.give(class, cap, larger as usize));
+            let pool = std::sync::Mutex::new(pool);
+            let mut count = 0;
+            for _ in 0..4 {
+                super::trim_read_pool_in(&pool, |base, capacity| {
+                    assert_eq!((base, capacity), (at as usize, cap));
+                    count += 1;
+                    // SAFETY: removed from the isolated pool with no owners.
+                    unsafe { super::release_read_block(base as *mut u8, capacity, true) };
+                });
+            }
+            assert_eq!(count, 1);
+            let own = super::Memory::zeroed(cap);
+            assert!(!own.pooled);
+            let held = own.clone();
+            drop(own);
+            // SAFETY: initialized unpooled bytes with one reference and no writes.
+            unsafe { assert!(held.bytes().iter().all(|b| *b == 0)) };
+        }
+    }
 
     #[test]
     fn a_read_takes_the_power_of_two_class_that_holds_it() {
