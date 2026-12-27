@@ -39,6 +39,7 @@ const TITLE_CASE: Values = {
   rcas: 'RCAS',
   cas: 'CAS',
   nis: 'NIS',
+  usb: 'USB',
   off: 'Off',
   on: 'On',
   boost: 'Boost',
@@ -282,7 +283,7 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
 }
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
-function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
+function getFieldDimState(key: string): { disabled: boolean; offHint?: string; legacyTriggerOverride?: boolean } {
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) {
     return { disabled: true, offHint: t('Pinned in Settings → Launcher') }
   }
@@ -290,8 +291,45 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (state.graphicsLock?.(key)) {
     return { disabled: true, offHint: t('Locked to the active graphics preset. Enable Override in Settings → Graphics to modify.') }
   }
-  if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
-    return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB haptics still work.') }
+  const ownTriggers = ['controller_trigger_aim', 'controller_trigger_shoot', 'controller_trigger_brake', 'controller_trigger_gas', 'controller_trigger_stiffness']
+  const controllerTriggers = ['controller_trigger_strength', ...ownTriggers]
+  const triggerStrengthChoices = state.definitions?.get('controller_trigger_strength')?.choices ?? []
+  const customEnv = Object.entries(state.config.launch.customEnv ?? {})
+  const customStrength = customEnv.find(([name]) => name.toUpperCase() === 'LARP_DS_TRIGGER_STRENGTH')
+  const strength = customStrength && String(customStrength[1]).trim().toLowerCase()
+  const customTriggerStrength = strength && (
+    ['strong', 'medium', 'mid', 'weak', 'low', 'off'].includes(strength) ||
+    triggerStrengthChoices.some(choice => choice.toLowerCase() === strength)
+  )
+  const customSdl = customEnv.find(([name]) => name.toUpperCase() === 'LARP_DS_SDL')
+  const customNative = customEnv.find(([name]) => name.toUpperCase() === 'LARP_DUALSENSE')
+  const nativeOff = customNative && ['0', 'off', 'false', 'no'].includes(String(customNative[1]).trim().toLowerCase())
+  const sdlSelected = customSdl ? String(customSdl[1]).trim() === '1' : state.config.launch.dsInput === 'sdl'
+  const sdlRoutesPlayStation = sdlSelected || nativeOff
+  if (sdlRoutesPlayStation && key === 'controller_connection') {
+    return { disabled: true, offHint: t('SDL mode bypasses the native controller connection preference.') }
+  }
+  if (sdlRoutesPlayStation && [
+    'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'controller_trigger_strength', ...ownTriggers,
+  ].includes(key)) {
+    return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB detailed haptics remain available.') }
+  }
+  if (key === 'controller_trigger_strength' && customTriggerStrength) {
+    return { disabled: true, offHint: t('A custom LARP_DS_TRIGGER_STRENGTH value is set; valid values override this setting. Remove it from Custom Environment Variables to use this setting.') }
+  }
+  if (key === 'controller_trigger_strength' && !customStrength && ['medium', 'weak', 'off'].includes(state.config.launch.dsTriggerStrength)) {
+    return { disabled: true, legacyTriggerOverride: true, offHint: t('Legacy Trigger Strength overrides this setting. Clear the legacy override to use this setting.') }
+  }
+  if (controllerTriggers.includes(key)) {
+    const customTriggerMode = customEnv.find(([name]) => name.toUpperCase() === 'LARP_DS_TRIGGERS')
+    if (customTriggerMode) {
+      const mode = String(customTriggerMode[1]).trim().toLowerCase()
+      if (['0', 'off', 'false', 'no', '2', '3'].includes(mode)) {
+        return { disabled: true, offHint: `${t('Custom Environment Variables')}: LARP_DS_TRIGGERS=${mode}` }
+      }
+    } else if (!state.config.launch.dsTriggers) {
+      return { disabled: true, offHint: t('Turn on {0} first.', t('Adaptive triggers')) }
+    }
   }
   if (key === 'first_person_fov' && settingValue('first_person') !== 'on') {
     return { disabled: true, offHint: t('Turn on {0} first.', t('First-person view')) }
@@ -526,8 +564,12 @@ function renderTitleSettingRow(def: Definition): string {
   const label = decoration?.label ?? def.label
   const isRes = def.launchOnly && def.key === 'resolution'
   const current = isRes ? state.config.launch.resolution : displayChoice(def.key)
-  const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
+  const legacyTriggerStrength = def.key === 'controller_trigger_strength' &&
+    ['medium', 'weak', 'off'].includes(state.config.launch.dsTriggerStrength)
   const dim = getFieldDimState(def.key)
+  const titleModified = !isRes && isTitleModified(def.key)
+  const modified = isRes ? isLaunchModified('resolution') : titleModified || legacyTriggerStrength
+  const resetUnavailable = legacyTriggerStrength && !dim.legacyTriggerOverride && !titleModified
   const id = 'setting-' + def.key
   const desc = dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
@@ -558,14 +600,18 @@ function renderTitleSettingRow(def: Definition): string {
     controlHtml = renderSegmentedHtml('setting', def.key, current, automaticSwitchOptions, dim.disabled)
   } else {
     cellClass += ' wide'
-    const defaultLabel = isRes
-      ? defaultResolutionLabel()
-      : def.defaultDetail
-        ? t('Auto ({0})', formatChoiceLabel(def.defaultDetail))
-        : t('Auto')
+    const isAutoDefault = (value: string) =>
+      value === 'auto' && def.defaultDetail === 'auto' && def.key.startsWith('controller_')
+    const defaultChoiceLabel = () => {
+      if (!def.defaultDetail || isAutoDefault(def.defaultDetail)) return t('Auto')
+      if (def.defaultDetail === 'match trigger strength') return t('Match trigger strength')
+      return t(def.key.startsWith('controller_') ? 'Default ({0})' : 'Auto ({0})', formatChoiceLabel(def.defaultDetail))
+    }
+    const defaultLabel = isRes ? defaultResolutionLabel() : defaultChoiceLabel()
     const opts: [string, string][] = [
       ['default', defaultLabel],
-      ...def.choices.map(choice => [choice, decoration?.choices[choice] ?? formatChoiceLabel(choice)] as [string, string]),
+      ...def.choices.filter(choice => !isAutoDefault(choice))
+        .map(choice => [choice, decoration?.choices[choice] ?? formatChoiceLabel(choice)] as [string, string]),
     ]
     const attr = isRes ? 'data-option="resolution"' : `data-setting="${esc(def.key)}"`
     controlHtml = `
@@ -578,7 +624,7 @@ function renderTitleSettingRow(def: Definition): string {
   }
 
   return `
-    <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(def.key)}">
+    <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(def.key)}"${resetUnavailable ? ' data-reset-unavailable="true"' : ''}>
       <div class="setting-info">
         <div class="setting-label-row">
           ${!isRes && !titleSwitchOff[def.key] && (segmentedTitleControls[def.key] || isBinarySwitchDef(def))
@@ -593,6 +639,7 @@ function renderTitleSettingRow(def: Definition): string {
         </p>` : ''}
       </div>
       <div class="${cellClass}">
+        ${dim.legacyTriggerOverride ? `<button type="button" class="legacy-override-reset" data-revert-kind="option" data-revert-key="dsTriggerStrength" hidden>${tx('Clear legacy override')} (${tx(state.config.launch.dsTriggerStrength)})</button>` : ''}
         <button type="button" class="btn sm icon-only ghost revert-btn"
           data-revert-kind="${isRes ? 'option' : 'setting'}" data-revert-key="${esc(def.key)}"
           title="${tx('Reset {0}', t(label))}" aria-label="${tx('Reset {0}', t(label))}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
@@ -619,7 +666,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
     desc = t('Other controllers pause while a PlayStation controller is connected.')
   }
   if (field.key === 'dsInput' && val === 'sdl') {
-    desc = t('SDL mode disables adaptive triggers and light bar. USB haptics still work.')
+    desc = t('SDL mode disables adaptive triggers and light bar. USB detailed haptics remain available.')
     // Runtime checks cover the executable folder only. A custom LARP_SDL_PATH
     // can still work, and a missing license alone does not prevent SDL loading.
     const sdl = state.runtimesChecked && state.packages.find(pkg => pkg.id === 'sdl')

@@ -367,6 +367,7 @@ test('PlayStation input uses one localized select and preserves effects while SD
         assert.equal(/<(?:select|input)\b[^>]* disabled>/.test(row), value === 'sdl' && key !== 'dsHaptics', code + ' ' + key)
         assert.equal(/<button\b[^>]* disabled>/.test(row), value === 'sdl' && key !== 'dsHaptics', code + ' ' + key)
       }
+      assert.ok(render('dsHaptics').includes(t('Connect by USB for detailed vibration effects.')), code)
       if (value !== 'sdl') continue
       assert.ok(html.includes('SDL') && html.includes('USB'), code)
       for (const checked of [true, false]) {

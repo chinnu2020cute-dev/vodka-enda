@@ -295,6 +295,12 @@ VODKA ships with native 1:1 raw mouse aiming, context-aware per-seat driving/boa
 
 On game build 1.0.2.1, the camera menu also has a first-person prompt. Set `LARP_NO_FIRST_PERSON_PROMPT=1` before launch to disable the native prompt hooks and use the original F7 and F10 first-person controls instead.
 
+### PlayStation controllers
+
+The launcher's Controls page separates general **Controller** and **DualSense** options. The in-game **F10 → DualSense** tab appears while a DualShock 4 or DualSense is connected and saves its options in `settings.ini`. SDL input bypasses the native connection preference, adaptive triggers and light bar; detailed USB haptics remain available. Explicit environment overrides take precedence over saved choices.
+
+The controller options adapt **ClemEsBot1/vodka-continued**, commit `97886f9d3d1d0547b69094976426f62dee378090` (GPL-3.0-or-later), via the tested DualSense integration at `64b52b28926af5edd1a0de6df81a872ec87e1908`.
+
 ### Deferring upscaler changes
 
 If changing upscaler or render scale in F10 causes a device reset during play, try `$env:LARP_DEFER_UPSCALER_RESET = '1'` before starting the game. F10 still saves both choices, but marks them for the next launch. Restart to apply them. Frame generation and unrelated live options keep their usual behavior.

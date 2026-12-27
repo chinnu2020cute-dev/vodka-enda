@@ -192,7 +192,8 @@ export function syncSettingsCounts(): void {
     syncPicker(row)
   }
   const rowReset = el('row-reset')
-  if (rowReset) rowReset.hidden = !document.querySelector('#settings-content .setting-row.focused.is-modified')
+  const focused = document.querySelector<HTMLElement>('#settings-content .setting-row.focused.is-modified')
+  if (rowReset) rowReset.hidden = !focused || focused.dataset.resetUnavailable === 'true'
 }
 
 let vramOpen = false

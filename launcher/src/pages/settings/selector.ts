@@ -324,6 +324,7 @@ export function showRow(row?: HTMLElement): void {
     || [...row.querySelectorAll('.kb-pill-key')].map(button => button.textContent).join(' / ')
     || (Object.hasOwn(defaultKeys, key) ? t('Off') : '')
   const label = row.querySelector('.setting-label')?.textContent?.trim() ?? ''
+  const legacyReset = row.querySelector<HTMLButtonElement>('.legacy-override-reset')
   const fgNotes = key === 'frame_generator' || key === 'frame_generation' ? frameGeneratorNotes(key) : undefined
   const summary = value ? label + ' · ' + value : label
   if (announcement.textContent !== summary) announcement.textContent = summary
@@ -334,8 +335,8 @@ export function showRow(row?: HTMLElement): void {
     ${costs}
     ${reason ? `<p class="reason">${esc(reason)}</p>` : ''}
     ${fgNotes?.warn.filter(note => note !== reason).map(note => `<p class="reason">${esc(note)}</p>`).join('') ?? ''}
-    <button type="button" class="btn sm" id="row-reset" data-row-reset${row.classList.contains('is-modified') ? '' : ' hidden'}>${
-      fallback ? tx('Reset to {0}', fallback) : tx('Reset')}</button>`
+    <button type="button" class="btn sm" id="row-reset" data-row-reset${row.classList.contains('is-modified') && row.dataset.resetUnavailable !== 'true' ? '' : ' hidden'}>${
+      legacyReset ? esc(legacyReset.textContent?.trim() ?? '') : fallback ? tx('Reset to {0}', fallback) : tx('Reset')}</button>`
   if (
     key === 'upscaler_mode' &&
     original === t('Series S DLAA requires DLSS and a resolution up to 2560×1440.')
@@ -348,6 +349,13 @@ export function showRow(row?: HTMLElement): void {
     info.append(extra.cloneNode(true))
   const reset = el('row-reset')
   if (reset) info.append(reset)
+}
+
+export function resetRow(row: HTMLElement | null): void {
+  if (!row || row.dataset.resetUnavailable === 'true') return
+  const reset = row.querySelector<HTMLButtonElement>('.legacy-override-reset')
+    ?? row.querySelector<HTMLButtonElement>('.revert-btn, [data-clear-path]')
+  reset?.click()
 }
 
 export function rowShortcut(event: KeyboardEvent): boolean {
@@ -381,7 +389,7 @@ export function rowShortcut(event: KeyboardEvent): boolean {
     next.focus({ preventScroll: true })
     next.scrollIntoView({ block: 'nearest' })
   } else if (key.toLowerCase() === 'r') {
-    row.querySelector<HTMLButtonElement>('.revert-btn, [data-clear-path]')?.click()
+    resetRow(row)
   } else if (key === 'ArrowLeft' || key === 'ArrowRight' || key === 'Enter') {
     if (target.closest('[role=tablist]') && target.matches(':focus-visible')) return false
     if (key !== 'Enter' && !row.querySelector('.picker, .switch, .segmented, .theme-presets-inline, input[type=range]')) return false

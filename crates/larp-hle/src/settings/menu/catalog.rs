@@ -19,18 +19,20 @@ pub(super) enum Tab {
     Graphics,
     Display,
     Controls,
+    DualSense,
     KeyBindings,
     Advanced,
 }
 
 impl Tab {
-    pub(super) const ALL: [Tab; 5] = [Self::Graphics, Self::Display, Self::Controls, Self::KeyBindings, Self::Advanced];
+    pub(super) const ALL: [Tab; 6] = [Self::Graphics, Self::Display, Self::Controls, Self::DualSense, Self::KeyBindings, Self::Advanced];
 
     pub(super) fn name(self) -> &'static str {
         tr(match self {
             Self::Graphics => "Graphics",
             Self::Display => "Display",
             Self::Controls => "Controls",
+            Self::DualSense => "DualSense",
             Self::KeyBindings => "Key bindings",
             Self::Advanced => "Advanced",
         })
@@ -205,6 +207,7 @@ pub(super) fn groups(tab: Tab) -> Vec<Group> {
             groups.extend(option_groups(std::slice::from_ref(&CONTROLLER)));
             groups
         }
+        Tab::DualSense => vec![more(Page::Controller)],
         Tab::KeyBindings => {
             let mut groups: Vec<Group> = BINDINGS.iter()
                 .map(|(title, keys)| group(title, keys.iter().filter_map(|k| binding(k)).collect()))
@@ -579,6 +582,19 @@ mod tests {
             if defined(key) {
                 assert_eq!(tab_of(key), Some(Tab::Controls), "{key}");
             }
+        }
+        for key in [
+            "controller_connection",
+            "controller_vibration_strength",
+            "controller_haptics_boost",
+            "controller_trigger_strength",
+            "controller_trigger_aim",
+            "controller_trigger_shoot",
+            "controller_trigger_brake",
+            "controller_trigger_gas",
+            "controller_trigger_stiffness",
+        ] {
+            assert_eq!(tab_of(key), Some(Tab::DualSense), "{key}");
         }
     }
 

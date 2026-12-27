@@ -26,6 +26,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,6 +45,12 @@ use super::{
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
 const TICK: Duration = Duration::from_millis(1);
+static PLAYSTATION_PRESENT: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn playstation_present() -> bool {
+    PLAYSTATION_PRESENT.load(Ordering::Acquire)
+}
+
 /// The period while no pad is open: only a pad coming is looked for then.
 const IDLE_TICK: Duration = Duration::from_millis(16);
 /// How long the hub's start waits for SDL to start before it gives up on it.
@@ -241,6 +248,17 @@ fn is_playstation_name(name: &str) -> bool {
         || lower.contains("sony")
 }
 
+fn rumble_update(
+    wanted: (u16, u16),
+    previous: (u16, u16),
+    playstation: bool,
+    strength: f32,
+    refresh: bool,
+) -> Option<(u16, u16)> {
+    let output = if playstation { super::options::motors(wanted, strength) } else { wanted };
+    (output != previous || refresh).then_some(output)
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
@@ -367,9 +385,14 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    is_playstation: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    /// Last title request, before the live DualSense strength setting.
+    rumble_wanted: (u16, u16),
+    /// Retry after hook installation if SDL opened the pad first.
+    haptics_notified: bool,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -484,6 +507,12 @@ impl Thread<'_> {
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
         self.plug();
+        PLAYSTATION_PRESENT.store(self.pads.iter().flatten().any(|pad| pad.is_playstation), Ordering::Release);
+        for pad in self.pads.iter_mut().flatten() {
+            if !pad.haptics_notified && pad.is_playstation {
+                pad.haptics_notified = super::haptics::on_playstation_connected();
+            }
+        }
         self.read();
         self.rumble();
     }
@@ -535,8 +564,11 @@ impl Thread<'_> {
                 id,
                 gamepad,
                 name,
+                is_playstation,
                 raw,
                 rumble: None,
+                rumble_wanted: (0, 0),
+                haptics_notified: false,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -563,7 +595,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
-                    is_playstation: is_playstation_name(&pad.name),
+                    is_playstation: pad.is_playstation,
                 });
             }
         }
@@ -585,13 +617,18 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
-            let held = pad
-                .rumble
-                .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
-                .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
+            if let Some(wanted) = asked[slot] {
+                pad.rumble_wanted = wanted;
+            }
+            let previous = pad.rumble.map_or((0, 0), |(speeds, _)| speeds);
+            let refresh = pad.rumble.is_some_and(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND);
+            let Some(speeds) = rumble_update(
+                pad.rumble_wanted, previous, pad.is_playstation,
+                super::options::vibration_strength(), refresh || asked[slot].is_some(),
+            ) else {
                 continue;
             };
+            let (low, high) = speeds;
             let stop = speeds == (0, 0);
             // SAFETY: an open gamepad.
             let sent = unsafe {
@@ -616,6 +653,7 @@ impl Thread<'_> {
 
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
+        PLAYSTATION_PRESENT.store(false, Ordering::Release);
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
@@ -640,7 +678,163 @@ fn pump() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn late_playstation_connection_starts_and_wakes_haptics() {
+        use super::*;
+        use std::sync::atomic::{AtomicU8, Ordering};
+        const CHILD: &str = "LARP_TEST_SDL_HAPTICS_CONNECTION";
+        if std::env::var_os(CHILD).is_none() {
+            for order in ["hook-first", "pad-first"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, order)
+                    .env("LARP_DUALSENSE", "0")
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{order}: {}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            }
+            return;
+        }
+
+        static MASK: AtomicU8 = AtomicU8::new(0);
+        static GENERIC: AtomicU8 = AtomicU8::new(0);
+        static IDS: [u32; 2] = [1, 2];
+        unsafe extern "C" fn nothing() {}
+        unsafe extern "C" fn flag(_: bool) {}
+        unsafe extern "C" fn set_hint(_: *const c_char, _: *const c_char) -> bool { true }
+        unsafe extern "C" fn init(_: u32) -> bool { true }
+        unsafe extern "C" fn version() -> c_int { 0 }
+        unsafe extern "C" fn error() -> *const c_char { c"".as_ptr() }
+        unsafe extern "C" fn free(_: *mut c_void) {}
+        unsafe extern "C" fn list(count: *mut c_int) -> *mut u32 {
+            let mask = MASK.load(Ordering::Acquire);
+            let (start, len) = match mask { 1 => (0, 1), 2 => (1, 1), 3 => (0, 2), _ => (0, 0) };
+            unsafe { *count = len };
+            IDS.as_ptr().wrapping_add(start) as *mut u32
+        }
+        unsafe extern "C" fn open(id: u32) -> Gamepad { id as usize as Gamepad }
+        unsafe extern "C" fn close(_: Gamepad) {}
+        unsafe extern "C" fn connected(_: Gamepad) -> bool { true }
+        unsafe extern "C" fn name(pad: Gamepad) -> *const c_char {
+            if pad as usize != 1 {
+                c"DualSense Wireless Controller".as_ptr()
+            } else if GENERIC.load(Ordering::Acquire) == 0 {
+                c"Xbox Controller".as_ptr()
+            } else {
+                c"Nintendo Switch Pro Controller".as_ptr()
+            }
+        }
+        unsafe extern "C" fn button(_: Gamepad, _: c_int) -> bool { false }
+        unsafe extern "C" fn axis(_: Gamepad, _: c_int) -> i16 { 0 }
+        unsafe extern "C" fn rumble(_: Gamepad, _: u16, _: u16, _: u32) -> bool { true }
+        let api = Api {
+            get_version: version, set_main_ready: nothing, set_hint, init, quit: nothing,
+            get_error: error, free, set_joystick_events_enabled: flag,
+            set_gamepad_events_enabled: flag, update_gamepads: nothing, get_gamepads: list,
+            open_gamepad: open, close_gamepad: close, gamepad_connected: connected,
+            get_gamepad_name: name, get_gamepad_button: button, get_gamepad_axis: axis,
+            rumble_gamepad: rumble,
+        };
+        let shared = Shared {
+            pads: Mutex::new([None; PADS]),
+            rumble: Mutex::new([None; PADS]),
+        };
+        let mut thread = Thread {
+            api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
+            refused: Vec::new(), rumble_refused: false,
+        };
+        use super::super::haptics;
+        haptics::prepare_connection_test();
+        let hook_first = std::env::var(CHILD).unwrap() == "hook-first";
+        haptics::connection_test_hooked(hook_first);
+        let initial = haptics::connection_test_state();
+        thread.tick();
+        MASK.store(1, Ordering::Release);
+        thread.tick();
+        assert_eq!(haptics::connection_test_state(), initial, "Xbox must not start or wake haptics");
+        MASK.store(0, Ordering::Release);
+        thread.tick();
+        GENERIC.store(1, Ordering::Release);
+        MASK.store(1, Ordering::Release);
+        thread.tick();
+        assert_eq!(haptics::connection_test_state(), initial, "non-Sony pad must not start or wake haptics");
+        if hook_first {
+            assert!(haptics::set_live_mode("0"));
+            assert!(haptics::set_live_mode("auto"));
+            assert_eq!(haptics::connection_test_state(), initial, "Auto must not start for a non-Sony pad");
+        }
+
+        MASK.store(3, Ordering::Release);
+        thread.tick();
+        if !hook_first {
+            assert_eq!(haptics::connection_test_state(), initial, "not hooked yet");
+            haptics::connection_test_hooked(true);
+            thread.tick();
+        }
+        let (started, active, woke) = haptics::connection_test_state();
+        assert!(started && active && woke > initial.2, "late DualSense did not start haptics");
+        thread.tick();
+        assert_eq!(haptics::connection_test_state().2, woke, "no duplicate wake for same connection");
+
+        MASK.store(1, Ordering::Release);
+        thread.tick();
+        assert!(!playstation_present(), "disconnect must clear SDL presence");
+        assert!(!super::super::playstation_connected(), "menu detection must clear on SDL disconnect");
+        assert_eq!(haptics::connection_test_state().2, woke, "disconnect must not wake");
+        MASK.store(3, Ordering::Release);
+        thread.tick();
+        assert!(playstation_present(), "reconnect must restore SDL presence");
+        assert!(super::super::playstation_connected(), "menu detection must follow SDL reconnect");
+        let reconnected = haptics::connection_test_state();
+        assert!(reconnected.0 && reconnected.1 && reconnected.2 > woke, "reconnect must wake player");
+        assert!(haptics::set_live_mode("0"));
+        let paused = haptics::connection_test_state();
+        thread.tick();
+        assert_eq!(haptics::connection_test_state(), paused, "connected pad must not wake disabled haptics");
+        assert!(haptics::set_live_mode("auto"));
+        let automatic = haptics::connection_test_state();
+        assert!(automatic.1 && automatic.2 > paused.2, "Auto must resume for an already-connected SDL pad");
+        assert!(haptics::set_live_mode("0"));
+        let disabled = haptics::connection_test_state();
+        MASK.store(1, Ordering::Release);
+        thread.tick();
+        MASK.store(3, Ordering::Release);
+        thread.tick();
+        assert_eq!(haptics::connection_test_state(), disabled, "disabled haptics must stay disabled");
+        assert!(haptics::set_live_mode("1"));
+        thread.tick();
+        let resumed = haptics::connection_test_state();
+        assert!(resumed.1 && resumed.2 > disabled.2, "pending pad must wake after re-enabling");
+        haptics::stop();
+        let stopped = haptics::connection_test_state();
+        MASK.store(1, Ordering::Release);
+        thread.tick();
+        MASK.store(3, Ordering::Release);
+        thread.tick();
+        assert_eq!(haptics::connection_test_state(), stopped, "connection after shutdown must stay stopped");
+        thread.stop();
+        assert!(!playstation_present(), "SDL teardown must clear presence");
+    }
+
+    #[test]
+    fn playstation_rumble_reacts_to_strength_without_a_new_request() {
+        use super::rumble_update;
+        let wanted = (30_000, 10_000);
+        assert_eq!(rumble_update(wanted, wanted, true, 0.0, false), Some((0, 0)));
+        assert_eq!(rumble_update(wanted, (0, 0), true, 1.0, false), Some(wanted));
+        assert_eq!(rumble_update(wanted, wanted, false, 0.0, false), None);
+        assert_eq!(rumble_update(wanted, wanted, true, 1.0, true), Some(wanted));
+    }
+
     use super::*;
+
+    #[test]
+    fn playstation_detection_includes_dualshock_and_excludes_xbox() {
+        for name in ["DualShock 4 Wireless Controller", "DualSense Wireless Controller", "PS4 Controller", "PS5 Controller"] {
+            assert!(is_playstation_name(name), "{name}");
+        }
+        assert!(!is_playstation_name("Xbox Wireless Controller"));
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {

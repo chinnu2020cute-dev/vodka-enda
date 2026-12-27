@@ -32,6 +32,7 @@ pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
         Page::Untested => "untested",
+        Page::Controller => "controller",
     }
 }
 
@@ -155,7 +156,7 @@ pub(super) fn default_text() -> String {
 ; reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Untested] {
+    for page in [Page::Picture, Page::Untested, Page::Controller] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
@@ -163,6 +164,7 @@ pub(super) fn default_text() -> String {
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",
             ),
+            Page::Controller => out.push_str("; DualSense controller options.\n"),
         }
         out.push_str(&format!("[{}]\n", section(page)));
         for s in super::definitions().filter(|s| s.page == page && !s.at_launch() && !s.ini_only()) {

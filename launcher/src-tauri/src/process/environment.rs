@@ -627,7 +627,8 @@ fn build_for_adapter(
     if matches!(
         launch.ds_trigger_strength.as_str(),
         "strong" | "medium" | "weak" | "off"
-    ) {
+    ) && launch.ds_trigger_strength != "strong"
+    {
         child.env("LARP_DS_TRIGGER_STRENGTH", &launch.ds_trigger_strength);
     }
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {

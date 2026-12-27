@@ -82,6 +82,7 @@ struct Pending {
 pub(super) struct Menu {
     open: bool,
     page: usize,
+    playstation_present: bool,
     positions: [Position; Tab::ALL.len()],
     pending: Option<Pending>,
     rebind: Option<Rebind>,
@@ -107,6 +108,11 @@ pub(super) struct Menu {
 }
 
 impl Menu {
+    fn visible_tabs(&self) -> impl Iterator<Item = (usize, Tab)> {
+        Tab::ALL.into_iter().enumerate()
+            .filter(|(_, tab)| self.playstation_present || *tab != Tab::DualSense)
+    }
+
     fn selected(&self) -> Option<Item> {
         self.positions[self.page].item
     }

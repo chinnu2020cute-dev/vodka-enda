@@ -71,6 +71,8 @@ static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static TEST_SKIP_DEVICE_PLAYER: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -196,6 +198,37 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
     }
 }
 
+// Adapted from vodka-continued's gameinput/haptics/usb.rs (GPL-3.0-or-later).
+struct Strength {
+    now: f32,
+    peak: [f32; 2],
+}
+
+impl Strength {
+    fn new(strength: f32) -> Self {
+        Self { now: strength, peak: [0.0; 2] }
+    }
+
+    fn push(&mut self, frame: [f32; 2], strength: f32) -> [f32; 2] {
+        self.now += (strength - self.now) / 480.0;
+        if (strength - self.now).abs() < 1e-4 {
+            self.now = strength;
+        }
+        let mut out = frame;
+        for (x, peak) in out.iter_mut().zip(&mut self.peak) {
+            *peak = x.abs().max(*peak * (1.0 - 1.0 / 4800.0));
+            if self.now != 1.0 {
+                *x *= if *peak > 1e-9 {
+                    super::options::level(*peak, self.now) / *peak
+                } else {
+                    self.now
+                };
+            }
+        }
+        out
+    }
+}
+
 /// The actuator gain's range in dB, for the variable and the F10 row alike.
 const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
 
@@ -306,7 +339,13 @@ fn start_player() {
     ACTIVE.store(true, Ordering::Release);
     if let Err(e) = std::thread::Builder::new()
         .name("larp-haptics".into())
-        .spawn(player::run)
+        .spawn(|| {
+            #[cfg(test)]
+            if TEST_SKIP_DEVICE_PLAYER.load(Ordering::Acquire) {
+                return;
+            }
+            player::run();
+        })
     {
         ACTIVE.store(false, Ordering::Release);
         PLAYER_STARTED.store(false, Ordering::Release);
@@ -354,19 +393,26 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
     });
 }
 
-/// Called by [`super::playstation`] when a PlayStation pad connects after
-/// launch so USB PadHaptics starts automatically even if the pad was asleep or
-/// unplugged at startup, and wakes an already-running player thread immediately
-/// on USB replug instead of waiting out the 3-second retry sleep.
+/// Starts or wakes USB PadHaptics for a newly connected PlayStation pad.
+/// Returns false when notification must be retried after hook installation.
 #[cfg(windows)]
-pub(super) fn on_playstation_connected() {
+pub(super) fn on_playstation_connected() -> bool {
     if HOOKED.load(Ordering::Acquire)
         && !STOPPING.load(Ordering::Acquire)
         && !LIVE_DISABLED.load(Ordering::Acquire)
     {
         start_player();
-        wake_player();
+        if PLAYER_STARTED.load(Ordering::Acquire) {
+            ACTIVE.store(true, Ordering::Release);
+            if STOPPING.load(Ordering::Acquire) || LIVE_DISABLED.load(Ordering::Acquire) {
+                ACTIVE.store(false, Ordering::Release);
+                return false;
+            }
+            wake_player();
+            return true;
+        }
     }
+    false
 }
 
 /// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
@@ -411,12 +457,8 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
         }
         HapticsSetting::Auto => {
             LIVE_DISABLED.store(false, Ordering::Release);
-            if super::playstation::present() {
-                if PLAYER_STARTED.load(Ordering::Acquire) {
-                    ACTIVE.store(true, Ordering::Release);
-                } else {
-                    start_player();
-                }
+            if super::sdl::playstation_present() || super::playstation::present() {
+                on_playstation_connected();
             } else {
                 ACTIVE.store(false, Ordering::Release);
                 if let Some(ring) = lock().as_mut() {
@@ -450,6 +492,26 @@ pub(super) fn reset_for_test() {
     STOPPING.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
     LIVE_DISABLED.store(false, Ordering::Release);
+}
+
+#[cfg(all(windows, test))]
+pub(super) fn prepare_connection_test() {
+    TEST_SKIP_DEVICE_PLAYER.store(true, Ordering::Release);
+    HOOKED.store(true, Ordering::Release);
+    STOPPING.store(false, Ordering::Release);
+    LIVE_DISABLED.store(false, Ordering::Release);
+    ACTIVE.store(false, Ordering::Release);
+    PLAYER_STARTED.store(false, Ordering::Release);
+}
+
+#[cfg(all(windows, test))]
+pub(super) fn connection_test_state() -> (bool, bool, u64) {
+    (PLAYER_STARTED.load(Ordering::Acquire), ACTIVE.load(Ordering::Acquire), wake_seq())
+}
+
+#[cfg(all(windows, test))]
+pub(super) fn connection_test_hooked(hooked: bool) {
+    HOOKED.store(hooked, Ordering::Release);
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
@@ -552,7 +614,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, Strength, interleave, lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -750,6 +812,7 @@ mod player {
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let mut strength = Strength::new(super::super::options::vibration_strength());
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
@@ -782,8 +845,12 @@ mod player {
                 if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    let chosen = super::super::options::vibration_strength();
+                    for frame in &mut frames[..got] {
+                        *frame = strength.push(frame.map(|x| (x * gain).clamp(-1.0, 1.0)), chosen);
+                    }
                     let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    interleave(&frames[..got], 1.0, channels, out);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -835,6 +902,19 @@ pub(super) fn install() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boost_preserves_waveform_and_neutral_strength() {
+        use super::Strength;
+        let mut neutral = Strength::new(1.0);
+        assert_eq!(neutral.push([0.75, -0.2], 1.0), [0.75, -0.2]);
+        let mut boosted = Strength::new(10.0);
+        let peak = boosted.push([0.8, -0.8], 10.0);
+        let half = boosted.push([0.4, -0.4], 10.0);
+        assert!(peak[0] > 0.8 && peak[0] < 1.0);
+        assert!((half[0] / peak[0] - 0.5).abs() < 0.001);
+        assert!((half[1] / peak[1] - 0.5).abs() < 0.001);
+    }
+
     use super::*;
 
     #[test]

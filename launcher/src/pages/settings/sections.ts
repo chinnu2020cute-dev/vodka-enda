@@ -27,7 +27,15 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
   controls: [
     ['Mouse', ['nativeAim', 'aimSensitivity', 'sensitivity', 'invertY', 'menuMouse', 'wheelWeaponSwitch']],
     ['Keyboard', ['keybinds', 'prompts', 'nativeActions', 'autoPadLayout', 'keyboardDriving', 'vehicleAutoCenter', 'sprintMode']],
-    ['Controller', ['swap_face_buttons', 'dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsHaptics', 'dsLightbar', 'left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve']],
+    ['Controller', [
+      'swap_face_buttons', 'left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve',
+    ]],
+    ['DualSense', [
+      'dsInput', 'controller_connection', 'dsLightbar',
+      'dsHaptics', 'controller_vibration_strength', 'controller_haptics_boost',
+      'dsTriggers', 'dsTriggerStrength', 'controller_trigger_strength', 'controller_trigger_aim',
+      'controller_trigger_shoot', 'controller_trigger_brake', 'controller_trigger_gas', 'controller_trigger_stiffness',
+    ]],
   ],
   game: [
     ['General', ['gameLanguage', 'skipIntro']],

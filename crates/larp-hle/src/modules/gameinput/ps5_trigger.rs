@@ -93,6 +93,68 @@ pub(super) fn scale_encoded(mut effect: [u8; 11], intensity: Intensity) -> [u8; 
     effect
 }
 
+/// Scales resistance to a 0–20 user level, with 10 matching the title's
+/// encoded strength and every active zone kept nonzero.
+pub(super) fn scale_encoded_level(mut effect: [u8; 11], level: f32) -> [u8; 11] {
+    if effect[0] == 0 {
+        return effect;
+    }
+    if !level.is_finite() || level <= 0.0 {
+        return [0; 11];
+    }
+    let scale = level / 10.0;
+    let next = |value: u8| ((f32::from(value) * scale).round() as u8).clamp(1, 8);
+    match effect[0] {
+        0x21 | 0x26 => {
+            let active = u16::from_le_bytes([effect[1], effect[2]]);
+            let packed = u32::from_le_bytes([effect[3], effect[4], effect[5], effect[6]]);
+            let mut scaled = 0u32;
+            for zone in 0..10 {
+                if active & (1u16 << zone) != 0 {
+                    let strength = (((packed >> (3 * zone)) & 7) as u8) + 1;
+                    scaled |= u32::from(next(strength).saturating_sub(1)) << (3 * zone);
+                }
+            }
+            effect[3..7].copy_from_slice(&scaled.to_le_bytes());
+        }
+        0x25 => {
+            let strength = (effect[3] & 7) + 1;
+            effect[3] = next(strength).saturating_sub(1) & 7;
+        }
+        _ => {}
+    }
+    effect
+}
+
+// Stiffness profile and per-zone priority adapted from vodka-continued's
+// gameinput/ps5_trigger.rs (GPL-3.0-or-later).
+pub(super) fn stiffness(level: u8) -> [u8; 11] {
+    const LEVELS: [(u8, u8); 10] = [
+        (6, 1), (3, 1), (0, 1), (0, 2), (0, 3),
+        (0, 4), (0, 5), (0, 6), (0, 7), (0, 8),
+    ];
+    if level == 0 {
+        return [0; 11];
+    }
+    let (position, strength) = LEVELS[usize::from(level.min(10)) - 1];
+    encode(Trigger::Feedback { position, strength })
+}
+
+pub(super) fn stiffer(game: [u8; 11], stiffness: [u8; 11]) -> [u8; 11] {
+    if game[0] != 0x21 || stiffness[0] != 0x21 {
+        return game;
+    }
+    let levels = |effect: [u8; 11]| {
+        let active = u16::from_le_bytes([effect[1], effect[2]]);
+        let packed = u32::from_le_bytes([effect[3], effect[4], effect[5], effect[6]]);
+        std::array::from_fn::<_, 10, _>(|z| {
+            if active & (1 << z) == 0 { 0 } else { ((packed >> (3 * z)) & 7) as u8 + 1 }
+        })
+    };
+    let (game, stiffness) = (levels(game), levels(stiffness));
+    encode(Trigger::MultiFeedback(std::array::from_fn(|z| game[z].max(stiffness[z]))))
+}
+
 /// A trigger effect, as the title describes it (the PS5 build's modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Trigger {
@@ -392,5 +454,15 @@ mod tests {
         let weak_packed = u32::from_le_bytes(weak[3..7].try_into().unwrap());
         assert_eq!((weak_packed >> 21) & 7, 0); // active zone stays >= 1
         assert_eq!((weak_packed >> 24) & 7, 2); // strength 8 -> 3 (encoded 2)
+    }
+
+    #[test]
+    fn user_trigger_level_scales_between_off_and_full_strength() {
+        let weapon = encode(Trigger::Weapon { start: 2, end: 6, strength: 8 });
+        assert_eq!(scale_encoded_level(weapon, 10.0), weapon);
+        assert_eq!(scale_encoded_level(weapon, 0.0), [0; 11]);
+        assert_eq!(scale_encoded_level(weapon, 20.0), weapon);
+        assert_eq!(scale_encoded_level(weapon, 5.0)[3], 3);
+        assert_eq!(scale_encoded_level(weapon, 1.0)[3], 0);
     }
 }

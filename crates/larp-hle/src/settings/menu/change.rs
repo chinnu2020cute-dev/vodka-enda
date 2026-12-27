@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::settings::{Pick, QUEUED, apply_ours, layer_default, save};
-use larp_game::settings::{Setting, Target, When};
+use larp_game::settings::{ControllerOption, Setting, Target, When};
 use larp_overlay::settings::Control;
 
 /// A step is saved once the player has stopped stepping this long.
@@ -11,8 +11,23 @@ const PAUSE: Duration = Duration::from_millis(400);
 
 /// The value `opt` has at default: the layer's own for one of its options,
 /// else the title's as its blocks carry it.
-pub(super) fn default_value(_s: &State, opt: &Opt) -> Option<f64> {
+pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
     let def = opt.def;
+    if matches!(
+        def.target,
+        Target::Controller(
+            ControllerOption::AimTrigger
+                | ControllerOption::ShootTrigger
+                | ControllerOption::BrakeTrigger
+                | ControllerOption::GasTrigger
+        )
+    ) {
+        return Some(
+            option(s, "controller_trigger_strength")
+                .and_then(|global| effective(s, global))
+                .unwrap_or(10.0),
+        );
+    }
     layer_default(def)
         .and_then(|text| def.choices.iter().find(|c| c.text == text))
         .map(|c| c.value)

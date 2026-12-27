@@ -1080,6 +1080,18 @@ fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effec
     let child = prepare_command(&config, &root, Kind::Play).unwrap();
     assert_eq!(launch_env(&child, "LARP_D3D12_DRED"), None);
     assert_eq!(config.launch.ds_input, PlayStationInput::Auto);
+    for key in [
+        "LARP_DS_TRIGGERS",
+        "LARP_DS_HAPTICS",
+        "LARP_DS_TRIGGER_STRENGTH",
+        "LARP_DS_LIGHTBAR",
+    ] {
+        assert_eq!(
+            launch_env(&child, key),
+            None,
+            "{key} should follow runtime defaults"
+        );
+    }
     for key in ["LARP_DUALSENSE", "LARP_DS_SDL", "LARP_SDL_PATH"] {
         // No explicit assignment or removal, even when inherited.
         assert!(!child.get_envs().any(|(k, _)| k.eq_ignore_ascii_case(key)));
@@ -1109,6 +1121,22 @@ fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effec
             }
         }
     }
+
+    config.launch.ds_triggers = false;
+    config.launch.ds_haptics = false;
+    config.launch.ds_trigger_strength = "weak".into();
+    config.launch.custom_env.extend([
+        ("LARP_DS_TRIGGERS".into(), "1".into()),
+        ("LARP_DS_HAPTICS".into(), "1".into()),
+        ("LARP_DS_TRIGGER_STRENGTH".into(), "medium".into()),
+    ]);
+    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    assert_eq!(launch_env(&child, "LARP_DS_TRIGGERS"), Some("1".into()));
+    assert_eq!(launch_env(&child, "LARP_DS_HAPTICS"), Some("1".into()));
+    assert_eq!(
+        launch_env(&child, "LARP_DS_TRIGGER_STRENGTH"),
+        Some("medium".into())
+    );
 }
 
 #[test]

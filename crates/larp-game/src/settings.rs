@@ -108,6 +108,8 @@ pub enum Target {
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
     StickCurve(Stick),
+    /// One of the layer's DualSense options, not a title settings-block field.
+    Controller(ControllerOption),
     /// The in-game overlays' own look (`larp_gpu::overlay`): the F9 panel's
     /// size here (`panel_scale`); `larp_hle`'s settings add its corner, the
     /// F10 menu's size and the overlays' opacity on the same target, told
@@ -137,6 +139,27 @@ pub enum NeuralLook {
 pub enum Stick {
     Left,
     Right,
+}
+
+/// DualSense settings shared with the launcher and persisted settings file.
+///
+/// The setting keys and choices follow the GPL-3.0-or-later VODKA implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ControllerOption {
+    Connection,
+    VibrationStrength,
+    HapticsBoost,
+    TriggerStrength,
+    AimTrigger,
+    ShootTrigger,
+    BrakeTrigger,
+    GasTrigger,
+    AlwaysOnStiffness,
+}
+
+impl ControllerOption {
+    pub const COUNT: usize = Self::AlwaysOnStiffness as usize + 1;
 }
 
 impl Target {
@@ -177,6 +200,17 @@ impl Target {
             Target::RainFix => Some("launcher"),
             Target::HdrPaperWhite => Some("150"),
             Target::StickCurve(_) => Some("linear"),
+            Target::Controller(option) => Some(match option {
+                ControllerOption::Connection => "auto",
+                ControllerOption::VibrationStrength => "10",
+                ControllerOption::HapticsBoost => "off",
+                ControllerOption::TriggerStrength => "10",
+                ControllerOption::AimTrigger
+                | ControllerOption::ShootTrigger
+                | ControllerOption::BrakeTrigger
+                | ControllerOption::GasTrigger => "match trigger strength",
+                ControllerOption::AlwaysOnStiffness => "off",
+            }),
             Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -221,6 +255,7 @@ impl Target {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
+            | Target::Controller(_)
             | Target::PanelScale
             | Target::PerfAlerts => false,
         }
@@ -347,6 +382,8 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// Controller options implemented by the compatibility layer.
+    Controller,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -476,6 +513,27 @@ const STICK_SCALES: &[Choice] = &[
     c("200%", 2.0),
 ];
 const STICK_CURVES: &[Choice] = &[c("linear", 0.0), c("quadratic", 1.0)];
+const HAPTICS_BOOSTS: &[Choice] = &[
+    c("off", 1.0),
+    c("low", 3.25),
+    c("medium", 5.5),
+    c("high", 7.75),
+    c("max", 10.0),
+];
+const VIBRATION_STRENGTHS: &[Choice] = &[
+    c("off", 0.0), c("1", 0.1), c("2", 0.2), c("3", 0.3), c("4", 0.4), c("5", 0.5),
+    c("6", 0.6), c("7", 0.7), c("8", 0.8), c("9", 0.9), c("10", 1.0),
+];
+const TRIGGER_LEVELS: &[Choice] = &[
+    c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0),
+    c("6", 6.0), c("7", 7.0), c("8", 8.0), c("9", 9.0), c("10", 10.0), c("11", 11.0),
+    c("12", 12.0), c("13", 13.0), c("14", 14.0), c("15", 15.0), c("16", 16.0),
+    c("17", 17.0), c("18", 18.0), c("19", 19.0), c("20", 20.0),
+];
+const STIFFNESS_LEVELS: &[Choice] = &[
+    c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0),
+    c("6", 6.0), c("7", 7.0), c("8", 8.0), c("9", 9.0), c("10", 10.0),
+];
 
 /// Nits for the title's HDR peak brightness.
 const HDR_PEAKS: &[Choice] = numbers![
@@ -1176,6 +1234,96 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    Setting {
+        key: "controller_connection",
+        page: Page::Controller,
+        label: "Controller connection",
+        about: "Auto prefers USB, with Bluetooth as a fallback. USB or Bluetooth selects that transport when available. Detailed PadHaptics are USB-only; Bluetooth still supports rumble and triggers.",
+        target: Target::Controller(ControllerOption::Connection),
+        choices: &[c("auto", 0.0), c("bluetooth", 1.0), c("usb", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_vibration_strength",
+        page: Page::Controller,
+        label: "Vibration strength",
+        about: "DualSense vibration, on top of the game's own strength. Off there is off here; Windows controller volume also affects it.",
+        target: Target::Controller(ControllerOption::VibrationStrength),
+        choices: VIBRATION_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_haptics_boost",
+        page: Page::Controller,
+        label: "Haptics boost",
+        about: "Makes DualSense vibration stronger than on PS5, up to about Xbox strength at Max.",
+        target: Target::Controller(ControllerOption::HapticsBoost),
+        choices: HAPTICS_BOOSTS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_strength",
+        page: Page::Controller,
+        label: "Trigger strength",
+        about: "DualSense adaptive triggers: 10 matches PS5; 1–9 soften, and 11–20 raise resistance up to the controller's hardware limit.",
+        target: Target::Controller(ControllerOption::TriggerStrength),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: Some("LARP_DS_TRIGGER_STRENGTH"),
+    },
+    Setting {
+        key: "controller_trigger_aim",
+        page: Page::Controller,
+        label: "Aim trigger",
+        about: "L2 on foot and as a passenger. Default follows Trigger strength; higher levels raise resistance up to the controller's hardware limit.",
+        target: Target::Controller(ControllerOption::AimTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_shoot",
+        page: Page::Controller,
+        label: "Shoot trigger",
+        about: "R2 on foot and as a passenger. Default follows Trigger strength; higher levels raise resistance up to the controller's hardware limit.",
+        target: Target::Controller(ControllerOption::ShootTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_brake",
+        page: Page::Controller,
+        label: "Brake trigger",
+        about: "L2 in any driver's seat. Default follows Trigger strength; higher levels raise resistance up to the controller's hardware limit.",
+        target: Target::Controller(ControllerOption::BrakeTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_gas",
+        page: Page::Controller,
+        label: "Gas trigger",
+        about: "R2 in any driver's seat. Default follows Trigger strength; higher levels raise resistance up to the controller's hardware limit.",
+        target: Target::Controller(ControllerOption::GasTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_stiffness",
+        page: Page::Controller,
+        label: "Always on stiffness",
+        about: "Steady resistance when the game sets no effect. Off outside gameplay, the map and F10; uses more battery.",
+        target: Target::Controller(ControllerOption::AlwaysOnStiffness),
+        choices: STIFFNESS_LEVELS,
+        when: When::Now,
+        env: None,
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -1290,6 +1438,44 @@ mod tests {
             assert_eq!(c.text.parse::<f64>().unwrap(), c.value);
             assert_eq!(c.value.fract(), 0.0);
         }
+    }
+
+    #[test]
+    fn dualsense_settings_keep_the_shared_keys_and_choice_ranges() {
+        let settings: Vec<_> = SETTINGS
+            .iter()
+            .filter(|setting| setting.page == Page::Controller)
+            .collect();
+        assert_eq!(settings.len(), 9);
+        assert_eq!(
+            settings.iter().map(|setting| setting.key).collect::<Vec<_>>(),
+            [
+                "controller_connection",
+                "controller_vibration_strength",
+                "controller_haptics_boost",
+                "controller_trigger_strength",
+                "controller_trigger_aim",
+                "controller_trigger_shoot",
+                "controller_trigger_brake",
+                "controller_trigger_gas",
+                "controller_trigger_stiffness",
+            ]
+        );
+        assert_eq!(
+            settings[0].choices.iter().map(|c| c.text).collect::<Vec<_>>(),
+            ["auto", "bluetooth", "usb"]
+        );
+        assert_eq!(settings[1].choices.first().unwrap().text, "off");
+        assert_eq!(settings[1].choices.last().unwrap().value, 1.0);
+        assert_eq!(
+            settings[2].choices.iter().map(|c| c.value).collect::<Vec<_>>(),
+            [1.0, 3.25, 5.5, 7.75, 10.0]
+        );
+        for setting in &settings[3..8] {
+            assert_eq!(setting.choices.first().unwrap().value, 0.0, "{}", setting.key);
+            assert_eq!(setting.choices.last().unwrap().value, 20.0, "{}", setting.key);
+        }
+        assert_eq!(settings[8].choices.last().unwrap().value, 10.0);
     }
 
     #[test]

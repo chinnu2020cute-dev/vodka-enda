@@ -3,7 +3,7 @@
 use super::*;
 use catalog::Kind;
 use change::{Steps, default_value, effective};
-use larp_game::settings::{Target as OptionTarget, When};
+use larp_game::settings::{ControllerOption, Target as OptionTarget, When};
 use larp_overlay::{KeyHint, settings::{Control, Info, Row, Setting}};
 
 pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
@@ -34,6 +34,9 @@ fn visible(s: &State, item: Item) -> bool {
 
 pub(super) fn build(s: &mut State) -> SettingsView {
     let page = s.menu.page;
+    let visible_tabs: Vec<_> = s.menu.visible_tabs().collect();
+    let tab = visible_tabs.iter().position(|(index, _)| *index == page)
+        .expect("selected settings tab must be visible");
     let mut rows = Vec::new();
     let mut items = Vec::new();
     for group in catalog::groups(Tab::ALL[page]) {
@@ -60,8 +63,8 @@ pub(super) fn build(s: &mut State) -> SettingsView {
     s.menu.items = items;
     let mut view = SettingsView {
         version: overlay::version().into(),
-        tabs: Tab::ALL.map(|t| t.name().into()).into(),
-        tab: page,
+        tabs: visible_tabs.iter().map(|(_, tab)| tab.name().into()).collect(),
+        tab,
         limiter: overlay::advisor::latest().and_then(|d| d.limiter()),
         fps: s.menu.stats.0,
         vram: s.menu.stats.1.clone(),
@@ -97,6 +100,17 @@ fn hints(listening: bool) -> Vec<KeyHint> {
 
 fn value(opt: &Opt, number: Option<f64>) -> String {
     let Some(v) = number else { return tr("Game").into() };
+    if matches!(
+        opt.def.target,
+        OptionTarget::Controller(ControllerOption::TriggerStrength)
+    ) && let Some((text, _)) = &opt.env
+        && let Some(word) = ["strong", "medium", "weak", "off"]
+            .iter()
+            .copied()
+            .find(|word| text.eq_ignore_ascii_case(word))
+    {
+        return catalog::choice(opt.def.key, word).into_owned();
+    }
     if let Some(c) = opt.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
         return catalog::choice(opt.def.key, c.text).into_owned();
     }
@@ -106,6 +120,18 @@ fn value(opt: &Opt, number: Option<f64>) -> String {
     opt.number(v).replace('x', "×")
 }
 
+fn follows_trigger_strength(target: OptionTarget) -> bool {
+    matches!(
+        target,
+        OptionTarget::Controller(
+            ControllerOption::AimTrigger
+                | ControllerOption::ShootTrigger
+                | ControllerOption::BrakeTrigger
+                | ControllerOption::GasTrigger
+        )
+    )
+}
+
 fn setting(s: &State, item: Item) -> Setting {
     let pending = s.menu.shown_index(item);
     match item {
@@ -113,23 +139,28 @@ fn setting(s: &State, item: Item) -> Setting {
             let opt = option(s, key).unwrap();
             let def = opt.def;
             let current = effective(s, opt);
+            let text = if follows_trigger_strength(def.target) && pending.is_none() && opt.wanted.is_none() {
+                tr("Match trigger strength").to_owned()
+            } else {
+                value(opt, current)
+            };
             let control = if matches!(def.target, OptionTarget::OutputSize { .. }) {
                 let (w, h) = output();
-                Control::Fixed(if w == 0 { value(opt, current) } else { format!("{w}×{h}") })
+                Control::Fixed(if w == 0 { text.clone() } else { format!("{w}×{h}") })
             } else if opt.env.is_some() {
-                Control::Fixed(value(opt, current))
+                Control::Fixed(text.clone())
             } else {
                 let steps = Steps::option(s, opt);
                 let index = steps.at.unwrap_or_default();
                 let count = steps.order.len();
                 match catalog::kind(def) {
-                    Kind::Fixed => Control::Fixed(value(opt, current)),
+                    Kind::Fixed => Control::Fixed(text.clone()),
                     Kind::Switch => Control::Switch(current.is_some_and(|v| v != 0.0)),
                     Kind::Slider => Control::Slider {
-                        value: value(opt, current),
+                        value: text.clone(),
                         fraction: index as f32 / count.saturating_sub(1).max(1) as f32,
                     },
-                    Kind::Stepper => Control::Stepper { value: value(opt, current), index, count },
+                    Kind::Stepper => Control::Stepper { value: text, index, count },
                 }
             };
             let saved = pending.or(opt.wanted);
@@ -183,7 +214,11 @@ fn info(s: &State, item: Item) -> Info {
                 };
                 return Info { title: words.label.into(), about, ..Info::default() };
             }
-            let default = value(opt, default_value(s, opt));
+            let default = if follows_trigger_strength(opt.def.target) {
+                tr("Match trigger strength").into()
+            } else {
+                value(opt, default_value(s, opt))
+            };
             let reset = s.menu.shown_index(item).or(opt.wanted).is_some();
             (words.label, words.about.to_owned(), applies(opt.when(s.live)), default, reset)
         }
@@ -243,5 +278,5 @@ pub(super) const WORDS: &[&str] = &[
     "Cancel", "Clear", "Hide", "Move", "Change", "Next tab", "Game", "Environment", "Next start",
     "Press again to reset", "Now", "Now, the picture resets once", "Now, saved to bindings.ini", "Applies",
     "Default", "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.", "File:",
-    "No hooks for this build: the title's settings are not changed.", "This run:",
+    "No hooks for this build: the title's settings are not changed.", "This run:", "Match trigger strength",
 ];

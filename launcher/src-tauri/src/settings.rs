@@ -392,7 +392,11 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         }
     }
 
-    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
+    for (page, section) in [
+        (Page::Picture, "picture"),
+        (Page::Untested, "untested"),
+        (Page::Controller, "controller"),
+    ] {
         let additions: Vec<_> = launcher_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
@@ -484,6 +488,86 @@ fn save_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_missing_controller_settings_in_existing_ini() {
+        let edits = Values::from([
+            ("controller_connection".into(), "bluetooth".into()),
+            ("controller_vibration_strength".into(), "7".into()),
+            ("controller_haptics_boost".into(), "high".into()),
+            ("controller_trigger_strength".into(), "12".into()),
+            ("controller_trigger_aim".into(), "11".into()),
+            ("controller_trigger_shoot".into(), "13".into()),
+            ("controller_trigger_brake".into(), "14".into()),
+            ("controller_trigger_gas".into(), "15".into()),
+            ("controller_trigger_stiffness".into(), "5".into()),
+        ]);
+        for original in [
+            "[picture]\r\nframe_rate = 60 ; cap\r\n[other]\r\ncustom = keep\r\n",
+            "[picture]\nframe_rate = 60 ; cap\n[ConTroller]\ncontroller_connection = usb ; transport\n[other]\ncustom = keep\n",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let file = path(temp.path());
+            atomic_write(&file, original.as_bytes()).unwrap();
+            let mut expected = edits.clone();
+            expected.insert("frame_rate".into(), "60".into());
+            assert_eq!(save(temp.path(), &edits).unwrap(), expected);
+            assert_eq!(load(temp.path()).unwrap(), expected);
+            let saved = fs::read_to_string(&file).unwrap();
+            let sections: Vec<_> = saved
+                .lines()
+                .filter(|line| line.eq_ignore_ascii_case("[controller]"))
+                .collect();
+            assert_eq!(sections.len(), 1);
+            let controller = saved
+                .split_once(sections[0])
+                .unwrap()
+                .1
+                .split('[')
+                .next()
+                .unwrap();
+            for (key, value) in &edits {
+                assert_eq!(
+                    controller
+                        .lines()
+                        .filter_map(entry)
+                        .filter(|(k, _)| k == key)
+                        .count(),
+                    1,
+                    "{key}"
+                );
+                assert!(
+                    controller
+                        .lines()
+                        .filter_map(entry)
+                        .any(|(k, v)| k == key && v == value)
+                );
+            }
+            assert!(saved.contains("frame_rate = 60 ; cap"));
+            assert!(saved.contains("custom = keep"));
+            if original.contains("; transport") {
+                assert!(saved.contains("controller_connection = bluetooth ; transport"));
+            }
+            if original.contains("\r\n") {
+                assert!(!saved.replace("\r\n", "").contains('\n'));
+            }
+            assert_eq!(rewrite(&saved, &edits).unwrap(), saved);
+            let resets = edits
+                .keys()
+                .map(|key| (key.clone(), DEFAULT.into()))
+                .collect();
+            assert_eq!(
+                save(temp.path(), &resets).unwrap(),
+                Values::from([("frame_rate".into(), "60".into())])
+            );
+            assert_eq!(load(temp.path()).unwrap()["frame_rate"], "60");
+            let reset_file = fs::read_to_string(&file).unwrap();
+            assert!(!reset_file.contains("controller_connection ="));
+            if original.contains("; transport") {
+                assert!(reset_file.contains("; transport"));
+            }
+        }
+    }
 
     #[test]
     fn reads_and_rewrites_bom_prefixed_first_ini_key() {

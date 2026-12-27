@@ -37,7 +37,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{
+    BLOCK_SIZE, ControllerOption, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of,
+};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RIGHT, TOGGLE, UP, input,
@@ -320,6 +322,20 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+fn controller_trigger_strength(text: &str, setting: &Setting) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "strong" => Some(10.0),
+        "off" => Some(0.0),
+        "weak" | "low" => Some(10.0 / 3.0),
+        "medium" | "mid" => Some(20.0 / 3.0),
+        text => setting
+            .choices
+            .iter()
+            .find(|choice| choice.text.eq_ignore_ascii_case(text))
+            .map(|choice| choice.value),
+    }
+}
+
 /// The output size `larp-ultrawide` patches the title to with the
 /// Ultrawide toggle ([`fix_output`]), in place of the Resolution option's.
 static FIXED_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
@@ -451,6 +467,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => panels::parse_percent_env(&text, 75, 200),
         },
         Target::PerfAlerts => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Controller(ControllerOption::TriggerStrength) => controller_trigger_strength(&text, s),
+        Target::Controller(_) => None,
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -529,6 +547,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
+        Target::Controller(option) => crate::modules::gameinput::options::set(option, value.map(|v| v as f32)),
         Target::PerfAlerts => {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
@@ -580,6 +599,44 @@ fn ours_status(def: &Setting) -> String {
             } else {
                 "Stick response inactive on this build. Your choices are saved.".into()
             }
+        }
+        Target::Controller(option) => match option {
+            ControllerOption::Connection
+            | ControllerOption::AimTrigger
+            | ControllerOption::ShootTrigger
+            | ControllerOption::BrakeTrigger
+            | ControllerOption::GasTrigger
+            | ControllerOption::TriggerStrength
+            | ControllerOption::AlwaysOnStiffness
+                if std::env::var("LARP_DS_SDL").is_ok_and(|value| value.trim() == "1") =>
+            {
+                "Unavailable while SDL owns the PlayStation pad (LARP_DS_SDL=1).".into()
+            }
+            ControllerOption::Connection
+                if !crate::modules::gameinput::playstation::hid_enabled() =>
+            {
+                "Unavailable while the PlayStation HID reader is disabled.".into()
+            }
+            ControllerOption::Connection => {
+                "Switches live when both transports for this pad are available; otherwise the available link is used.".into()
+            }
+            ControllerOption::AimTrigger
+            | ControllerOption::ShootTrigger
+            | ControllerOption::BrakeTrigger
+            | ControllerOption::GasTrigger
+            | ControllerOption::TriggerStrength
+            | ControllerOption::AlwaysOnStiffness
+                if !crate::modules::gameinput::playstation::hooks_enabled() =>
+            {
+                "Adaptive triggers disabled by LARP_DS_TRIGGERS or LARP_DUALSENSE.".into()
+            }
+            ControllerOption::HapticsBoost | ControllerOption::VibrationStrength
+                if std::env::var("LARP_DS_HAPTICS")
+                    .is_ok_and(|value| matches!(value.trim(), "0" | "off" | "false" | "no")) =>
+            {
+                "Detailed DualSense haptics disabled by LARP_DS_HAPTICS.".into()
+            }
+            _ => String::new(),
         }
         Target::PerfAlerts => larp_gpu::overlay::advisor::status(),
         Target::PanelScale
@@ -937,6 +994,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
                 read(block, width_at, Kind::U32) as u32,
                 read(block, height_at, Kind::U32) as u32,
             )),
+            Target::Controller(_) => None,
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag
@@ -989,6 +1047,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
             }
+            Target::Controller(_) => {}
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag
@@ -1815,6 +1874,41 @@ fn upscaler_when(live: bool, defer: bool) -> When {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_trigger_strength_environment_values_override_saved_preferences() {
+        let setting = SETTINGS.iter().find(|setting| setting.key == "controller_trigger_strength").unwrap();
+        assert_eq!(controller_trigger_strength("strong", setting), Some(10.0));
+        assert_eq!(controller_trigger_strength("medium", setting), Some(20.0 / 3.0));
+        assert_eq!(controller_trigger_strength("weak", setting), Some(10.0 / 3.0));
+        assert_eq!(controller_trigger_strength("off", setting), Some(0.0));
+        assert_eq!(controller_trigger_strength("12", setting), Some(12.0));
+        assert_eq!(controller_trigger_strength("nonsense", setting), None);
+    }
+
+    #[test]
+    fn dualsense_values_are_persisted_in_the_controller_section() {
+        let text = file::default_text();
+        assert!(text.contains("[controller]\n"));
+        for key in [
+            "controller_connection",
+            "controller_vibration_strength",
+            "controller_haptics_boost",
+            "controller_trigger_strength",
+            "controller_trigger_aim",
+            "controller_trigger_shoot",
+            "controller_trigger_brake",
+            "controller_trigger_gas",
+            "controller_trigger_stiffness",
+        ] {
+            assert!(text.contains(&format!("{key} = default\n")), "{key}");
+        }
+        let options = read_options(&file::File::parse(&text), true, |_| None).unwrap();
+        assert!(options
+            .iter()
+            .filter(|option| option.def.page == larp_game::settings::Page::Controller)
+            .all(|option| option.wanted.is_none() && option.running.is_none()));
+    }
 
     #[test]
     fn offline_shader_settings_missing_file_uses_defaults_without_writing() {

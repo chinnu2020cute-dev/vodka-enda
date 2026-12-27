@@ -226,21 +226,27 @@ pub fn set_keyboard_driving(on: bool) {
     }
 }
 
-/// Installs vehicle seat + auto-center support when MnK (`bindings.ini`) is on
-/// and the image is build 1.0.2.1 (`blake3_hex`). Call before the title runs.
+/// Sets up seat detection for the supported image, plus optional MnK controls.
+/// Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(cfg) = crate::modules::gameinput::mnk::vehicle_settings() else {
-        return;
-    };
+    install_for_with(blake3_hex, base, crate::modules::gameinput::mnk::vehicle_settings);
+}
+
+fn install_for_with(
+    blake3_hex: &str,
+    base: usize,
+    vehicle_settings: impl FnOnce() -> Option<crate::modules::gameinput::mnk::VehicleSettings>,
+) {
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
         tracing::warn!(
             "vehicle controls: not for this build, keyboard driving and auto-center stay off"
         );
         return;
     }
-    // Always record `BASE` and install the auto-center hook when `bindings.ini` is
-    // active so `KeyboardDriving` and `VehicleAutoCenter` toggle 100% live in F10.
     BASE.store(base, Ordering::Release);
+    let Some(cfg) = vehicle_settings() else {
+        return;
+    };
     AUTO_CENTER_MODE.store(cfg.auto_center as u8, Ordering::Release);
     if cfg.keyboard_driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
@@ -385,6 +391,13 @@ fn in_play(base: usize) -> bool {
             && *((base + SYS_PAUSE) as *const u8) == 0
             && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
     }
+}
+
+/// Whether the local player is actively playing rather than paused, on a map,
+/// in the frontend, or outside a loaded session.
+pub fn gameplay_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
 }
 
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
@@ -753,6 +766,25 @@ unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_only_startup_records_base_for_supported_build_only() {
+        const CHILD: &str = "LARP_TEST_CONTROLLER_ONLY_VEHICLE";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        install_for_with("unsupported", 1, || None);
+        assert_eq!(BASE.load(Ordering::Acquire), 0);
+        install_for_with(BUILD_1_0_2_1, 1, || None);
+        assert_eq!(BASE.load(Ordering::Acquire), 1);
+        assert!(!AC_HOOKED.load(Ordering::Acquire));
+    }
 
     fn write_u64(buf: &mut [u8], off: usize, val: u64) {
         buf[off..off + 8].copy_from_slice(&val.to_ne_bytes());

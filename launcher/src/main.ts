@@ -111,7 +111,7 @@ import './shell.css'
 import './redesign.css'
 import './brand-dawn.css'
 import './rdna.css'
-import { showRow, stepRow } from './pages/settings/selector'
+import { resetRow, showRow, stepRow } from './pages/settings/selector'
 
 function wireEvents(): void {
   app.addEventListener('click', async event => {
@@ -143,7 +143,7 @@ function wireEvents(): void {
         button.dataset.modRemove || button.dataset.openFolder || ['hardware-preset', 'graphics-override',
         'graphics-relock', 'add-custom-env', 'add-script-hook', 'mods-add', 'zip-logs', 'toggle-diagnostic', 'nr-extract', 'neural-reset'].includes(button.dataset.action ?? '')
       if (rdnaButton) await handleRdnaClick(button, changeMods)
-      else if (button.dataset.rowReset !== undefined) document.querySelector<HTMLButtonElement>('.focused .revert-btn, .focused [data-clear-path]')?.click()
+      else if (button.dataset.rowReset !== undefined) resetRow(document.querySelector<HTMLElement>('#settings-content .setting-row.focused'))
       else if (button.dataset.sub) selectSub(button.dataset.sub)
       else if (button.dataset.use) revealSetting(button.dataset.use)
       else if (button.dataset.runnerAction) {

@@ -42,6 +42,31 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 }
 
 pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], now: Instant) -> bool {
+    #[cfg(not(test))]
+    let present = crate::modules::gameinput::playstation_connected();
+    #[cfg(test)]
+    let present = true;
+    poll_at_with_presence(s, held, anything, raw_vks, now, present)
+}
+
+pub(super) fn poll_at_with_presence(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], now: Instant, present: bool) -> bool {
+    let presence_changed = s.menu.playstation_present != present;
+    if presence_changed {
+        s.menu.playstation_present = present;
+        s.menu.hover = None;
+        let dragging = s.menu.drag.take().is_some();
+        let leaving_tab = !present && Tab::ALL[s.menu.page] == Tab::DualSense;
+        if dragging || leaving_tab {
+            change::flush(s);
+        }
+        if leaving_tab {
+            s.menu.page = Tab::ALL.iter().position(|tab| *tab == Tab::Controls).unwrap();
+            s.menu.reveal = false;
+        }
+        if s.menu.open {
+            pointer::cancel();
+        }
+    }
     // The title's own first-person switch (its camera menu's prompt).
     if let Some(on) = crate::firstperson::native::take_change()
         && let Some(o) = s.opts.iter().position(|o| o.def.target == OptionTarget::FirstPerson)
@@ -71,7 +96,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
     if s.menu.open && s.menu.rebind.is_some() {
         let down = pointer::take().is_some_and(|p| p.down);
         let changed = capture(s, escape_pressed, held & CONFIRM != 0 || down, raw_vks);
-        view::refresh(s, now, changed);
+        view::refresh(s, now, changed || presence_changed);
         return true;
     }
 
@@ -91,7 +116,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         }
         return false;
     }
-    let mut dirty = first_person;
+    let mut dirty = first_person || presence_changed;
     let keys = repeat(&mut s.menu, held, pressed, now);
     if let Some(action) = navigation(&s.menu, keys)
         && (s.menu.drag.is_none() || matches!(action, Action::Close))
@@ -103,7 +128,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
             dirty = s.menu.shown.as_ref().is_some_and(|v| v.scroll != v.scroll_to(v.selected));
             s.menu.reveal = dirty;
         }
-    } else {
+    } else if !presence_changed {
         dirty |= mouse::poll(s, pointer::take(), now);
     }
     if s.menu.open {
@@ -133,14 +158,16 @@ fn repeat(menu: &mut Menu, held: u32, pressed: u32, now: Instant) -> u32 {
     act
 }
 
-fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
+pub(super) fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
     if keys & BACK != 0 {
         return Some(Action::Close);
     }
     if keys & (NEXT_PAGE | PREV_PAGE) != 0 {
-        let count = Tab::ALL.len();
-        let step = if keys & PREV_PAGE != 0 { count - 1 } else { 1 };
-        return Some(Action::Tab((menu.page + step) % count));
+        let tabs: Vec<_> = menu.visible_tabs().map(|(index, _)| index).collect();
+        let current = tabs.iter().position(|&index| index == menu.page)
+            .expect("selected settings tab must be visible");
+        let step = if keys & PREV_PAGE != 0 { tabs.len() - 1 } else { 1 };
+        return Some(Action::Tab(tabs[(current + step) % tabs.len()]));
     }
     if keys & (UP | DOWN) != 0 {
         let rows = &menu.items;

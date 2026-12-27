@@ -182,6 +182,42 @@ pub(super) fn setting(key: &str) -> Option<(&'static str, &'static str)> {
             "交换 A/B 和 X/Y",
             "在游戏和本菜单中使用任天堂手柄的按键布局。键盘映射不变。",
         ),
+        "controller_connection" => (
+            "手柄连接方式",
+            "自动优先 USB，蓝牙为后备；USB/蓝牙会在可用时优先选择指定连接。详细 PadHaptics 仅支持 USB；蓝牙仍支持震动与扳机效果。",
+        ),
+        "controller_vibration_strength" => (
+            "震动强度",
+            "DualSense 震动强度，叠加在游戏自身强度之上。关闭则完全关闭；Windows 手柄音量也会影响它。",
+        ),
+        "controller_haptics_boost" => (
+            "触觉增强",
+            "增强 DualSense 震动，最高档可接近 Xbox 手柄的强度。",
+        ),
+        "controller_trigger_strength" => (
+            "扳机强度",
+            "DualSense 自适应扳机：10 与 PS5 相同；1 至 9 会减弱，11 至 20 会增强阻力，但受手柄硬件上限约束。",
+        ),
+        "controller_trigger_aim" => (
+            "瞄准扳机",
+            "步行及乘客位置的 L2。默认跟随扳机强度；高于 10 会增强阻力，最高不超过手柄硬件上限。",
+        ),
+        "controller_trigger_shoot" => (
+            "射击扳机",
+            "步行及乘客位置的 R2。默认跟随扳机强度；高于 10 会增强阻力，最高不超过手柄硬件上限。",
+        ),
+        "controller_trigger_brake" => (
+            "刹车扳机",
+            "驾驶位置的 L2。默认跟随扳机强度；高于 10 会增强阻力，最高不超过手柄硬件上限。",
+        ),
+        "controller_trigger_gas" => (
+            "油门扳机",
+            "驾驶位置的 R2。默认跟随扳机强度；高于 10 会增强阻力，最高不超过手柄硬件上限。",
+        ),
+        "controller_trigger_stiffness" => (
+            "始终开启的阻力",
+            "游戏未设置效果时持续提供阻力。地图、F10 及非游戏状态下关闭；更耗电。",
+        ),
         "first_person" => (
             "第一人称视角",
             "在步行和驾驶时切换至第一人称视角。也可按 F7 或使用相机菜单中的第一人称提示切换 (仅 1.0.2.1)。",
@@ -420,7 +456,10 @@ pub(super) fn choice(text: &str) -> String {
         "boost" => "增强".to_owned(),
         "low" => "低".to_owned(),
         "medium" => "中".to_owned(),
+        "weak" => "弱".to_owned(),
+        "strong" => "强".to_owned(),
         "high" => "高".to_owned(),
+        "max" => "最高".to_owned(),
         "very high" => "极高".to_owned(),
         "ultra" => "极致".to_owned(),
         "auto" => "自动".to_owned(),
@@ -431,6 +470,8 @@ pub(super) fn choice(text: &str) -> String {
         "press Enter" => "按 Enter 确认".to_owned(),
         "linear" => "线性".to_owned(),
         "quadratic" => "二次曲线".to_owned(),
+        "bluetooth" => "蓝牙".to_owned(),
+        "usb" => "USB".to_owned(),
         "Game default" => "游戏默认".to_owned(),
         "standard" => "标准".to_owned(),
         "natural" => "自然".to_owned(),
@@ -449,6 +490,7 @@ pub(super) fn ui(en: &str) -> Option<&'static str> {
         "Graphics" => "画面",
         "Display" => "显示",
         "Controls" => "控制",
+        "DualSense" => "DualSense 手柄",
         "Key bindings" => "按键绑定",
         "Advanced" => "高级",
         // Groups.
@@ -504,6 +546,7 @@ pub(super) fn ui(en: &str) -> Option<&'static str> {
         "Reset" => "重置",
         "File:" => "文件:",
         "This run:" => "本次运行值:",
+        "Match trigger strength" => "匹配扳机强度",
         "No hooks for this build: the title's settings are not changed." => "当前游戏版本无设置钩子：无法修改游戏内设置。",
         "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears." => {
             "按任意键盘按键或鼠标1..5键进行绑定。Esc 取消；Delete 清除绑定。"

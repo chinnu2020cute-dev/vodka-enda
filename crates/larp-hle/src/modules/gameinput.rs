@@ -33,6 +33,7 @@ use crate::{HleExport, HleModule};
 
 pub(crate) mod menumouse;
 pub mod mnk;
+pub(crate) mod options;
 pub mod playstation;
 mod haptics;
 mod ps5_trigger;
@@ -48,6 +49,10 @@ mod script;
 pub(crate) mod sticks;
 mod sdl;
 mod stats;
+
+pub(crate) fn playstation_connected() -> bool {
+    playstation::connected_now() || sdl::playstation_present()
+}
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -1859,7 +1864,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

@@ -87,6 +87,14 @@ pub(super) struct Triggers {
     pub right: Trigger,
 }
 
+fn should_replace_transport(current_bluetooth: bool, candidate_bluetooth: bool, prefer_bluetooth: bool) -> bool {
+    current_bluetooth != candidate_bluetooth && candidate_bluetooth == prefer_bluetooth
+}
+
+fn prefer_bluetooth(choice: Option<f32>) -> bool {
+    choice == Some(1.0)
+}
+
 /// Real adaptive-trigger & lightbar presets as the title's PlayStation version sets them
 /// (its control settings), for the 1.0.2.1 build.
 pub(super) mod title_presets {
@@ -171,6 +179,13 @@ pub(super) fn env_flag(name: &str) -> bool {
 /// threads when pads connect or disconnect after launch).
 static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub(super) fn connected_now() -> bool {
+    #[cfg(windows)]
+    { host::has_reading() }
+    #[cfg(not(windows))]
+    { false }
+}
+
 /// Set when the process is exiting so every open pad sends a trigger release
 /// (`0x05`) and motor stop `(0, 0)` before termination.
 static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -179,7 +194,7 @@ static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// immediately if a pad is present or forced on, otherwise in standby until a
 /// PlayStation pad connects). `false` when `LARP_DS_TRIGGERS=0`, or in auto
 /// mode when `LARP_DUALSENSE=0`.
-pub(super) fn hooks_enabled() -> bool {
+pub(crate) fn hooks_enabled() -> bool {
     match trigger_setting() {
         TriggerSetting::Off => false,
         TriggerSetting::ForceOn | TriggerSetting::Test | TriggerSetting::Demo => true,
@@ -407,14 +422,58 @@ pub(super) fn triggers() -> Triggers {
         _ => {}
     }
     let intensity = trigger_intensity();
-    if intensity == super::ps5_trigger::Intensity::Off {
-        return Triggers::default();
-    }
     let raw = per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS));
-    Triggers {
-        left: super::ps5_trigger::scale_encoded(raw.left, intensity),
-        right: super::ps5_trigger::scale_encoded(raw.right, intensity),
+    use larp_game::settings::ControllerOption as Option;
+    let global = super::options::chosen(Option::TriggerStrength);
+    let (left_option, right_option) = if matches!(
+        crate::vehicle::seat(),
+        crate::vehicle::Seat::Driver
+            | crate::vehicle::Seat::BoatDriver
+            | crate::vehicle::Seat::AircraftPilot
+    ) {
+        (Option::BrakeTrigger, Option::GasTrigger)
+    } else {
+        (Option::AimTrigger, Option::ShootTrigger)
+    };
+    let left_level = super::options::chosen(left_option).or(global);
+    let right_level = super::options::chosen(right_option).or(global);
+    let mut wanted = Triggers {
+        left: left_level.map_or_else(
+            || super::ps5_trigger::scale_encoded(raw.left, intensity),
+            |level| super::ps5_trigger::scale_encoded_level(raw.left, level),
+        ),
+        right: right_level.map_or_else(
+            || super::ps5_trigger::scale_encoded(raw.right, intensity),
+            |level| super::ps5_trigger::scale_encoded_level(raw.right, level),
+        ),
+    };
+    if let Some(level) = super::options::chosen(Option::AlwaysOnStiffness).filter(|v| *v > 0.0)
+        && stiffness_allowed(
+            crate::vehicle::gameplay_active(),
+            super::f10_open(),
+            larp_gpu::pipeline::holding_input(),
+            super::host::focused(),
+        )
+    {
+        wanted = with_stiffness(raw, wanted, level.round().clamp(0.0, 10.0) as u8);
     }
+    wanted
+}
+
+fn stiffness_allowed(gameplay: bool, f10: bool, captured: bool, focused: bool) -> bool {
+    gameplay && !f10 && !captured && focused
+}
+
+fn with_stiffness(raw: Triggers, scaled: Triggers, level: u8) -> Triggers {
+    let stiff = super::ps5_trigger::stiffness(level);
+    let one = |raw: Trigger, scaled: Trigger| {
+        if matches!(raw[0], 0 | 0x05) {
+            stiff
+        } else {
+            super::ps5_trigger::stiffer(scaled, stiff)
+        }
+    };
+    Triggers { left: one(raw.left, scaled.left), right: one(raw.right, scaled.right) }
 }
 
 /// Each trigger's effect: the title's own (from the hook) when it has one on
@@ -1145,6 +1204,13 @@ pub(super) fn mode() -> Mode {
     *MODE
 }
 
+pub(crate) fn hid_enabled() -> bool {
+    #[cfg(windows)]
+    { mode() != Mode::Off }
+    #[cfg(not(windows))]
+    { false }
+}
+
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
 /// the `mapmouse` map camera hooks installed even under `LARP_CONTROLS=pad`.
 #[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
@@ -1258,6 +1324,7 @@ mod host {
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
         release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
+        prefer_bluetooth, should_replace_transport,
         sync_active_hooks, triggers,
     };
 
@@ -1283,6 +1350,8 @@ mod host {
         /// The pad's Bluetooth address, the same over USB and Bluetooth:
         /// one pad seen through both is opened once.
         mac: Option<[u8; 6]>,
+        bluetooth: bool,
+        retire: bool,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
         /// Active virtual D-pad button pulse emitted by a touchpad swipe, merged
@@ -1305,10 +1374,18 @@ mod host {
         PADS.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(super) fn has_reading() -> bool {
+        lock().iter().any(|pad| pad.state.is_some())
+    }
+
+    fn retire_requested(id: u64) -> bool {
+        lock().iter().find(|pad| pad.id == id).is_some_and(|pad| pad.retire)
+    }
+
     /// Paths found to be a pad already open over its other transport, with
     /// its address: not opened again on every scan (two feature reports
     /// and a log line each time) while that pad stays open.
-    static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
+    static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6], bool)>> = Mutex::new(Vec::new());
 
     fn fill_states_at(pads: &[Pad], now: Instant, out: &mut Vec<(u64, PadState)>) {
         out.clear();
@@ -1423,6 +1500,8 @@ mod host {
             handle: 0,
             path: Vec::new(),
             mac: None,
+            bluetooth: false,
+            retire: false,
             state: None,
             touch_pulse: None,
             rumble: (0x8000, 0x4000),
@@ -1430,6 +1509,11 @@ mod host {
         });
         CONNECTED_NOW.store(true, Ordering::Release);
         sync_active_hooks();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_reading(id: u64, state: Option<PadState>) {
+        lock().iter_mut().find(|pad| pad.id == id).unwrap().state = state;
     }
 
     #[cfg(test)]
@@ -1444,6 +1528,8 @@ mod host {
             handle: 0,
             path: Vec::new(),
             mac: None,
+            bluetooth: false,
+            retire: false,
             state,
             touch_pulse,
             rumble: (0, 0),
@@ -1614,17 +1700,41 @@ mod host {
         if RELEASING.load(Ordering::Acquire) {
             return;
         }
-        let paths = hid_paths();
+        let mut paths = hid_paths();
+        let prefer_bluetooth = prefer_bluetooth(
+            super::super::options::chosen(larp_game::settings::ControllerOption::Connection),
+        );
+        paths.sort_by_key(|path| {
+            let lower = String::from_utf16_lossy(path).to_ascii_lowercase();
+            let bluetooth = lower.contains("{00001124-");
+            usize::from(bluetooth != prefer_bluetooth)
+        });
         {
-            let pads = lock();
+            let mut pads = lock();
             // A twin whose pad went away is opened again: over USB, say,
             // after the Bluetooth link dropped with the cable still in.
             TWINS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .retain(|(path, mac)| {
+                .retain(|(path, mac, _)| {
                     paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac))
                 });
+            let twins = TWINS.lock().unwrap_or_else(PoisonError::into_inner);
+            for pad in &mut *pads {
+                if let Some((_, _, candidate_bluetooth)) = twins.iter().find(|(path, mac, bluetooth)| {
+                    paths.contains(path)
+                        && pad.mac == Some(*mac)
+                        && should_replace_transport(pad.bluetooth, *bluetooth, prefer_bluetooth)
+                }) {
+                    pad.retire = true;
+                    tracing::info!(
+                        id = pad.id,
+                        bluetooth = pad.bluetooth,
+                        preferred_bluetooth = candidate_bluetooth,
+                        "switching a DualSense connection to the preferred transport"
+                    );
+                }
+            }
         }
         for path in paths {
             if RELEASING.load(Ordering::Acquire) {
@@ -1641,7 +1751,7 @@ mod host {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .iter()
-                    .any(|(twin, _)| *twin == path)
+                    .any(|(twin, _, _)| *twin == path)
             {
                 continue;
             }
@@ -1674,14 +1784,31 @@ mod host {
                 if RELEASING.load(Ordering::Acquire) {
                     None
                 } else {
+                    let preferred_twin = mac.is_some_and(|mac| {
+                        pads.iter_mut()
+                            .find(|old| {
+                                old.mac == Some(mac)
+                                    && should_replace_transport(
+                                        old.bluetooth,
+                                        bluetooth,
+                                        prefer_bluetooth,
+                                    )
+                            })
+                            .is_some_and(|old| {
+                                old.retire = true;
+                                true
+                            })
+                    });
                     let twin = mac.is_some() && pads.iter().any(|pad| pad.mac == mac);
-                    (!twin).then(|| {
+                    (!preferred_twin && !twin).then(|| {
                         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                         pads.push(Pad {
                             id,
                             handle: raw,
                             path: path.clone(),
                             mac,
+                            bluetooth,
+                            retire: false,
                             state: None,
                             touch_pulse: None,
                             rumble: (0, 0),
@@ -1693,12 +1820,12 @@ mod host {
             };
             let Some(id) = id else {
                 if !RELEASING.load(Ordering::Acquire) {
-                    tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad already open over the other transport");
+                    tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad already open over the other transport or changing transport");
                     if let Some(mac) = mac {
                         TWINS
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .push((path, mac));
+                            .push((path, mac, bluetooth));
                     }
                 }
                 // SAFETY: just opened, nothing else has it.
@@ -1792,24 +1919,28 @@ mod host {
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
             }
+            if retire_requested(id) {
+                break 'pad "transport preference changed";
+            }
             if event.is_null() {
                 break 'pad "no event";
             }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            let changed = wanted != sent || wanted_triggers != sent_triggers || need_lightbar;
+            let motors = super::super::options::motors(wanted, super::super::options::vibration_strength());
+            let changed = motors != sent || wanted_triggers != sent_triggers || need_lightbar;
             if retry.needs_write(changed) && reports.output > 0 && !wrote.is_null() {
                 let fresh = resolve_trigger_transition(sent_triggers, wanted_triggers);
                 let outgoing_triggers = retry.prepare(fresh);
-                sent = wanted;
+                sent = motors;
                 sent_lightbar = lightbar;
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
                     reports.output,
-                    wanted.0,
-                    wanted.1,
+                    motors.0,
+                    motors.1,
                     outgoing_triggers,
                     lightbar,
                 );
@@ -1829,6 +1960,9 @@ mod host {
             }
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
+            }
+            if retire_requested(id) {
+                break 'pad "transport preference changed";
             }
             // SAFETY: plain data; only the event is set.
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -1878,6 +2012,14 @@ mod host {
                         GetOverlappedResult(handle, &overlapped, &mut got, 1);
                     }
                     break 'pad "exiting";
+                }
+                if retire_requested(id) {
+                    // SAFETY: cancel and finish the read before its buffer leaves scope.
+                    unsafe {
+                        CancelIoEx(handle, &overlapped);
+                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                    }
+                    break 'pad "transport preference changed";
                 }
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
@@ -1941,8 +2083,12 @@ mod host {
                 wanted = asked;
             }
         };
-        if RELEASING.load(Ordering::Acquire) {
-            if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
+        let exiting = RELEASING.load(Ordering::Acquire);
+        let retiring = retire_requested(id);
+        if exiting || retiring {
+            if exiting
+                && let Some(pad) = lock().iter_mut().find(|pad| pad.id == id)
+            {
                 pad.releasing = true;
             }
             if reports.output > 0 && !wrote.is_null() {
@@ -2111,6 +2257,50 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stiffness_requires_gameplay_focus_and_no_overlay() {
+        use super::stiffness_allowed;
+        assert!(stiffness_allowed(true, false, false, true));
+        assert!(!stiffness_allowed(false, false, false, true));
+        assert!(!stiffness_allowed(true, true, false, true));
+        assert!(!stiffness_allowed(true, false, true, true));
+        assert!(!stiffness_allowed(true, false, false, false));
+    }
+
+    #[test]
+    fn stiffness_merges_free_zones_and_yields_to_weapon_and_off() {
+        use super::{Triggers, effect_off, resolve_trigger_transition, with_stiffness};
+        use super::super::ps5_trigger::{Trigger, encode, stiffness};
+        let brake = encode(Trigger::Feedback { position: 4, strength: 3 });
+        let weapon = encode(Trigger::Weapon { start: 2, end: 6, strength: 2 });
+        let title = Triggers { left: brake, right: weapon };
+        let merged = with_stiffness(title, title, 4);
+        assert_eq!(merged.left, encode(Trigger::MultiFeedback([2, 2, 2, 2, 3, 3, 3, 3, 3, 3])));
+        assert_eq!(merged.right, weapon);
+        let released = Triggers { left: effect_off(), right: [0; 11] };
+        let held = with_stiffness(released, released, 4);
+        assert_eq!(held, Triggers { left: stiffness(4), right: stiffness(4) });
+        let off = resolve_trigger_transition(held, Triggers::default());
+        assert_eq!(off, Triggers { left: effect_off(), right: effect_off() });
+        assert_eq!(with_stiffness(title, Triggers::default(), 4), Triggers::default());
+    }
+
+    #[test]
+    fn connection_preference_selects_and_replaces_the_preferred_transport() {
+        use super::{prefer_bluetooth, should_replace_transport};
+
+        assert!(!prefer_bluetooth(None));
+        assert!(!prefer_bluetooth(Some(0.0)));
+        assert!(prefer_bluetooth(Some(1.0)));
+        assert!(!prefer_bluetooth(Some(2.0)));
+
+        assert!(should_replace_transport(true, false, false));
+        assert!(should_replace_transport(false, true, true));
+        assert!(!should_replace_transport(true, false, true));
+        assert!(!should_replace_transport(false, true, false));
+        assert!(!should_replace_transport(false, false, false));
+    }
+
     /// An effect the title keeps on one trigger leaves the other trigger
     /// to `SetRumble`'s level; a trigger with an effect of its own keeps it.
     #[test]
@@ -2941,6 +3131,10 @@ mod tests {
         assert!(!super::super::stop_playstation_rumble());
         assert!(!super::super::haptics::player_started_for_test());
         assert_eq!(triggers(), Triggers::default());
+        CONNECTED_NOW.store(true, Ordering::Release);
+        assert!(!connected_now(), "startup HID path alone must not count as an open controller");
+        assert!(!super::super::playstation_connected(), "stale native presence must not keep the menu tab visible");
+        CONNECTED_NOW.store(false, Ordering::Release);
 
         // Reset releasing flag for the active-trigger disconnect & shutdown scenarios.
         RELEASING.store(false, Ordering::Release);
@@ -2958,6 +3152,9 @@ mod tests {
             right: weapon,
         };
         host::insert_test_pad(9001, true);
+        assert!(!connected_now(), "an adapter without a pad must not be detected");
+        host::set_test_reading(9001, Some(PadState::default()));
+        assert!(connected_now(), "native controller connection must be visible to the menu");
         *HOOKED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = active;
@@ -2970,6 +3167,7 @@ mod tests {
 
         host::on_pad_disconnected(9001);
         assert!(!CONNECTED_NOW.load(Ordering::Acquire));
+        assert!(!connected_now(), "native controller disconnect must be visible to the menu");
         assert_eq!(triggers(), Triggers::default());
         assert_eq!(lightbar(), None);
         // Any active trigger transitions cleanly to DualSense mode 0x05 (off).

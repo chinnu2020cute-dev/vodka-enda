@@ -17,6 +17,7 @@ export function changedSettings(sections: Section[]): Set<string> {
   const changed = new Set<string>()
   for (const section of sections) {
     for (const key of section.keys) {
+      if (key === 'dsTriggerStrength') continue
       if (section.id === 'keybinds' || Object.hasOwn(bindingDefaults, key)) {
         if (state.bindingsState && bindingChanged(state.bindingsState, key)) changed.add(key)
       } else if (key.startsWith('runner-') && state.config.linux) {
@@ -33,6 +34,8 @@ export function changedSettings(sections: Section[]): Set<string> {
       } else if (key === 'bindings' || key === 'shaderReplace') {
         // Required install paths have no factory value. Optional overrides do.
         if (state.config.paths[key]) changed.add(key)
+      } else if (key === 'controller_trigger_strength' && isFieldModified('dsTriggerStrength')) {
+        changed.add(key)
       } else if ((state.definitions.has(key) || Object.hasOwn(state.boot.defaultLaunch, key)) && isFieldModified(key)) {
         changed.add(key)
       }
@@ -117,6 +120,10 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
     } else if (state.definitions.has(key)) {
       delete state.values[key]
       state.pendingSettingWrites[key] = 'default'
+      if (key === 'controller_trigger_strength' && isFieldModified('dsTriggerStrength')) {
+        state.config.launch.dsTriggerStrength = state.boot.defaultLaunch.dsTriggerStrength
+        launchChanged = true
+      }
     }
   }
   const label = t('{0} reset', t(section.label))

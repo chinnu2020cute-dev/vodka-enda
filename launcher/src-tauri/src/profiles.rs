@@ -481,6 +481,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn profile_switch_restores_controller_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        config.save(base).unwrap();
+        let (config, _) = edit(base, config, Action::Create("Controller".into())).unwrap();
+        let path = settings::path(&config.paths.data_dir);
+        settings::atomic_write(
+            &path,
+            b"[controller]\ncontroller_connection = bluetooth\ncontroller_trigger_aim = 12\n[other]\ncustom = keep\n",
+        )
+        .unwrap();
+        let (config, values) = edit(base, config, Action::Select("Default".into())).unwrap();
+        assert!(!values.contains_key("controller_connection"));
+        let (config, values) = edit(base, config, Action::Select("Controller".into())).unwrap();
+        assert_eq!(values["controller_connection"], "bluetooth");
+        assert_eq!(values["controller_trigger_aim"], "12");
+        assert_eq!(settings::load(&config.paths.data_dir).unwrap(), values);
+        assert!(fs::read_to_string(path).unwrap().contains("custom = keep"));
+    }
+
+    #[test]
     fn switches_and_saves_profiles_without_touching_unmanaged_settings() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();

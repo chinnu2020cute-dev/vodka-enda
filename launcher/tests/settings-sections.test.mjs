@@ -17,7 +17,7 @@ registerHooks({
     return next(specifier.startsWith('.') && !specifier.endsWith('.ts') ? specifier + '.ts' : specifier, context)
   },
 })
-const { settingsSections, startOnly, parents } = await import('../src/pages/settings/sections.ts')
+const { settingsSections, startOnly, parents, groups } = await import('../src/pages/settings/sections.ts')
 const { renderChoices } = await import('../src/ui.ts')
 const { highlighted, matchesTerms, searchAliases, searchTerms } = await import('../src/pages/settings/search.ts')
 const rust = path => readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -35,6 +35,33 @@ function runHandlers(context, ...names) {
   const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   assert.equal(handlers.length, names.length)
   runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), context)
+}
+
+function dualSenseRenderState(launch) {
+  return {
+    config: { launch },
+    graphicsLock: () => false,
+    settingValue: () => 'default',
+    displayChoice: () => 'default',
+    definitions: new Map([['controller_trigger_strength', {
+      choices: ['off', ...Array.from({ length: 20 }, (_, index) => String(index + 1))],
+    }]]),
+    isTitleModified: () => false,
+    isBinarySwitchDef: () => false,
+    t: String,
+    tx: String,
+    esc: String,
+    formatChoiceLabel: value => value,
+    friendlyDescriptions: {},
+    titleSwitchOff: {},
+    segmentedTitleControls: {},
+    percentageKeys,
+    automaticSwitchOptions: [],
+    icons: { revert: 'revert' },
+    isNvidiaGpu: () => false,
+    hdrSliderFields: [],
+    neuralSliderFields: [],
+  }
 }
 
 test('Arabic VRAM ranges isolate both ends together while each value stays isolated', async () => {
@@ -109,12 +136,149 @@ test('Graphics offers all three console profiles and F10 retains the live rain o
 
 const stickKeys = ['left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve']
 
-test('Controller lists each live stick setting exactly once after DualSense', () => {
+test('PlayStation controls have their own section below general controller settings', () => {
   const sections = settingsSections(definitions)
-  assert.deepEqual(sections.find(s => s.id === 'controls').keys.slice(-9), [...dualsenseFields.slice(0, 3), 'dsHaptics', 'dsLightbar', ...stickKeys])
+  const controllerGroups = groups.controls.slice(2)
+  assert.equal(controllerGroups.length, 2)
+  assert.equal(controllerGroups[0][0], 'Controller')
+  assert.equal(controllerGroups[1][0], 'DualSense')
+  const [controllerKeys, dualSenseKeys] = controllerGroups.map(([, keys]) => keys)
+  assert.equal(controllerKeys.length, 1 + stickKeys.length)
+  assert.equal(dualSenseKeys.length, dualsenseFields.length + 9)
+  for (const key of ['swap_face_buttons', ...stickKeys]) {
+    assert.equal(controllerKeys.filter(item => item === key).length, 1, key)
+    assert.ok(!dualSenseKeys.includes(key), key)
+  }
+  for (const key of [...dualsenseFields, 'controller_trigger_strength',
+    'controller_trigger_aim', 'controller_trigger_shoot', 'controller_trigger_brake',
+    'controller_trigger_gas', 'controller_trigger_stiffness', 'controller_connection',
+    'controller_vibration_strength', 'controller_haptics_boost']) {
+    assert.equal(dualSenseKeys.filter(item => item === key).length, 1, key)
+    assert.ok(!controllerKeys.includes(key), key)
+  }
+  const { state } = resetFixture()
+  state.renderFieldByKey = key => `<div data-row-key="${key}"></div>`
+  state.hdrSliderFields = []
+  assert.doesNotMatch(state.fields(['dsTriggerStrength'], true), /dsTriggerStrength/)
   for (const key of stickKeys) {
     assert.equal(sections.flatMap(s => s.keys).filter(k => k === key).length, 1, key)
     assert.equal(regular.find(m => m[1] === key)[3], 'Now', key)
+  }
+})
+
+test('Controls exposes each DualSense runtime setting exactly once', () => {
+  const keys = settingsSections(definitions).find(section => section.id === 'controls').keys
+  const dualSense = [
+    'controller_connection', 'controller_vibration_strength', 'controller_haptics_boost',
+    'controller_trigger_strength', 'controller_trigger_aim', 'controller_trigger_shoot',
+    'controller_trigger_brake', 'controller_trigger_gas', 'controller_trigger_stiffness',
+  ]
+  for (const key of dualSense) assert.equal(keys.filter(item => item === key).length, 1, key)
+})
+
+test('SDL dims native transport and trigger controls but keeps rumble scaling and detailed USB haptics enabled', () => {
+  const state = dualSenseRenderState({ dsInput: 'sdl', dsTriggers: false, dsTriggerStrength: 'strong', customEnv: {} })
+  runHandlers(state, 'getFieldDimState', 'renderTitleSettingRow')
+  for (const key of [
+    'controller_connection',
+    'dsTriggers', 'dsTriggerStrength', 'dsLightbar',
+    'controller_trigger_strength', 'controller_trigger_aim', 'controller_trigger_shoot',
+    'controller_trigger_brake', 'controller_trigger_gas', 'controller_trigger_stiffness',
+  ]) assert.equal(state.getFieldDimState(key).disabled, true, key)
+  assert.match(state.getFieldDimState('controller_connection').offHint, /SDL.*native/)
+  const connectionRow = state.renderTitleSettingRow({
+    key: 'controller_connection', label: 'Controller connection', choices: ['auto', 'bluetooth', 'usb'],
+  })
+  assert.match(connectionRow, /<select[^>]* disabled>/)
+  assert.match(connectionRow, /SDL mode bypasses the native controller connection preference\./)
+  for (const key of ['controller_vibration_strength', 'controller_haptics_boost']) {
+    assert.equal(state.getFieldDimState(key).disabled, false, key)
+    const row = state.renderTitleSettingRow({ key, label: key, choices: ['default', '50%', '100%'] })
+    assert.doesNotMatch(row, /<select[^>]* disabled>/, key)
+  }
+  assert.equal(state.getFieldDimState('dsHaptics').disabled, false)
+  state.config.launch.dsInput = 'auto'
+  assert.equal(state.getFieldDimState('controller_connection').disabled, false)
+  assert.equal(state.getFieldDimState('controller_vibration_strength').disabled, false)
+  assert.equal(state.getFieldDimState('controller_haptics_boost').disabled, false)
+})
+
+test('default and non-default legacy or custom trigger overrides have explicit precedence', () => {
+  const state = dualSenseRenderState({ dsInput: 'native', dsTriggers: true, dsTriggerStrength: 'strong', customEnv: {} })
+  runHandlers(state, 'getFieldDimState', 'renderTitleSettingRow')
+  const definition = {
+    key: 'controller_trigger_strength', label: 'Trigger strength', choices: ['default', '10', '15'],
+  }
+  const getState = () => state.getFieldDimState('controller_trigger_strength')
+  assert.equal(getState().disabled, false, 'Strong (PS5) is the default and does not emit a legacy override')
+  assert.doesNotMatch(state.renderTitleSettingRow(definition), /<select[^>]* disabled>/)
+  for (const legacy of ['weak', 'medium', 'off']) {
+    state.config.launch.dsTriggerStrength = legacy
+    assert.equal(getState().disabled, true, legacy)
+    assert.match(getState().offHint, /legacy.*Trigger Strength/i)
+    const row = state.renderTitleSettingRow(definition)
+    assert.match(row, /<select[^>]* disabled>/, legacy)
+    assert.match(row, /Legacy Trigger Strength overrides this setting\./, legacy)
+    assert.match(row, /class="legacy-override-reset" data-revert-kind="option" data-revert-key="dsTriggerStrength" hidden/, legacy)
+  }
+  state.config.launch.dsTriggerStrength = 'strong'
+  state.config.launch.customEnv = { LARP_DS_TRIGGER_STRENGTH: 'not-a-choice' }
+  assert.equal(getState().disabled, false, 'invalid custom values do not override the setting')
+  state.config.launch.customEnv = { LARP_DS_TRIGGER_STRENGTH: '14' }
+  assert.equal(getState().disabled, true)
+  assert.match(getState().offHint, /custom LARP_DS_TRIGGER_STRENGTH value is set/i)
+  state.config.launch.dsTriggerStrength = 'weak'
+  state.config.launch.customEnv = { LARP_DS_TRIGGER_STRENGTH: '14' }
+  assert.equal(getState().disabled, true)
+  assert.match(getState().offHint, /custom LARP_DS_TRIGGER_STRENGTH value is set/i)
+  assert.doesNotMatch(state.renderTitleSettingRow(definition), /legacy-override-reset/)
+  assert.match(state.renderTitleSettingRow(definition), /data-reset-unavailable="true"/)
+  state.config.launch.customEnv = { LARP_DS_SDL: '1' }
+  assert.doesNotMatch(state.renderTitleSettingRow(definition), /legacy-override-reset/)
+  state.isTitleModified = () => true
+  assert.doesNotMatch(state.renderTitleSettingRow(definition), /data-reset-unavailable="true"/)
+  state.isTitleModified = () => false
+  state.config.launch.customEnv = { LARP_DS_TRIGGER_STRENGTH: 'invalid' }
+  assert.equal(getState().disabled, false, 'an invalid custom value replaces the legacy override')
+  state.config.launch.customEnv = { larp_ds_trigger_strength: '14' }
+  assert.match(getState().offHint, /custom LARP_DS_TRIGGER_STRENGTH value is set/i, 'custom environment names are case-insensitive')
+  assert.match(state.renderTitleSettingRow(definition), /custom LARP_DS_TRIGGER_STRENGTH value is set/i)
+  state.config.launch.customEnv = {}
+  state.config.launch.dsTriggerStrength = 'strong'
+  assert.equal(getState().disabled, false)
+  state.config.launch = { dsInput: 'native', dsTriggers: false }
+  assert.equal(state.getFieldDimState('controller_trigger_strength').disabled, true)
+})
+
+test('custom SDL routing determines whether native DualSense settings are usable', () => {
+  const state = dualSenseRenderState({ dsInput: 'sdl', dsTriggers: true, dsTriggerStrength: 'strong', customEnv: {} })
+  runHandlers(state, 'getFieldDimState')
+  const keys = ['controller_connection', 'controller_trigger_aim', 'dsLightbar']
+  state.config.launch.customEnv = { larp_ds_sdl: '0' }
+  for (const key of keys) assert.equal(state.getFieldDimState(key).disabled, false, key)
+  state.config.launch.dsInput = 'native'
+  state.config.launch.customEnv = { LARP_DS_SDL: ' 1 ' }
+  for (const key of keys) assert.equal(state.getFieldDimState(key).disabled, true, key)
+  state.config.launch.customEnv = { LARP_DUALSENSE: 'off' }
+  for (const key of keys) assert.equal(state.getFieldDimState(key).disabled, true, key)
+})
+
+test('custom trigger mode controls whether the DualSense strength settings can take effect', () => {
+  const state = dualSenseRenderState({ dsInput: 'native', dsTriggers: false, dsTriggerStrength: 'strong', customEnv: {} })
+  runHandlers(state, 'getFieldDimState')
+  const keys = ['controller_trigger_strength', 'controller_trigger_aim', 'controller_trigger_stiffness']
+  for (const value of ['1', ' true ', 'on', 'yes', 'auto', '', 'invalid']) {
+    state.config.launch.customEnv = { larp_ds_triggers: value }
+    for (const key of keys) assert.equal(state.getFieldDimState(key).disabled, false, `${key}: ${value}`)
+  }
+  state.config.launch.dsTriggers = true
+  for (const value of ['0', 'false', 'off', 'no', '2', '3']) {
+    state.config.launch.customEnv = { Larp_Ds_Triggers: value }
+    for (const key of keys) {
+      const dim = state.getFieldDimState(key)
+      assert.equal(dim.disabled, true, `${key}: ${value}`)
+      assert.match(dim.offHint, /LARP_DS_TRIGGERS/)
+    }
   }
 })
 
@@ -388,7 +552,7 @@ test('section reset requires confirmation, cannot run through filters and only r
   assert.equal(state.config.launch.console, 'series-s')
 })
 
-test('the six settings tabs link to distinct subviews and expose automatic runtime installation', () => {
+test('settings tabs link to distinct subviews and expose automatic runtime installation', () => {
   const sections = settingsSections(definitions)
   assert.deepEqual(sections.filter(s => !parents[s.id]).map(s => s.label),
     ['Graphics', 'Display', 'Controls', 'Game', 'Launcher', 'Advanced'])
@@ -416,6 +580,23 @@ test('resetting Controls saves mouse and keyboard preferences together and keeps
   assert.equal(state.bindingsState.nativeAim, bindingDefaults.nativeAim)
   assert.equal(state.bindingsState.invertY, bindingDefaults.invertY)
   assert.deepEqual(state.bindingsState.keys.Horn, ['Z'])
+})
+
+test('legacy trigger overrides appear as one changed setting and Controls reset clears them', async () => {
+  const { state, calls, changed } = resetFixture()
+  state.settingsTab = 'controls'
+  state.confirmSection = async () => true
+  state.resetBinding = resetBinding
+  state.persistBindings = () => calls.push('bindings')
+  state.boot.defaultLaunch.dsTriggerStrength = 'strong'
+  state.config.launch.dsTriggerStrength = 'weak'
+  assert.ok(changed().includes('controller_trigger_strength'))
+  assert.ok(!changed().includes('dsTriggerStrength'))
+  await state.resetActiveSettingsTab({})
+  assert.equal(state.config.launch.dsTriggerStrength, 'strong')
+  assert.equal(state.pendingSettingWrites.controller_trigger_strength, 'default')
+  assert.ok(calls.includes('config'))
+  assert.ok(!changed().includes('controller_trigger_strength'))
 })
 
 test('the F10 rain override is hidden at default, counted when set, and cleared by Game reset', async () => {
@@ -464,7 +645,7 @@ test('settings shortcuts follow keyboard focus even after hover and ignore modif
   const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && ['rowShortcut', 'navigate'].includes(node.name?.text))
   const calls = []
   const rows = ['first', 'second', 'hovered'].map(name => ({
-    name, classList: { contains: () => name === 'hovered' }, getClientRects: () => [1],
+    name, dataset: {}, classList: { contains: () => name === 'hovered' }, getClientRects: () => [1],
     focus: () => calls.push(name), scrollIntoView() {},
     querySelector: () => ({ click: () => calls.push('reset ' + name) }),
   }))
@@ -472,7 +653,8 @@ test('settings shortcuts follow keyboard focus even after hover and ignore modif
     document: { documentElement: {}, activeElement: { closest: () => rows[0] }, querySelectorAll: () => rows },
     stepRow: row => calls.push('step ' + row.name), showRow() {},
   }
-  runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), state)
+  const resetHandler = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'resetRow')
+  runInNewContext(launcherScript([resetHandler, ...handlers].map(node => node.getText().replace(/^export /, '')).join('\n')), state)
   const event = { target: { closest: () => null }, preventDefault() {} }
   for (const modifier of ['ctrlKey', 'altKey', 'metaKey', 'shiftKey']) {
     for (const key of ['r', 'ArrowRight', 'ArrowDown', 'q', 'e']) {
@@ -483,6 +665,29 @@ test('settings shortcuts follow keyboard focus even after hover and ignore modif
   }
   for (const key of ['r', 'ArrowRight', 'ArrowDown']) assert.ok(state.rowShortcut({ ...event, key }))
   assert.deepEqual(calls, ['reset first', 'step first', 'second'])
+})
+
+test('R clears a legacy trigger override rather than resetting the inactive modern value', () => {
+  const calls = []
+  const row = {
+    dataset: {},
+    classList: { contains: () => true }, getClientRects: () => [1],
+    querySelector: selector => selector === '.legacy-override-reset'
+      ? { click: () => calls.push('clear legacy') }
+      : { click: () => calls.push('reset modern') },
+  }
+  const state = {
+    document: { activeElement: { closest: () => row }, querySelectorAll: () => [row] },
+    showRow() {},
+  }
+  runHandlers(state, 'resetRow', 'rowShortcut')
+  assert.equal(state.rowShortcut({ target: { closest: () => null }, key: 'r', preventDefault() {} }), true)
+  assert.deepEqual(calls, ['clear legacy'])
+  state.resetRow(row)
+  assert.deepEqual(calls, ['clear legacy', 'clear legacy'])
+  row.dataset.resetUnavailable = 'true'
+  state.resetRow(row)
+  assert.deepEqual(calls, ['clear legacy', 'clear legacy'])
 })
 
 function enterRow(buttons, list, { querySelector, repeat = false } = {}) {
@@ -597,6 +802,7 @@ test('setting announcements include just the label and value while the visible d
   const info = { closest: () => inspector, append() {} }, live = {}
   const s = {
     el: id => id === 'row-info' ? info : live, document: { querySelector: () => null },
+    definitions: new Map(), config: { launch: {} },
     settingCopy: { rain_fix: { description: 'Override active.' } }, getFieldDimState: () => ({}),
     t: String, tx: String, esc: String, defaultText: () => '', choices: () => [{ textContent: 'Off' }], checked: () => true,
   }
@@ -614,6 +820,36 @@ test('setting announcements include just the label and value while the visible d
   s.settingCopy.rainFix = { description: 'Different row.' }
   s.showRow({ ...row, dataset: { rowKey: 'rainFix' } })
   assert.equal(inspector.scrollTop, 0)
+  const legacyRow = {
+    ...row, dataset: { rowKey: 'controller_trigger_strength' },
+    classList: { add() {}, contains: name => name === 'is-modified' },
+    querySelector: selector => selector === '.legacy-override-reset'
+      ? { textContent: 'Clear legacy override (weak)' }
+      : selector === '.setting-label' ? { textContent: 'Trigger strength' } : null,
+  }
+  s.showRow(legacyRow)
+  assert.match(info.innerHTML, /data-row-reset>Clear legacy override \(weak\)<\/button>/)
+  s.showRow({ ...legacyRow, dataset: { ...legacyRow.dataset, resetUnavailable: 'true' } })
+  assert.match(info.innerHTML, /data-row-reset hidden>/)
+})
+
+test('settings count refresh keeps unavailable row resets hidden', () => {
+  const focused = { dataset: { resetUnavailable: 'true' } }
+  const elements = {
+    'settings-content': {}, 'changed-count': {}, 'changed-filter': { setAttribute() {} },
+    'search-clear': {}, 'reset-tab-btn': {}, 'row-reset': {},
+  }
+  const s = {
+    el: id => elements[id], settingsSections: () => [], changedSettings: () => new Set(),
+    document: { querySelectorAll: () => [], querySelector: () => focused },
+    definitions: new Map(), config: {}, search: '', changedOnly: false, parents: {},
+  }
+  runHandlers(s, 'syncSettingsCounts')
+  s.syncSettingsCounts()
+  assert.equal(elements['row-reset'].hidden, true)
+  focused.dataset.resetUnavailable = 'false'
+  s.syncSettingsCounts()
+  assert.equal(elements['row-reset'].hidden, false)
 })
 
 test('frame generation disclaimers render in the right inspector instead of inline in the left list', () => {

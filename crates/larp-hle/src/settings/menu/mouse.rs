@@ -41,7 +41,7 @@ fn lost(s: &mut State, now: Instant) -> bool {
     dirty
 }
 
-fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Option<overlay::SettingsTransform>) -> bool {
+pub(super) fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Option<overlay::SettingsTransform>) -> bool {
     let Some(view) = &s.menu.shown else { return false };
     if let Some(drag) = s.menu.drag {
         let action = match drag {
@@ -91,7 +91,10 @@ fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Opti
         return dirty;
     }
     let action = match target {
-        Target::Tab(page) => Action::Tab(page),
+        Target::Tab(page) => {
+            let Some((index, _)) = s.menu.visible_tabs().nth(page) else { return dirty };
+            Action::Tab(index)
+        }
         Target::Close => Action::Close,
         Target::Previous(_) => Action::Step(-1),
         Target::Next(_) => Action::Step(1),
