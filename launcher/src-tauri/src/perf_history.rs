@@ -118,7 +118,9 @@ pub(crate) struct Stats {
     peak_fps: f64,
     min_fps: f64,
     /// Mean of the slowest 1% / 0.1% of the frames (the F9 overlay's definition).
+    #[serde(default, deserialize_with = "deserialize_available_low")]
     low1_fps: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_available_low")]
     low01_fps: Option<f64>,
     /// FPS of the 99th / 99.9th percentile frame time (CapFrameX, scripts/test-route.ps1).
     #[serde(default)]
@@ -133,6 +135,13 @@ pub(crate) struct Stats {
     frame_time_p99_ms: f64,
     longest_frame_ms: f64,
     stutters: u64,
+}
+
+fn deserialize_available_low<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<f64>::deserialize(deserializer)?.filter(|fps| fps.is_finite() && *fps > 0.0))
 }
 
 /// One setting that changed while the game ran.
@@ -3918,6 +3927,33 @@ mod tests {
         assert!(value["sessions"][0]["stats"]["low1Fps"].is_null());
         assert!(value["sessions"][0]["stats"]["low01Fps"].is_null());
         assert_eq!(value["sessions"][0]["stats"]["low1PercentileFps"], 50.0);
+    }
+
+    #[test]
+    fn legacy_zero_lows_export_as_missing_in_json_and_csv() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        append(&base, session_with_stats(1), false).unwrap();
+        let path = history_path(&base);
+        let mut history: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        history["sessions"][0]["stats"]["low1Fps"] = serde_json::json!(0.0);
+        history["sessions"][0]["stats"]["low01Fps"] = serde_json::json!(0.0);
+        fs::write(&path, serde_json::to_vec(&history).unwrap()).unwrap();
+
+        let json_path = temp.path().join("out.json");
+        export_in(&base, &json_path, &[], "json").unwrap();
+        let exported: serde_json::Value =
+            serde_json::from_slice(&fs::read(json_path).unwrap()).unwrap();
+        assert!(exported["sessions"][0]["stats"]["low1Fps"].is_null());
+        assert!(exported["sessions"][0]["stats"]["low01Fps"].is_null());
+
+        let csv_path = temp.path().join("out.csv");
+        export_in(&base, &csv_path, &[], "csv").unwrap();
+        let rows = read_csv(&fs::read_to_string(csv_path).unwrap());
+        let col = |name: &str| rows[0].iter().position(|header| header == name).unwrap();
+        assert_eq!(rows[1][col("low1Fps")], "");
+        assert_eq!(rows[1][col("low01Fps")], "");
     }
 
     #[test]
