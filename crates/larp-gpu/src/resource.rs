@@ -3071,9 +3071,14 @@ impl Drop for Resource {
                 }
             }
         }
+        let object = std::ptr::from_ref::<Resource>(self) as usize;
+        let pooled = match self.backing {
+            Backing::Address(at) => crate::poolheap::gone(object, at as usize),
+            _ => false,
+        };
         // Retire staged views before taking the host copy: kept views hold a
         // host resource clone that must drop first.
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::descriptor::forget(object, pooled);
         let made = self.host.made.take();
         #[cfg(feature = "diagnostics")]
         if made
@@ -3099,9 +3104,6 @@ impl Drop for Resource {
             if let Some(twin) = twin {
                 crate::host::retire(twin);
             }
-        }
-        if let Backing::Address(at) = self.backing {
-            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);

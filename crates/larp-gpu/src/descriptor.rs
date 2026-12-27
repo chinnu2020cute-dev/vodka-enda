@@ -1494,7 +1494,7 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
 }
 
 /// The title released `resource`: the views naming it go stale.
-pub(crate) fn forget(resource: usize) {
+pub(crate) fn forget(resource: usize, pooled: bool) {
     WAITING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1507,6 +1507,7 @@ pub(crate) fn forget(resource: usize) {
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     let mut staged = Vec::new();
+    let mut expired = Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1515,6 +1516,9 @@ pub(crate) fn forget(resource: usize) {
             continue;
         }
         views.index.remove(&view);
+        if pooled {
+            expired.push((u64::from(generation) << 32) | u64::from(i));
+        }
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
@@ -1536,6 +1540,30 @@ pub(crate) fn forget(resource: usize) {
     drop(ended);
     drop(views);
     stage::retire_released(&staged);
+    if !expired.is_empty() {
+        crate::slotfree::defer_alias_views(&expired);
+    }
+}
+
+/// A title view slot can outlive its resource without ever going back through
+/// the title's free list. The descriptor's host reference then pins a whole
+/// obsolete alias heap. Only consider the exact generations that ended.
+pub(crate) fn retire_alias_views(keys: Vec<u64>) {
+    let expired: crate::host::FastSet<_> = keys.into_iter().collect();
+    let mut cleared = 0;
+    crate::host::with_batched_retire(|| {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: Heap::drop unregisters under the write lock before freeing the fields.
+            let heap = unsafe { &*(at as *const Heap) };
+            if !heap.samplers() && let Some(Some(host)) = heap.host.get() {
+                cleared += host.retire_alias_views(heap, &expired);
+            }
+        }
+    });
+    if cleared != 0 {
+        tracing::info!(expired = expired.len(), cleared, "alias pool: retired object views");
+    }
 }
 
 /// The view the record words `i` and `generation` name: the one they hold

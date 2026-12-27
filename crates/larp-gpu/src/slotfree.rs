@@ -161,9 +161,37 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-/// Lock-free mirror of `!QUEUE.entries.is_empty()` so [`send`] skips locking
-/// `QUEUE` when idle.
+/// Lock-free mirror of the queue's nonempty state.
 static HAS_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Expired object views use the same frame and submission grace as free
+/// slots, but carry descriptor keys. They never return slots to the title.
+static ALIAS_VIEWS: Mutex<Queue> = Mutex::new(Queue::new());
+static HAS_ALIAS_VIEWS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn defer_alias_views(keys: &[u64]) {
+    let mut q = ALIAS_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = crate::frame::current();
+    for &key in keys {
+        q.push(key, frame);
+    }
+    HAS_ALIAS_VIEWS.store(true, Release);
+}
+
+/// Only the ordered submission path advances either queue. Release its lock
+/// before touching a descriptor, the heap registry or the title's free list.
+fn advance(queue: &Mutex<Queue>, pending: &AtomicBool) -> (Vec<u64>, u64) {
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = crate::frame::current();
+    let out = q.take_ready(frame, crate::host::finished());
+    // Read started after checking the submit-ahead line, in case it just went idle.
+    let can_stamp = may_stamp();
+    q.stamp(frame, crate::host::started(), can_stamp, frames_for(swap_buffers()));
+    if q.entries.is_empty() {
+        pending.store(false, Release);
+    }
+    out
+}
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -266,26 +294,17 @@ pub fn defer(slot: u64) {
 /// submission (`Host::submit`). The holds are ended outside the queue's
 /// lock: ending one takes the registry's lock and makes the host slot.
 pub(crate) fn send() {
+    if HAS_ALIAS_VIEWS.load(Acquire) {
+        let (keys, _) = advance(&ALIAS_VIEWS, &HAS_ALIAS_VIEWS);
+        if !keys.is_empty() {
+            crate::descriptor::retire_alias_views(keys);
+        }
+    }
     let push = PUSH.load(Relaxed);
     if push == 0 || !HAS_WAITING.load(Acquire) {
         return;
     }
-    let (ready, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
-            return;
-        }
-        let frame = crate::frame::current();
-        let out = q.take_ready(frame, crate::host::finished());
-        // `started` is read after the line's check, in case it just went idle.
-        let can_stamp = may_stamp();
-        q.stamp(frame, crate::host::started(), can_stamp, frames_for(swap_buffers()));
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
-        }
-        out
-    };
+    let (ready, waited_frames) = advance(&QUEUE, &HAS_WAITING);
     finish_send(push, ready, waited_frames);
 }
 
@@ -419,6 +438,26 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alias_generations_wait_for_both_frames_and_the_ordered_submission() {
+        let mut q = Queue::new();
+        let old = (7u64 << 32) | 12;
+        let next = (8u64 << 32) | 12;
+        q.push(old, 10);
+        q.push(next, 11);
+        let wait = frames_for(4);
+        q.stamp(14, 40, true, wait);
+        assert!(q.take_ready(14, 40).0.is_empty());
+        q.stamp(15, 41, false, wait);
+        assert!(q.take_ready(15, 41).0.is_empty());
+        q.stamp(15, 42, true, wait);
+        assert!(q.take_ready(15, 42).0.is_empty());
+        q.stamp(16, 44, true, wait);
+        assert_eq!(q.take_ready(16, 43).0, [old]);
+        assert_eq!(q.take_ready(17, 45).0, [next]);
+        assert!(q.take_ready(18, 46).0.is_empty());
+    }
 
     #[test]
     fn wait_frames_follow_swap_chain_depth() {

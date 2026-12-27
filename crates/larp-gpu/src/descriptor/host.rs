@@ -16,6 +16,23 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// The published key is a hint. Recheck the exact table generation while
+/// holding the same lock as every descriptor writer. An address alone
+/// cannot distinguish an obsolete pool from a replacement at the same VA.
+fn lock_expired<'a>(
+    made: &'a crate::renderopt::Made,
+    index: u32,
+    ready: &std::sync::atomic::AtomicU64,
+    expired: &crate::host::FastSet<u64>,
+) -> Option<crate::renderopt::MadeSlot<'a>> {
+    let key = ready.load(std::sync::atomic::Ordering::Acquire);
+    if key == 0 || !expired.contains(&key) {
+        return None;
+    }
+    let slot = made.lock(index);
+    (slot.get() == key && view_at(key as u32, (key >> 32) as u32).is_none()).then_some(slot)
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -1350,6 +1367,34 @@ impl HostHeap {
         true
     }
 
+    /// Scan only when a batch of alias views has left both retirement gates.
+    /// A slot may have been rewritten while its resource waited for the GPU.
+    pub(super) fn retire_alias_views(&self, heap: &super::Heap, expired: &crate::host::FastSet<u64>) -> usize {
+        let mut cleared = 0;
+        for (index, ready) in self.made_ready.iter().take(self.count as usize).enumerate() {
+            let index = index as u32;
+            let Some(mut made) = lock_expired(&self.made, index, ready, expired) else { continue };
+            let Some(handle) = heap.handle(index) else { continue };
+            if crate::slotfree::waits(handle) || crate::texevents::freed_held(handle, None, false) {
+                continue;
+            }
+            self.clear_ended(&mut made, index, handle);
+            cleared += 1;
+        }
+        cleared
+    }
+
+    fn clear_ended(&self, made: &mut crate::renderopt::MadeSlot<'_>, index: u32, handle: u64) {
+        let prev_made = made.get();
+        let was_buffer = self.is_buffer_slot(index);
+        made.set(0);
+        self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
+        // Clear the stride before replacing the descriptor.
+        self.note_buffer(index, None);
+        self.make_null_was(index, prev_made, was_buffer);
+        crate::texevents::not_shown(handle);
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
@@ -2022,15 +2067,7 @@ impl HostHeap {
                         });
                     }
                 }
-                let prev_made = made.get();
-                let was_buffer = self.is_buffer_slot(index);
-                made.set(0);
-                self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
-                // Clear t255[index] before replacing the descriptor so a
-                // shader checking the stride table cannot race a null write.
-                self.note_buffer(index, None);
-                self.make_null_was(index, prev_made, was_buffer);
-                crate::texevents::not_shown(handle);
+                self.clear_ended(&mut made, index, handle);
             } else {
                 if for_draw || by == By::Drain {
                     // Left for later and stale since (or returning from
@@ -4273,6 +4310,27 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_alias_scan_skips_rewritten_and_unpublished_slots() {
+        use std::sync::atomic::{AtomicU64, Ordering::Release};
+
+        let made = crate::renderopt::Made::new(1);
+        let old = (7u64 << 32) | u64::from(u32::MAX - 1);
+        let new = old + (1u64 << 32);
+        let expired = [old].into_iter().collect();
+        let ready = AtomicU64::new(old);
+        made.lock(0).set(old);
+        assert!(lock_expired(&made, 0, &ready, &expired).is_some());
+        // A writer replaced the slot after the scanner read the published hint.
+        made.lock(0).set(new);
+        assert!(lock_expired(&made, 0, &ready, &expired).is_none());
+        ready.store(new, Release);
+        assert!(lock_expired(&made, 0, &ready, &expired).is_none());
+        ready.store(0, Release);
+        assert!(lock_expired(&made, 0, &ready, &expired).is_none());
+        assert_eq!(made.lock(0).get(), new);
+    }
 
     #[test]
     fn recycling_only_takes_resources_from_allocated_slots() {

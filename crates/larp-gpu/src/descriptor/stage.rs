@@ -3154,7 +3154,7 @@ mod tests {
         let old_count = super::super::ended_count();
         std::thread::scope(|scope| {
             let maker = e.kept.lock().unwrap();
-            let release = scope.spawn(|| super::super::forget(resource));
+            let release = scope.spawn(|| super::super::forget(resource, false));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             // A concurrent maker holding `e.kept` must still be able to lock `VIEWS`
             // while release retires the staged entry.

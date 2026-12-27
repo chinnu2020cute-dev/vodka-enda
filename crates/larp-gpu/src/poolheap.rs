@@ -140,6 +140,9 @@ struct Layout {
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
+    // An address can be reused before the previous object's final Release.
+    // Keep the old membership, without including it in the new layout.
+    displaced: crate::host::FastSet<usize>,
     layouts: Vec<Layout>,
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
@@ -184,16 +187,32 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    state().get_or_insert_with(State::default).register(address, Member { object, end, desc, casts });
 }
 
-/// `object` at `address` ended.
-pub(crate) fn gone(object: usize, address: usize) {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    if s.members.get(&address).is_some_and(|m| m.object == object) {
-        s.members.remove(&address);
+impl State {
+    fn register(&mut self, address: usize, member: Member) {
+        let object = member.object;
+        if let Some(prior) = self.members.insert(address, member)
+            && prior.object != object
+        {
+            self.displaced.insert(prior.object);
+        }
     }
+
+    fn remove(&mut self, object: usize, address: usize) -> bool {
+        if self.members.get(&address).is_some_and(|m| m.object == object) {
+            self.members.remove(&address);
+            true
+        } else {
+            self.displaced.remove(&object)
+        }
+    }
+}
+
+/// Was this a member whose views could still hold a shared heap?
+pub(crate) fn gone(object: usize, address: usize) -> bool {
+    state().as_mut().is_some_and(|s| s.remove(object, address)) && COUNT[LAID_OUT].load(Relaxed) != 0
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -1610,6 +1629,22 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 mod alias_policy_tests {
     use super::*;
     use crate::cardmem::Figures;
+
+    #[test]
+    fn reused_address_retires_both_alias_objects_in_either_release_order() {
+        for (first, second) in [(1, 2), (2, 1)] {
+            let mut state = State::default();
+            for object in [1, 2] {
+                state.register(0x10000, Member { object, end: 0x20000, desc: buffer_desc(65536), casts: Box::default() });
+            }
+            assert!(!state.remove(3, 0x10000));
+            assert!(state.remove(first, 0x10000));
+            assert_eq!(state.members.get(&0x10000).map(|m| m.object), (first == 1).then_some(2));
+            assert!(!state.remove(first, 0x10000));
+            assert!(state.remove(second, 0x10000));
+            assert!(state.displaced.is_empty() && state.members.is_empty());
+        }
+    }
 
     fn fixture(policy: AliasPolicy, tiled: bool) -> (Vec<Vec<[usize; 2]>>, Vec<Vec<bool>>) {
         // The first two share all their pages. The third shares only
